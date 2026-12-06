@@ -63,6 +63,9 @@ export declare class Repository {
   dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<void>
   rerunWorkflowRun(runId: string, failedOnly?: boolean | undefined | null): Promise<void>
   cancelWorkflowRun(runId: string): Promise<void>
+  listWorkflowArtifacts(runId: string): Promise<Array<JsWorkflowArtifact>>
+  downloadWorkflowArtifact(artifactId: string): Promise<Buffer>
+  downloadWorkflowArtifactTo(artifactId: string, destination: string): Promise<number>
   listLabels(): Promise<Array<JsLabel>>
   createLabel(input: JsCreateLabelInput): Promise<JsLabel>
   deleteLabel(name: string): Promise<void>
@@ -574,6 +577,16 @@ export interface JsWorkflow {
   badgeUrl?: string
   createdAt?: string
   updatedAt?: string
+}
+
+export interface JsWorkflowArtifact {
+  id: string
+  name: string
+  sizeInBytes?: number
+  expired: boolean
+  downloadUrl?: string
+  createdAt?: string
+  expiresAt?: string
 }
 
 export interface JsWorkflowJob {

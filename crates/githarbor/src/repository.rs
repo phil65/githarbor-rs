@@ -11,7 +11,7 @@ use crate::model::{
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
     PullRequest, RateLimit, Reaction, Release, RepoInfo, ReviewThread, SearchCodeOpts,
     SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
 use crate::traits::ForgeRepository;
 
@@ -390,6 +390,32 @@ impl Repository {
 
     pub async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
         self.inner.cancel_workflow_run(run_id).await
+    }
+
+    pub async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>> {
+        self.inner.list_workflow_artifacts(run_id).await
+    }
+
+    pub async fn download_workflow_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
+        self.inner.download_workflow_artifact(artifact_id).await
+    }
+
+    /// Download a workflow/pipeline artifact archive and write it to `destination`, returning the
+    /// number of bytes written.
+    pub async fn download_workflow_artifact_to(
+        &self,
+        artifact_id: &str,
+        destination: impl AsRef<Path>,
+    ) -> Result<u64> {
+        let bytes = self.download_workflow_artifact(artifact_id).await?;
+        let dest = destination.as_ref();
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(dest, &bytes).await?;
+        Ok(bytes.len() as u64)
     }
 
     pub async fn list_labels(&self) -> Result<Vec<Label>> {

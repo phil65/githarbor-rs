@@ -499,6 +499,15 @@ pub struct ResolveReviewThreadParam {
     pub resolved: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DownloadArtifactParam {
+    pub repo: Option<String>,
+    /// Artifact identifier (GitHub artifact ID or GitLab job ID).
+    pub artifact_id: String,
+    /// Local file path where the downloaded archive will be saved.
+    pub destination: String,
+}
+
 #[tool_router(server_handler)]
 impl GitHarborMcp {
     /// Get repository metadata (stars, default branch, description, topics, license, etc.).
@@ -1179,6 +1188,38 @@ impl GitHarborMcp {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.cancel_workflow_run(&p.run_id).await.map_err(map_err)?;
         to_json_text(&serde_json::json!({ "canceled": true, "run_id": p.run_id }))
+    }
+
+    /// List downloadable build / CI artifacts produced by a workflow or pipeline run.
+    #[tool]
+    pub async fn list_workflow_artifacts(
+        &self,
+        Parameters(p): Parameters<RunIdParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let artifacts = repo
+            .list_workflow_artifacts(&p.run_id)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&artifacts)
+    }
+
+    /// Download a workflow or pipeline artifact archive to a local file path.
+    #[tool]
+    pub async fn download_workflow_artifact(
+        &self,
+        Parameters(p): Parameters<DownloadArtifactParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let bytes = repo
+            .download_workflow_artifact_to(&p.artifact_id, &p.destination)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "artifact_id": p.artifact_id,
+            "destination": p.destination,
+            "bytes": bytes
+        }))
     }
 
     /// List repository labels.

@@ -20,8 +20,8 @@ use crate::model::{
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
     PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
     SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
-    WorkflowStep, normalize_reaction_content,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -152,23 +152,93 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn get_commit_status(&self, git_ref: &str) -> Result<CommitStatus> {
-        let path = self.repo_path(&format!("/commits/{}/status", encode_segment(git_ref)));
-        let raw: GhCombinedStatus = self.http.get_json(&path, &[]).await?;
+        #[derive(Deserialize)]
+        struct GhCheckOutput {
+            title: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GhCheckRun {
+            name: String,
+            status: Option<String>,
+            conclusion: Option<String>,
+            html_url: Option<String>,
+            details_url: Option<String>,
+            started_at: Option<DateTime<Utc>>,
+            completed_at: Option<DateTime<Utc>>,
+            output: Option<GhCheckOutput>,
+        }
+        #[derive(Deserialize)]
+        struct GhCheckRunsResp {
+            #[serde(default)]
+            check_runs: Vec<GhCheckRun>,
+        }
+
+        let encoded = encode_segment(git_ref);
+        let status_path = self.repo_path(&format!("/commits/{encoded}/status"));
+        let raw: GhCombinedStatus = self.http.get_json(&status_path, &[]).await?;
+        let mut checks: Vec<StatusCheck> = raw
+            .statuses
+            .into_iter()
+            .map(|s| StatusCheck {
+                context: s.context,
+                state: CommitStatusState::parse_loose(&s.state),
+                description: s.description,
+                target_url: s.target_url,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+            })
+            .collect();
+
+        let check_runs_path = self.repo_path(&format!("/commits/{encoded}/check-runs"));
+        let check_runs: Vec<GhCheckRun> = match self
+            .http
+            .get_json::<GhCheckRunsResp>(&check_runs_path, &[("per_page", "100".to_string())])
+            .await
+        {
+            Ok(resp) => resp.check_runs,
+            Err(Error::NotFound(_)) => Vec::new(),
+            Err(err) => return Err(err),
+        };
+        for cr in check_runs {
+            let status_str = cr.status.as_deref().unwrap_or("");
+            let state = if !status_str.eq_ignore_ascii_case("completed") {
+                CommitStatusState::Pending
+            } else {
+                match cr.conclusion.as_deref() {
+                    Some("success" | "neutral" | "skipped") => CommitStatusState::Success,
+                    Some("failure" | "timed_out" | "action_required") => CommitStatusState::Failure,
+                    Some("cancelled" | "canceled" | "stale") => CommitStatusState::Error,
+                    _ => CommitStatusState::Unknown,
+                }
+            };
+            checks.push(StatusCheck {
+                context: cr.name,
+                state,
+                description: cr.output.and_then(|o| o.title).or(cr.conclusion),
+                target_url: cr.html_url.or(cr.details_url),
+                created_at: cr.started_at,
+                updated_at: cr.completed_at,
+            });
+        }
+
+        let state = if checks.is_empty() {
+            CommitStatusState::parse_loose(&raw.state)
+        } else if checks.iter().any(|c| c.state == CommitStatusState::Error) {
+            CommitStatusState::Error
+        } else if checks.iter().any(|c| c.state == CommitStatusState::Failure) {
+            CommitStatusState::Failure
+        } else if checks.iter().any(|c| c.state == CommitStatusState::Pending) {
+            CommitStatusState::Pending
+        } else if checks.iter().any(|c| c.state == CommitStatusState::Success) {
+            CommitStatusState::Success
+        } else {
+            CommitStatusState::Unknown
+        };
+
         Ok(CommitStatus {
             sha: raw.sha,
-            state: CommitStatusState::parse_loose(&raw.state),
-            checks: raw
-                .statuses
-                .into_iter()
-                .map(|s| StatusCheck {
-                    context: s.context,
-                    state: CommitStatusState::parse_loose(&s.state),
-                    description: s.description,
-                    target_url: s.target_url,
-                    created_at: s.created_at,
-                    updated_at: s.updated_at,
-                })
-                .collect(),
+            state,
+            checks,
         })
     }
 
@@ -1117,6 +1187,54 @@ impl ForgeRepository for GitHubRepository {
     async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
         let path = self.repo_path(&format!("/actions/runs/{}/cancel", encode_segment(run_id)));
         self.http.post_empty(&path, None).await
+    }
+
+    async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>> {
+        #[derive(Deserialize)]
+        struct GhArtifact {
+            id: u64,
+            name: String,
+            size_in_bytes: Option<u64>,
+            #[serde(default)]
+            expired: bool,
+            archive_download_url: Option<String>,
+            created_at: Option<DateTime<Utc>>,
+            expires_at: Option<DateTime<Utc>>,
+        }
+        #[derive(Deserialize)]
+        struct GhArtifactsResp {
+            #[serde(default)]
+            artifacts: Vec<GhArtifact>,
+        }
+        let path = self.repo_path(&format!(
+            "/actions/runs/{}/artifacts",
+            encode_segment(run_id)
+        ));
+        let resp: GhArtifactsResp = self
+            .http
+            .get_json(&path, &[("per_page", "100".to_string())])
+            .await?;
+        Ok(resp
+            .artifacts
+            .into_iter()
+            .map(|a| WorkflowArtifact {
+                id: a.id.to_string(),
+                name: a.name,
+                size_in_bytes: a.size_in_bytes,
+                expired: a.expired,
+                download_url: a.archive_download_url,
+                created_at: a.created_at,
+                expires_at: a.expires_at,
+            })
+            .collect())
+    }
+
+    async fn download_workflow_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
+        let path = self.repo_path(&format!(
+            "/actions/artifacts/{}/zip",
+            encode_segment(artifact_id)
+        ));
+        self.http.get_bytes(&path, &[]).await
     }
 
     async fn list_labels(&self) -> Result<Vec<Label>> {

@@ -975,3 +975,98 @@ async fn github_comment_lifecycle_and_review_threads() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn github_check_runs_merge_and_workflow_artifacts() {
+    let server = MockServer::start().await;
+
+    // Legacy status reports pending with 0 statuses (standard GitHub Actions behavior).
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/commits/main/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "deadbeef",
+            "state": "pending",
+            "statuses": []
+        })))
+        .mount(&server)
+        .await;
+
+    // Check Runs API reports the actual GitHub Actions jobs.
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/commits/main/check-runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 2,
+            "check_runs": [
+                {
+                    "name": "Rust (fmt, clippy, test)",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/phil65/githarbor/runs/1",
+                    "output": { "title": "All tests passed" }
+                },
+                {
+                    "name": "Python",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "html_url": "https://github.com/phil65/githarbor/runs/2"
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs/501/artifacts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "artifacts": [{
+                "id": 777,
+                "name": "githarbor-linux-x86_64",
+                "size_in_bytes": 12,
+                "expired": false,
+                "archive_download_url": "https://api.github.com/repos/phil65/githarbor/actions/artifacts/777/zip"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/artifacts/777/zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04artifact"))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("tok"),
+    )
+    .unwrap();
+
+    let status = repo.get_commit_status("main").await.unwrap();
+    assert_eq!(status.state, CommitStatusState::Success);
+    assert_eq!(status.checks.len(), 2);
+    assert_eq!(status.checks[0].context, "Rust (fmt, clippy, test)");
+    assert_eq!(
+        status.checks[0].description.as_deref(),
+        Some("All tests passed")
+    );
+
+    let artifacts = repo.list_workflow_artifacts("501").await.unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id, "777");
+    assert_eq!(artifacts[0].name, "githarbor-linux-x86_64");
+
+    let bytes = repo.download_workflow_artifact("777").await.unwrap();
+    assert_eq!(bytes, b"PK\x03\x04artifact");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out/artifact.zip");
+    let written = repo
+        .download_workflow_artifact_to("777", &dest)
+        .await
+        .unwrap();
+    assert_eq!(written, 12);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04artifact");
+}

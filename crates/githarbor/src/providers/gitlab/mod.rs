@@ -19,8 +19,8 @@ use crate::model::{
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
     PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
     SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
-    normalize_reaction_content,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1195,6 +1195,51 @@ impl ForgeRepository for GitLabRepository {
     async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
         let path = self.project_path(&format!("/pipelines/{}/cancel", encode_id(run_id)));
         self.http.post_empty(&path, None).await
+    }
+
+    async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>> {
+        #[derive(Deserialize)]
+        struct GlArtifactsFile {
+            filename: String,
+            size: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct GlJobArtifacts {
+            id: u64,
+            name: String,
+            artifacts_file: Option<GlArtifactsFile>,
+            artifacts_expire_at: Option<DateTime<Utc>>,
+            finished_at: Option<DateTime<Utc>>,
+        }
+        let path = self.project_path(&format!("/pipelines/{}/jobs", encode_id(run_id)));
+        let jobs: Vec<GlJobArtifacts> = self.http.paginate_next_page(&path, &[], None).await?;
+        let now = Utc::now();
+        let mut out = Vec::new();
+        for job in jobs {
+            if let Some(af) = job.artifacts_file {
+                let expired = job.artifacts_expire_at.is_some_and(|exp| exp < now);
+                let download_path = self.project_path(&format!("/jobs/{}/artifacts", job.id));
+                out.push(WorkflowArtifact {
+                    id: job.id.to_string(),
+                    name: if af.filename.is_empty() {
+                        format!("{}-artifacts.zip", job.name)
+                    } else {
+                        af.filename
+                    },
+                    size_in_bytes: af.size,
+                    expired,
+                    download_url: Some(format!("{}{download_path}", self.http.base_url())),
+                    created_at: job.finished_at,
+                    expires_at: job.artifacts_expire_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn download_workflow_artifact(&self, artifact_id: &str) -> Result<Vec<u8>> {
+        let path = self.project_path(&format!("/jobs/{}/artifacts", encode_id(artifact_id)));
+        self.http.get_bytes(&path, &[]).await
     }
 
     async fn list_labels(&self) -> Result<Vec<Label>> {

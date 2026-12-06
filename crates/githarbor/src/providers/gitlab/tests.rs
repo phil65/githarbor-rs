@@ -918,3 +918,49 @@ async fn gitlab_comment_lifecycle_and_review_threads() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn gitlab_pipeline_artifacts() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/grp%2Fapp/pipelines/501/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": 9001,
+                "name": "build",
+                "artifacts_file": { "filename": "artifacts.zip", "size": 9 },
+                "finished_at": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": 9002,
+                "name": "lint",
+                "artifacts_file": null
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/grp%2Fapp/jobs/9001/artifacts"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04glzip"))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://gitlab.com/grp/app",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("gltok"),
+    )
+    .unwrap();
+
+    let artifacts = repo.list_workflow_artifacts("501").await.unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id, "9001");
+    assert_eq!(artifacts[0].name, "artifacts.zip");
+    assert_eq!(artifacts[0].size_in_bytes, Some(9));
+
+    let bytes = repo.download_workflow_artifact("9001").await.unwrap();
+    assert_eq!(bytes, b"PK\x03\x04glzip");
+}

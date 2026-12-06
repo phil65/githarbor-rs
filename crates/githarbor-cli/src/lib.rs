@@ -524,6 +524,19 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         repo: String,
     },
+    /// List downloadable build / CI artifacts for a workflow or pipeline run.
+    WorkflowArtifacts {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Download a workflow / pipeline artifact archive to disk.
+    DownloadArtifact {
+        artifact_id: String,
+        dest: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
     /// List repository labels.
     Labels {
         #[arg(default_value = ".")]
@@ -1775,6 +1788,42 @@ async fn run_workspace_and_ci_commands(cli: &Cli) -> Result<bool, Box<dyn std::e
                 println!("canceled run {run_id}");
             }
         }
+        Command::WorkflowArtifacts { run_id, repo } => {
+            let r = open_repo(repo, cli).await?;
+            let artifacts = r.list_workflow_artifacts(run_id).await?;
+            if as_json {
+                print_json(&artifacts)?;
+            } else {
+                for a in artifacts {
+                    let size = a
+                        .size_in_bytes
+                        .map(|b| format!("{b} B"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let exp = if a.expired { " [expired]" } else { "" };
+                    println!("{}  {:<32}  {size}{exp}", a.id, a.name);
+                }
+            }
+        }
+        Command::DownloadArtifact {
+            artifact_id,
+            dest,
+            repo,
+        } => {
+            let r = open_repo(repo, cli).await?;
+            let written = r.download_workflow_artifact_to(artifact_id, dest).await?;
+            if as_json {
+                print_json(&serde_json::json!({
+                    "artifact_id": artifact_id,
+                    "destination": dest,
+                    "bytes": written
+                }))?;
+            } else {
+                println!(
+                    "downloaded artifact {artifact_id} ({written} bytes) to {}",
+                    dest.display()
+                );
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -2299,6 +2348,29 @@ mod tests {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs/501/artifacts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "artifacts": [{
+                    "id": 777,
+                    "name": "build-linux",
+                    "size_in_bytes": 6,
+                    "expired": false
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/artifacts/777/zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"zipbin"))
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dl_dest = tmp.path().join("artifact.zip");
+        let dl_dest_str = dl_dest.to_str().unwrap().to_string();
+
         let uri = server.uri();
         for args in [
             vec![
@@ -2363,6 +2435,19 @@ mod tests {
                 "--repo",
                 "https://github.com/phil65/githarbor",
             ],
+            vec![
+                "workflow-artifacts",
+                "501",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
+            vec![
+                "download-artifact",
+                "777",
+                &dl_dest_str,
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
             vec!["completions", "bash"],
         ] {
             let mut full = vec![
@@ -2376,5 +2461,6 @@ mod tests {
             let cli = Cli::try_parse_from(full).unwrap();
             run(cli).await.unwrap();
         }
+        assert_eq!(std::fs::read(&dl_dest).unwrap(), b"zipbin");
     }
 }

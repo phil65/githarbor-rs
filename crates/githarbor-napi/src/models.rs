@@ -1001,3 +1001,28 @@ impl From<ReviewThread> for JsReviewThread {
         }
     }
 }
+
+#[napi(object)]
+pub struct JsWorkflowArtifact {
+    pub id: String,
+    pub name: String,
+    pub size_in_bytes: Option<f64>,
+    pub expired: bool,
+    pub download_url: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+impl From<WorkflowArtifact> for JsWorkflowArtifact {
+    fn from(a: WorkflowArtifact) -> Self {
+        Self {
+            id: a.id,
+            name: a.name,
+            size_in_bytes: a.size_in_bytes.map(|v| v as f64),
+            expired: a.expired,
+            download_url: a.download_url,
+            created_at: dt_opt(a.created_at),
+            expires_at: dt_opt(a.expires_at),
+        }
+    }
+}

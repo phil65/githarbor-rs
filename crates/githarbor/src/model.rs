@@ -1067,3 +1067,17 @@ pub struct ReviewThread {
     pub is_outdated: bool,
     pub comments: Vec<Comment>,
 }
+
+/// Downloadable build / CI artifact produced by a workflow or pipeline run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkflowArtifact {
+    /// Forge-specific artifact identifier (GitHub artifact ID or GitLab job ID).
+    pub id: String,
+    pub name: String,
+    pub size_in_bytes: Option<u64>,
+    pub expired: bool,
+    pub download_url: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+}

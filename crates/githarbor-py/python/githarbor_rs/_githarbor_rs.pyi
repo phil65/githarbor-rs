@@ -291,6 +291,16 @@ class ReviewThread:
     comments: list[Comment]
     def to_dict(self) -> dict[str, Any]: ...
 
+class WorkflowArtifact:
+    id: str
+    name: str
+    size_in_bytes: int | None
+    expired: bool
+    download_url: str | None
+    created_at: str | None
+    expires_at: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
 class LanguageStats:
     unit: Literal["bytes", "percent"]
     languages: dict[str, float]
@@ -465,6 +475,11 @@ class Repository:
         self, run_id: str, *, failed_only: bool = False
     ) -> None: ...
     async def cancel_workflow_run(self, run_id: str) -> None: ...
+    async def list_workflow_artifacts(self, run_id: str) -> list[WorkflowArtifact]: ...
+    async def download_workflow_artifact(self, artifact_id: str) -> bytes: ...
+    async def download_workflow_artifact_to(
+        self, artifact_id: str, destination: str | Path
+    ) -> int: ...
     async def list_labels(self) -> list[Label]: ...
     async def create_label(
         self, name: str, color: str, *, description: str | None = None

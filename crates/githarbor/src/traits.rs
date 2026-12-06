@@ -10,7 +10,7 @@ use crate::model::{
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
     PullRequest, RateLimit, Reaction, Release, RepoInfo, ReviewThread, SearchCodeOpts,
     SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
 
 /// Internal provider trait implemented by each Git hosting forge for a repository.
@@ -141,6 +141,8 @@ pub trait ForgeRepository: Send + Sync {
     async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()>;
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()>;
     async fn cancel_workflow_run(&self, run_id: &str) -> Result<()>;
+    async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>>;
+    async fn download_workflow_artifact(&self, artifact_id: &str) -> Result<Vec<u8>>;
 
     async fn list_labels(&self) -> Result<Vec<Label>>;
     async fn create_label(&self, req: &CreateLabel) -> Result<Label>;

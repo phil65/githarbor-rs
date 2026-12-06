@@ -19,8 +19,8 @@ use crate::model::{
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
     PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
     SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
-    normalize_reaction_content,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -972,6 +972,20 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn cancel_workflow_run(&self, _run_id: &str) -> Result<()> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn list_workflow_artifacts(&self, _run_id: &str) -> Result<Vec<WorkflowArtifact>> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn download_workflow_artifact(&self, _artifact_id: &str) -> Result<Vec<u8>> {
         Err(Error::NotSupported {
             feature: "workflows",
             forge: ForgeKind::Gitea,

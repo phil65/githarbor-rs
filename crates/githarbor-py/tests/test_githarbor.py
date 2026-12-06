@@ -218,6 +218,27 @@ class _MockHandler(BaseHTTPRequestHandler):
                 200,
                 [{"id": 91, "content": "eyes", "user": {"login": "phil65"}}],
             )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/actions/runs/501/artifacts":
+            self._send_json(
+                200,
+                {
+                    "artifacts": [
+                        {
+                            "id": 777,
+                            "name": "wheels-linux",
+                            "size_in_bytes": 6,
+                            "expired": False,
+                        }
+                    ]
+                },
+            )
+        elif self.path == "/repos/phil65/githarbor/actions/artifacts/777/zip":
+            body = b"zipbin"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -560,6 +581,12 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     reply = await repo.reply_pr_review_thread(5, "PRRT_1", "Fixed!")
     assert reply.id == "701"
     await repo.resolve_pr_review_thread(5, "PRRT_1", resolved=True)
+
+    artifacts = await repo.list_workflow_artifacts("501")
+    assert len(artifacts) == 1
+    assert artifacts[0].id == "777"
+    assert artifacts[0].name == "wheels-linux"
+    assert await repo.download_workflow_artifact("777") == b"zipbin"
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

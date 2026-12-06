@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use githarbor::*;
-use napi::bindgen_prelude::{Error as NapiError, Status};
+use napi::bindgen_prelude::{Buffer, Error as NapiError, Status};
 use napi_derive::napi;
 
 use crate::models::*;
@@ -534,6 +534,43 @@ impl JsRepository {
             .cancel_workflow_run(&run_id)
             .await
             .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_workflow_artifacts(
+        &self,
+        run_id: String,
+    ) -> napi::Result<Vec<JsWorkflowArtifact>> {
+        let items = self
+            .inner
+            .list_workflow_artifacts(&run_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn download_workflow_artifact(&self, artifact_id: String) -> napi::Result<Buffer> {
+        let bytes = self
+            .inner
+            .download_workflow_artifact(&artifact_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(Buffer::from(bytes))
+    }
+
+    #[napi]
+    pub async fn download_workflow_artifact_to(
+        &self,
+        artifact_id: String,
+        destination: String,
+    ) -> napi::Result<f64> {
+        let written = self
+            .inner
+            .download_workflow_artifact_to(&artifact_id, destination)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(written as f64)
     }
 
     #[napi]

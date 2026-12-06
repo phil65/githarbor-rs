@@ -131,6 +131,20 @@ beforeAll(() => {
         return new Response("FAIL test/foo.test.ts\n");
       }
       if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/actions/runs/501/artifacts"
+      ) {
+        return Response.json({
+          artifacts: [{ id: 777, name: "napi-linux", size_in_bytes: 6, expired: false }],
+        });
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/actions/artifacts/777/zip"
+      ) {
+        return new Response(new Uint8Array([122, 105, 112, 98, 105, 110]));
+      }
+      if (
         req.method === "POST" &&
         (url.pathname === "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches" ||
           url.pathname === "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs" ||
@@ -516,6 +530,12 @@ describe("githarbor-napi", () => {
 
     const logs = await repo.getJobLogs("9001");
     expect(logs).toContain("FAIL test/foo.test.ts");
+
+    const artifacts = await repo.listWorkflowArtifacts("501");
+    expect(artifacts.length).toBe(1);
+    expect(artifacts[0]!.id).toBe("777");
+    const zipBytes = await repo.downloadWorkflowArtifact("777");
+    expect(zipBytes.toString("utf8")).toBe("zipbin");
 
     await repo.dispatchWorkflow({
       workflowId: "ci.yml",

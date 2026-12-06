@@ -5,7 +5,8 @@ use githarbor::{
     CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
     IssueState, Label, LanguageStats, LanguageUnit, Milestone, PullRequest, PullRequestState,
     RateLimit, Reaction, Release, RepoInfo, ReviewThread, StatusCheck, Tag, User, Workflow,
-    WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
+    WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind,
+    WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1121,6 +1122,46 @@ impl From<ReviewThread> for PyReviewThread {
     }
 }
 
+#[pyclass(name = "WorkflowArtifact", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyWorkflowArtifact {
+    pub id: String,
+    pub name: String,
+    pub size_in_bytes: Option<u64>,
+    pub expired: bool,
+    pub download_url: Option<String>,
+    pub created_at: Option<String>,
+    pub expires_at: Option<String>,
+}
+
+#[pymethods]
+impl PyWorkflowArtifact {
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkflowArtifact(id={:?}, name={:?}, expired={})",
+            self.id, self.name, self.expired
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<WorkflowArtifact> for PyWorkflowArtifact {
+    fn from(a: WorkflowArtifact) -> Self {
+        Self {
+            id: a.id,
+            name: a.name,
+            size_in_bytes: a.size_in_bytes,
+            expired: a.expired,
+            download_url: a.download_url,
+            created_at: dt_opt(a.created_at),
+            expires_at: dt_opt(a.expires_at),
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
@@ -1130,6 +1171,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMilestone>()?;
     m.add_class::<PyReaction>()?;
     m.add_class::<PyReviewThread>()?;
+    m.add_class::<PyWorkflowArtifact>()?;
     m.add_class::<PyComment>()?;
     m.add_class::<PyBranch>()?;
     m.add_class::<PyTag>()?;

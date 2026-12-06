@@ -21,8 +21,8 @@ use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
     PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel, PyLanguageStats,
     PyMilestone, PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyReviewThread,
-    PyTag, PyUser, PyWorkflow, PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py,
-    register_models,
+    PyTag, PyUser, PyWorkflow, PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus,
+    json_to_py, register_models,
 };
 
 fn build_opts(
@@ -1012,6 +1012,55 @@ impl PyRepository {
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.cancel_workflow_run(&run_id).await.map_err(err_to_py)
+        })
+    }
+
+    fn list_workflow_artifacts<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo
+                .list_workflow_artifacts(&run_id)
+                .await
+                .map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyWorkflowArtifact::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
+    fn download_workflow_artifact<'py>(
+        &self,
+        py: Python<'py>,
+        artifact_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let bytes = repo
+                .download_workflow_artifact(&artifact_id)
+                .await
+                .map_err(err_to_py)?;
+            Ok(Python::attach(|py| {
+                pyo3::types::PyBytes::new(py, &bytes).unbind()
+            }))
+        })
+    }
+
+    fn download_workflow_artifact_to<'py>(
+        &self,
+        py: Python<'py>,
+        artifact_id: String,
+        destination: PathBuf,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.download_workflow_artifact_to(&artifact_id, destination)
+                .await
+                .map_err(err_to_py)
         })
     }
 
