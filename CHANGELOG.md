@@ -5,6 +5,37 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-06
+
+### Added
+- **Configurable HTTP timeouts & retries across all bindings**:
+  - CLI (`githarbor-cli`): global `--http-timeout <SECS>` and `--max-retries <N>` flags (also
+    forwarded to `githarbor mcp` via `serve_stdio_with_opts`).
+  - Python (`githarbor-py`): optional `timeout` and `max_retries` kwargs on `open*` functions (with
+    updated `_githarbor_rs.pyi` stubs).
+  - TypeScript/Bun (`githarbor-napi`): optional `timeoutSecs` and `maxRetries` on
+    `JsClientOptions` (`index.d.ts`).
+- **TypeScript typecheck in CI**: added `tsconfig.json` and `bun run typecheck` (`tsc --noEmit`)
+  to validate generated `index.d.ts` and tests on every push/PR.
+
+### Changed
+- **HTTP ETag cache & rate-limit resilience** (`githarbor::http`):
+  - Replaced full-clear map eviction with a true LRU + byte-budget `EtagCache` (`256` entries,
+    `16 MiB` total budget, `2 MiB` single-entry cap).
+  - Added RFC 7231/2822 HTTP-date `Retry-After` parsing, automatic retry on GitHub `403`
+    secondary rate limits for idempotent `GET`/`HEAD` requests, and fail-fast `Error::RateLimited`
+    when `Retry-After` exceeds the 10-second retry cap.
+- **Modularized `githarbor-cli`, `mcp`, and `githarbor-py`** into focused submodules
+  (`commands/{repo,mutations,workspace_ci,meta}.rs`, `mcp/{mod,params,tests}.rs`,
+  `githarbor-py/src/{repository,workspace}.rs`).
+- **CI & OIDC publishing**: switched `release_napi.yml` to tokenless npm OIDC Trusted Publishing
+  with `--provenance`, and upgraded all workflows off Node 20 (`checkout@v7`, `upload-artifact@v7`,
+  `download-artifact@v8`, `setup-node@v7`).
+
+### Fixed
+- Isolated `Cli::command()` completion generation out of the async command handler to avoid
+  debug-mode stack overflow in `githarbor-cli`.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added
@@ -93,6 +124,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
   (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
 
+[0.4.1]: https://github.com/phil65/githarbor-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/phil65/githarbor-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/phil65/githarbor-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/phil65/githarbor-rs/compare/v0.2.0...v0.3.0
