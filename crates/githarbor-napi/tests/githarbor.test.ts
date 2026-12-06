@@ -100,7 +100,7 @@ afterAll(() => {
 
 describe("githarbor-napi", () => {
   test("exports version", () => {
-    expect(version()).toBe("0.1.0");
+    expect(version()).toBe("0.2.0");
   });
 
   test("fetches repo info, filtered issues, and file content via Bun", async () => {

@@ -10,19 +10,46 @@ plus a single-binary **CLI & MCP server**.
   (`githarbor-rs`), and CLI/MCP (`githarbor-cli`).
 - **Thin `reqwest` (`rustls`) + `serde` clients** — no heavy vendor SDKs, no Pydantic schema bloat.
   Python `import githarbor_rs` loads in **< 1 ms** (vs. ~600 ms with eager Python forge SDKs).
-- **Local checkout augmentation**: pass `"."` (or `open_local(".")`) to automatically resolve the
-  remote URL from `.git/config` (supporting worktrees, submodules, HTTPS, and SSH URLs).
+- **Zero-config authentication**: resolves explicit tokens first, then default-host environment
+  variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`),
+  then **host-scoped CLI credentials** from `gh` (`hosts.yml`), `glab` (`config.yml`), and `tea`
+  (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
-  subgroups `org/team/repo`), Codeberg, and self-hosted Gitea/Forgejo—with safe token handling that
-  never sends default env tokens to custom hosts.
-- **Cross-forge `create_pull_request_from_diff`**: pure-Rust unified diff parsing and application
-  working identically across GitHub, GitLab, and Gitea/Forgejo.
+  subgroups `org/team/repo`), Codeberg, and self-hosted Gitea/Forgejo—with `open_auto()` probing
+  unknown hosts automatically and an in-memory ETag (`304 Not Modified`) cache.
+- **Pure-Rust (`gix`) local workspace augmentation**: `open_workspace(".")` pairs a local checkout's
+  branch, status, and unified diff directly with its remote forge (`current_pr`, `current_status`,
+  `create_pr_from_current_branch`, `create_pr_from_local_diff`).
+- **Full repository & release workflow**: issues, PR reviews/diffs/merges, commit statuses,
+  repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
+  cross-forge `create_pull_request_from_diff`, and a raw `request_json` escape hatch.
+
+## Installation
+
+- **Python** (CPython >= 3.14, prebuilt `abi3` wheels):
+  ```bash
+  uv add githarbor-rs
+  # or: pip install githarbor-rs
+  ```
+- **TypeScript / Bun / Node** (prebuilt N-API binaries):
+  ```bash
+  bun add githarbor-rs
+  # or: npm install githarbor-rs
+  ```
+- **CLI & MCP server**: download a prebuilt binary from
+  [GitHub Releases](https://github.com/phil65/githarbor-rs/releases), or build from source with
+  `cargo install --path crates/githarbor-cli`.
+- **Rust**:
+  ```toml
+  [dependencies]
+  githarbor = "0.2" # optional features: "local", "schema"
+  ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `diff`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -32,14 +59,22 @@ plus a single-binary **CLI & MCP server**.
 ### Rust
 
 ```rust
-use githarbor::{ClientOptions, ListIssuesOpts, open};
+use githarbor::{ClientOptions, SearchCodeOpts, SearchIssuesOpts, open_auto, open_workspace};
 
 #[tokio::main]
 async fn main() -> githarbor::Result<()> {
-    let repo = open("https://github.com/phil65/githarbor", ClientOptions::default())?;
+    let repo = open_auto("https://github.com/phil65/githarbor-rs", ClientOptions::default()).await?;
     let info = repo.get_info().await?;
-    let issues = repo.list_issues(&ListIssuesOpts::default()).await?;
-    println!("{} ({} stars, {} open issues)", info.full_name, info.stars, issues.len());
+    let issues = repo.search_issues("Gitly", &SearchIssuesOpts::default()).await?;
+    let hits = repo.search_code("resolve_token", &SearchCodeOpts::default()).await?;
+    println!("{} ({} stars, {} issue hits, {} code hits)", info.full_name, info.stars, issues.len(), hits.len());
+
+    // Upload a binary asset to an existing release:
+    // repo.upload_release_asset_file("v0.2.0", "dist/app.tar.gz", None, None, None).await?;
+
+    // Pair the current local checkout with its remote forge (requires `local` feature):
+    // let ws = open_workspace(".", None, ClientOptions::default())?;
+    // println!("{:?}", ws.current_pr().await?);
     Ok(())
 }
 ```
@@ -51,10 +86,15 @@ import asyncio
 import githarbor_rs
 
 async def main() -> None:
-    repo = githarbor_rs.open("https://github.com/phil65/githarbor")
+    repo = await githarbor_rs.open_auto("https://github.com/phil65/githarbor-rs")
     info = await repo.get_info()
-    issues = await repo.list_issues(state="open")
-    print(info.full_name, info.stars, len(issues))
+    issues = await repo.search_issues("Gitly")
+    code = await repo.search_code("resolve_token", extension="rs")
+    print(info.full_name, info.stars, len(issues), len(code))
+
+    # Local checkout paired with its remote forge (via pure-Rust gix):
+    ws = githarbor_rs.open_workspace(".")
+    print(ws.status(), await ws.current_pr())
 
 asyncio.run(main())
 ```
@@ -62,22 +102,33 @@ asyncio.run(main())
 ### TypeScript / Bun
 
 ```ts
-import { open } from "githarbor-rs";
+import { openAuto, openWorkspace } from "githarbor-rs";
 
-const repo = open("https://github.com/phil65/githarbor");
+const repo = await openAuto("https://github.com/phil65/githarbor-rs");
 const info = await repo.getInfo();
-const issues = await repo.listIssues({ state: "open" });
-console.log(info.fullName, info.stars, issues.length);
+const issues = await repo.searchIssues("Gitly");
+const code = await repo.searchCode("resolve_token", { extension: "rs" });
+console.log(info.fullName, info.stars, issues.length, code.length);
+
+const ws = openWorkspace(".");
+console.log(ws.status(), await ws.currentPr());
 ```
 
 ### CLI & MCP server
 
 ```bash
 githarbor info                                   # resolves `.` from .git/config
-githarbor issues https://github.com/phil65/githarbor --json
-githarbor compare main feat --repo .
+githarbor issues https://github.com/phil65/githarbor-rs --json
+githarbor search-issues "Gitly" --repo .
+githarbor search-code "resolve_token" --ext rs --repo .
+githarbor upload-asset v0.2.0 dist/app.tar.gz --repo .
+githarbor ws-status                              # local gix status + remote info
+githarbor current-pr                             # find open PR for current branch
 githarbor mcp --repo .                           # stdio MCP server
 ```
+
+Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of
+automatic `gh`/`glab`/`tea` config token discovery.
 
 ## Development
 
@@ -86,6 +137,9 @@ githarbor mcp --repo .                           # stdio MCP server
 mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
+
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender)
+mbx test -p githarbor --test live_forges -- --ignored --nocapture
 
 # Python bindings
 cd crates/githarbor-py && uv sync && uv run pytest -q

@@ -4,9 +4,18 @@ Async Python bindings for [`githarbor-rs`](https://github.com/phil65/githarbor-r
 for **GitHub**, **GitLab**, and **Gitea / Forgejo / Codeberg**, plus pure-Rust (`gix`) local
 workspace augmentation.
 
-- **~1 ms import time** (zero Pydantic / third-party Python forge SDK overhead)
+- **< 1 ms import time** (zero Pydantic / third-party Python forge SDK overhead)
 - **Async-only** backed by Tokio + `reqwest` (`rustls`)
+- **Host-scoped CLI credential discovery** from `gh`, `glab`, and `tea` auth configs (disable with `cli_credentials=False`)
 - Typed `.pyi` stubs included (`py.typed`)
+
+## Installation
+
+```bash
+uv add githarbor-rs
+# or
+pip install githarbor-rs
+```
 
 ## Quickstart
 
@@ -16,10 +25,14 @@ import githarbor_rs
 
 
 async def main() -> None:
-    repo = githarbor_rs.open("https://github.com/phil65/githarbor-rs")
+    repo = await githarbor_rs.open_auto("https://github.com/phil65/githarbor-rs")
     info = await repo.get_info()
-    issues = await repo.list_issues(state="open")
-    print(info.full_name, info.stars, len(issues))
+    issues = await repo.search_issues("Gitly")
+    hits = await repo.search_code("resolve_token", extension="rs")
+    print(info.full_name, info.stars, len(issues), len(hits))
+
+    # Upload a release asset from disk or raw bytes:
+    # await repo.upload_release_asset_file("v0.2.0", "dist/app.tar.gz")
 
     # Local checkout paired with its remote forge (via pure-Rust gix):
     ws = githarbor_rs.open_workspace(".")

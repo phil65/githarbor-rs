@@ -4,7 +4,8 @@
 //! `mbx test -p githarbor --test live_forges -- --ignored --nocapture`
 
 use githarbor::{
-    ClientOptions, ListCommitsOpts, ListIssuesOpts, ListReleasesOpts, open, open_auto,
+    ClientOptions, Error, ForgeKind, ListCommitsOpts, ListIssuesOpts, ListReleasesOpts,
+    SearchCodeOpts, SearchIssuesOpts, open, open_auto,
 };
 
 #[tokio::test]
@@ -42,14 +43,57 @@ async fn live_github_public_repo() {
 
     let status = repo.get_commit_status(&info.default_branch).await.unwrap();
     assert!(!status.sha.is_empty());
+
+    // Issue search works on public GitHub repos (verify against githarbor-rs which has issue #1)
+    let rs_repo = open(
+        "https://github.com/phil65/githarbor-rs",
+        ClientOptions::default(),
+    )
+    .unwrap();
+    let found_issues = rs_repo
+        .search_issues(
+            "Gitly",
+            &SearchIssuesOpts {
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!found_issues.is_empty());
+
+    // GitHub's /search/code requires authentication; validate shape when authenticated,
+    // or accept Error::Auth when running anonymously.
+    match rs_repo
+        .search_code(
+            "resolve_token",
+            &SearchCodeOpts {
+                extension: Some("rs".into()),
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(hits) => {
+            assert!(!hits.is_empty());
+            assert!(hits.iter().any(|h| h.path.ends_with(".rs")));
+        }
+        Err(Error::Auth(_)) => {
+            eprintln!("note: skipping GitHub /search/code assertion (unauthenticated)");
+        }
+        Err(other) => panic!("unexpected GitHub search_code error: {other}"),
+    }
 }
 
 #[tokio::test]
 #[ignore = "hits live GitLab API"]
 async fn live_gitlab_public_repo() {
+    // Disable local CLI credential discovery so an expired local `glab` token does not
+    // cause public GitLab endpoints to return 401.
     let repo = open(
         "https://gitlab.com/gitlab-org/gitlab-test",
-        ClientOptions::default(),
+        ClientOptions::default().with_cli_credentials(false),
     )
     .unwrap();
 
@@ -67,6 +111,39 @@ async fn live_gitlab_public_repo() {
         .await
         .unwrap();
     assert!(!commits.is_empty());
+
+    // Search issues on a public GitLab repo (returns Ok Vec even if empty)
+    let issues = repo
+        .search_issues(
+            "test",
+            &SearchIssuesOpts {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _ = issues;
+
+    // GitLab blob search may require authentication on gitlab.com
+    match repo
+        .search_code(
+            "README",
+            &SearchCodeOpts {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(hits) => {
+            let _ = hits;
+        }
+        Err(Error::Auth(_)) => {
+            eprintln!("note: skipping GitLab blob search assertion (unauthenticated)");
+        }
+        Err(other) => panic!("unexpected GitLab search_code error: {other}"),
+    }
 }
 
 #[tokio::test]
@@ -102,6 +179,28 @@ async fn live_codeberg_forgejo_public_repo() {
         .await
         .unwrap();
     assert!(!releases.is_empty());
+
+    let searched = repo
+        .search_issues(
+            "forgejo",
+            &SearchIssuesOpts {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!searched.is_empty());
+
+    assert!(!repo.capabilities().code_search);
+    assert!(matches!(
+        repo.search_code("forgejo", &SearchCodeOpts::default())
+            .await,
+        Err(Error::NotSupported {
+            feature: "code_search",
+            forge: ForgeKind::Gitea
+        })
+    ));
 }
 
 #[tokio::test]
