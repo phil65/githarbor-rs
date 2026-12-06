@@ -49,7 +49,7 @@ plus a single-binary **CLI & MCP server**.
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.5" # optional features: "local", "schema"
+  githarbor = "0.6" # optional features: "local", "schema"
   ```
 
 ## Workspace layout

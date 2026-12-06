@@ -5,6 +5,30 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-06
+
+### Added
+- **MCP Tool Annotations on all 80 tools**: every MCP tool declares explicit `ToolAnnotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP clients can
+  auto-approve read-only calls and gate destructive operations (`merge_pull_request`, `delete_*`,
+  `cancel_workflow_run`, `remove_*_reaction`, `request_json`).
+- **MCP Toolsets & `--read-only` filtering**:
+  - `githarbor mcp --read-only` strips all non-read-only tools directly from the `ToolRouter`.
+  - `githarbor mcp --toolset <full|core|ci|review|workspace>` restricts exposed tools to a focused
+    preset to reduce LLM schema context overhead.
+- **12 additional MCP tools closing core parity gaps**: `add_issue_comment`, `update_pull_request`,
+  `add_pr_review_comment`, `create_pull_request_from_diff`, `create_branch`, `get_commit`,
+  `search_commits`, `create_pr_from_current_branch`, `get_owner_user`, `list_owner_repositories`,
+  `create_repository`, and `watch_workflow_run`.
+- **`watch_workflow_run` MCP progress & cancellation**: streams `notifications/progress` updates on
+  each poll (when a `progressToken` is provided), respects client cancellation, and automatically
+  attaches compact `CiTriage` if the run finishes in a failed state.
+- **MCP Resources & URI Templates** (`githarbor://workspace/brief`, `githarbor://repo/info`,
+  `githarbor://ci/latest`, `githarbor://pr/{number}`, `githarbor://issue/{number}`,
+  `githarbor://ci/{run_id}`, `githarbor://file/{git_ref}/{path}`).
+- **MCP Workflow Prompts**: `review-pr`, `fix-ci`, `address-pr-feedback`, and `workspace-brief`,
+  plus server instructions guiding agents to prefer composite views and resources.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added
@@ -156,6 +180,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
   (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
 
+[0.6.0]: https://github.com/phil65/githarbor-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/phil65/githarbor-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/phil65/githarbor-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/phil65/githarbor-rs/compare/v0.3.1...v0.4.0
