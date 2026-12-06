@@ -326,3 +326,285 @@ async fn mcp_composite_pr_context_and_triage_ci_work() {
         "error: unused import\n"
     );
 }
+
+#[test]
+fn mcp_annotations_read_only_and_toolsets_filter_accurately() {
+    let full = GitHarborMcp::new(None, ClientOptions::default());
+    let all_tools = full.registered_tools();
+    assert!(
+        all_tools.len() >= 75,
+        "expected ~80 tools, got {}",
+        all_tools.len()
+    );
+
+    // Every single tool MUST declare explicit ToolAnnotations with read_only_hint set.
+    for tool in &all_tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("tool '{}' missing annotations", tool.name));
+        assert!(
+            ann.read_only_hint.is_some(),
+            "tool '{}' missing read_only_hint",
+            tool.name
+        );
+    }
+
+    // Spot-check destructive hints on dangerous mutations.
+    let merge = all_tools
+        .iter()
+        .find(|t| t.name == "merge_pull_request")
+        .unwrap();
+    assert_eq!(
+        merge.annotations.as_ref().unwrap().destructive_hint,
+        Some(true)
+    );
+    assert_eq!(
+        merge.annotations.as_ref().unwrap().read_only_hint,
+        Some(false)
+    );
+
+    // Capabilities must advertise tools, resources, and prompts.
+    let info = full.get_info();
+    assert!(info.capabilities.tools.is_some());
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.prompts.is_some());
+
+    // --read-only strips every mutation & destructive tool.
+    let ro = GitHarborMcp::new_with_config(
+        None,
+        ClientOptions::default(),
+        McpConfig {
+            read_only: true,
+            toolset: McpToolset::Full,
+        },
+    );
+    let ro_tools = ro.registered_tools();
+    assert!(!ro_tools.is_empty());
+    assert!(ro_tools.len() < all_tools.len());
+    for tool in &ro_tools {
+        assert_eq!(
+            tool.annotations.as_ref().and_then(|a| a.read_only_hint),
+            Some(true),
+            "non-read-only tool '{}' leaked into --read-only mode",
+            tool.name
+        );
+    }
+    assert!(!ro_tools.iter().any(|t| t.name == "merge_pull_request"));
+    assert!(!ro_tools.iter().any(|t| t.name == "request_json"));
+    assert!(ro_tools.iter().any(|t| t.name == "get_pr_context"));
+    assert!(ro_tools.iter().any(|t| t.name == "watch_workflow_run"));
+
+    // --toolset ci + --read-only keeps only read-only CI tools.
+    let ci_ro = GitHarborMcp::new_with_config(
+        None,
+        ClientOptions::default(),
+        McpConfig {
+            read_only: true,
+            toolset: McpToolset::Ci,
+        },
+    );
+    let ci_tools = ci_ro.registered_tools();
+    let ci_names: Vec<&str> = ci_tools.iter().map(|t| t.name.as_ref()).collect();
+    assert!(ci_names.contains(&"triage_ci"));
+    assert!(ci_names.contains(&"watch_workflow_run"));
+    assert!(!ci_names.contains(&"dispatch_workflow"));
+    assert!(!ci_names.contains(&"cancel_workflow_run"));
+    assert!(!ci_names.contains(&"create_issue"));
+}
+
+#[tokio::test]
+async fn mcp_resources_prompts_watch_and_new_tools_work() {
+    use rmcp::model::{GetPromptRequestParams, ResourceContents};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "githarbor",
+            "full_name": "phil65/githarbor",
+            "owner": { "login": "phil65" },
+            "default_branch": "main",
+            "html_url": "https://github.com/phil65/githarbor"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/README.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "README.md",
+            "sha": "abc",
+            "size": 5,
+            "content": "aGVsbG8="
+        })))
+        .mount(&server)
+        .await;
+
+    // watch_workflow_run: first poll returns in_progress, second poll returns completed/failure
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs/77"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 77,
+            "workflow_id": 1,
+            "name": "CI",
+            "status": "in_progress",
+            "conclusion": null
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs/77"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 77,
+            "workflow_id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "failure"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs/77/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [{
+                "id": 88,
+                "run_id": 77,
+                "name": "test",
+                "status": "completed",
+                "conclusion": "failure",
+                "steps": [{ "name": "cargo test", "status": "completed", "conclusion": "failure", "number": 1 }]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/jobs/88/logs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("test failed!\n"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/issues/1/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 501,
+            "body": "hello issue",
+            "user": { "login": "phil65" },
+            "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/phil65/repos"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "githarbor",
+                "full_name": "phil65/githarbor",
+                "owner": { "login": "phil65" },
+                "default_branch": "main",
+                "html_url": "https://github.com/phil65/githarbor"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    let mcp = GitHarborMcp::new(
+        Some("https://github.com/phil65/githarbor".into()),
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_mcp")
+            .with_cli_credentials(false),
+    );
+
+    // Static resources + templates + URI reads
+    assert_eq!(resources::list_static_resources().resources.len(), 3);
+    assert_eq!(resources::list_templates().resource_templates.len(), 4);
+
+    let info_res = resources::read_uri(&mcp, "githarbor://repo/info")
+        .await
+        .unwrap();
+    match &info_res.contents[0] {
+        ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        } => {
+            assert_eq!(mime_type.as_deref(), Some("application/json"));
+            assert!(text.contains("phil65/githarbor"));
+        }
+        _ => panic!("expected text resource"),
+    }
+
+    let file_res = resources::read_uri(&mcp, "githarbor://file/main/README.md")
+        .await
+        .unwrap();
+    match &file_res.contents[0] {
+        ResourceContents::TextResourceContents { text, .. } => assert_eq!(text, "hello"),
+        _ => panic!("expected text resource"),
+    }
+
+    assert!(
+        resources::read_uri(&mcp, "githarbor://unknown/foo")
+            .await
+            .is_err()
+    );
+
+    // watch_workflow_run polls until terminal (in_progress -> completed/failure) and auto-attaches CiTriage
+    let watch_json = mcp
+        .watch_workflow_run_inner(
+            WatchWorkflowRunParam {
+                repo: None,
+                run_id: Some("77".into()),
+                branch: None,
+                interval_secs: Some(1),
+                timeout_secs: Some(10),
+                include_triage: Some(true),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let watched: serde_json::Value = serde_json::from_str(&watch_json).unwrap();
+    assert_eq!(watched["failed"], true);
+    assert_eq!(watched["polls"], 2);
+    assert_eq!(
+        watched["triage"]["failed_jobs"][0]["log_tail"],
+        "test failed!\n"
+    );
+
+    // Prompts
+    assert_eq!(prompts::list_all_prompts().prompts.len(), 4);
+    let mut args = serde_json::Map::new();
+    args.insert("run_id".into(), serde_json::Value::String("77".into()));
+    let prompt = prompts::render_prompt(
+        &mcp,
+        GetPromptRequestParams::new("fix-ci").with_arguments(args),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prompt.messages.len(), 1);
+
+    // New tools: add_issue_comment & list_owner_repositories
+    let cmt = mcp
+        .add_issue_comment(Parameters(CommentParam {
+            repo: None,
+            number: 1,
+            body: "hello issue".into(),
+        }))
+        .await
+        .unwrap();
+    assert!(cmt.contains("hello issue"));
+
+    let repos = mcp
+        .list_owner_repositories(Parameters(ListOwnerReposParam {
+            owner_url: "https://github.com/phil65".into(),
+            limit: Some(5),
+        }))
+        .await
+        .unwrap();
+    assert!(repos.contains("phil65/githarbor"));
+}

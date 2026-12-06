@@ -143,8 +143,20 @@ pub(crate) async fn run_meta_and_server_commands(
                 println!("removed reaction '{reaction}' from #{number}");
             }
         }
-        MetaCommand::Mcp { repo } => {
-            mcp::serve_stdio_with_opts(repo.clone(), build_opts(cli)).await?;
+        MetaCommand::Mcp {
+            repo,
+            read_only,
+            toolset,
+        } => {
+            mcp::serve_stdio_with_config(
+                repo.clone(),
+                build_opts(cli),
+                mcp::McpConfig {
+                    read_only: *read_only,
+                    toolset: *toolset,
+                },
+            )
+            .await?;
         }
     }
     Ok(())

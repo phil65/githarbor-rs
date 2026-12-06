@@ -143,7 +143,8 @@ githarbor labels && githarbor milestones
 githarbor completions zsh > _githarbor           # bash | zsh | fish | elvish | powershell
 githarbor ws-status                              # local gix status + remote info
 githarbor current-pr                             # find open PR for current branch
-githarbor mcp --repo .                           # stdio MCP server
+githarbor mcp --repo .                           # stdio MCP server (tools + resources + prompts)
+githarbor mcp --toolset review --read-only       # scope exposed MCP tools (full|core|ci|review|workspace)
 ```
 
 Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of

@@ -446,3 +446,118 @@ pub struct WorkspaceBriefParam {
     /// Maximum trailing bytes kept per failing job log (default: 8192).
     pub max_log_bytes_per_job: Option<usize>,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdatePrParam {
+    pub repo: Option<String>,
+    /// Pull / merge request number.
+    pub number: u64,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    /// New state: `open` or `closed`.
+    pub state: Option<String>,
+    /// Retarget base branch.
+    pub base_branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddPrReviewCommentParam {
+    pub repo: Option<String>,
+    /// Pull / merge request number.
+    pub number: u64,
+    /// Review comment body.
+    pub body: String,
+    /// Commit SHA on the PR head to anchor the review comment.
+    pub commit_id: String,
+    /// Relative file path in the diff.
+    pub path: String,
+    /// Line number in the new file.
+    pub line: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreatePrFromDiffParam {
+    pub repo: Option<String>,
+    pub title: String,
+    pub body: Option<String>,
+    pub base_branch: String,
+    /// Unified diff text to apply on a newly created remote branch.
+    pub diff: String,
+    pub head_branch: Option<String>,
+    pub draft: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateBranchParam {
+    pub repo: Option<String>,
+    /// Name of the new branch.
+    pub name: String,
+    /// Base commit SHA or branch name to branch from.
+    pub base_commit: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetCommitParam {
+    pub repo: Option<String>,
+    /// Commit SHA or ref.
+    pub sha: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchCommitsParam {
+    pub repo: Option<String>,
+    /// Search query matched against commit messages.
+    pub query: String,
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PrFromCurrentBranchParam {
+    /// Local checkout path (defaults to ".").
+    pub path: Option<String>,
+    /// Optional Git remote name (defaults to "origin").
+    pub remote: Option<String>,
+    pub title: String,
+    pub body: Option<String>,
+    pub base_branch: Option<String>,
+    pub draft: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OwnerParam {
+    /// Owner/user/organization URL (e.g. `https://github.com/phil65`).
+    pub owner_url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListOwnerReposParam {
+    /// Owner/user/organization URL (e.g. `https://github.com/phil65`).
+    pub owner_url: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateRepoParam {
+    /// Owner/user/organization URL (e.g. `https://github.com/phil65`).
+    pub owner_url: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub private: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WatchWorkflowRunParam {
+    pub repo: Option<String>,
+    /// Workflow / pipeline run ID (omit to watch the latest run).
+    pub run_id: Option<String>,
+    /// Optional branch filter when `run_id` is omitted.
+    pub branch: Option<String>,
+    /// Poll interval in seconds (default: 5).
+    pub interval_secs: Option<u64>,
+    /// Maximum seconds to wait before timing out (default: 600).
+    pub timeout_secs: Option<u64>,
+    /// Automatically attach compact `CiTriage` if the run finishes in a failed state (default: true).
+    pub include_triage: Option<bool>,
+}

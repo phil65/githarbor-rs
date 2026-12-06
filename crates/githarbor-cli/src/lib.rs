@@ -685,6 +685,12 @@ pub enum MetaCommand {
         /// Optional default repository URL or local checkout path.
         #[arg(long)]
         repo: Option<String>,
+        /// Expose only read-only tools (blocks all write and destructive operations).
+        #[arg(long)]
+        read_only: bool,
+        /// Restrict exposed tools to a focused preset (`full`, `core`, `ci`, `review`, `workspace`).
+        #[arg(long, value_enum, default_value_t = mcp::McpToolset::Full)]
+        toolset: mcp::McpToolset,
     },
 }
 

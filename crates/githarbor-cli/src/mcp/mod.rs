@@ -1,4 +1,6 @@
 mod params;
+mod prompts;
+mod resources;
 #[cfg(test)]
 mod tests;
 
@@ -6,20 +8,34 @@ pub use params::*;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use clap::ValueEnum;
 use githarbor::{
-    CiTriageOpts, ClientOptions, CreateIssue, CreateLabel, CreateMilestone, CreatePrFromLocalDiff,
-    CreatePullRequest, CreateRelease, DispatchWorkflow, ForgeKind, GetLatestReleaseOpts,
-    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    PrContextOpts, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts,
-    SearchIssuesOpts, SubmitReview, UpdateIssue, Workspace, WorkspaceBriefOpts, open_auto,
+    CiTriageOpts, ClientOptions, CreateIssue, CreateLabel, CreateMilestone,
+    CreatePrFromCurrentBranch, CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DispatchWorkflow, ForgeKind,
+    GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, PrContextOpts, PullRequestStateFilter,
+    Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview,
+    UpdateIssue, UpdatePullRequest, Workspace, WorkspaceBriefOpts, open_auto, open_owner,
     open_workspace_auto,
 };
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
+use rmcp::model::{
+    GetPromptRequestParams, GetPromptResponse, Implementation, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ProgressNotificationParam, ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities,
+    ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::Serialize;
 use tokio::sync::RwLock;
+
+use crate::{is_failed_run, is_terminal_run_status};
 
 const MAX_CACHED_HANDLES: usize = 64;
 const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -28,7 +44,126 @@ const DEFAULT_MAX_TREE_ENTRIES: usize = 500;
 type RepoCache = Arc<RwLock<HashMap<String, Repository>>>;
 type WorkspaceCache = Arc<RwLock<HashMap<(String, Option<String>), Workspace>>>;
 
-/// MCP server exposing GitHarbor repository operations over stdio.
+/// Toolset preset controlling which MCP tools are exposed to reduce LLM schema context footprint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum McpToolset {
+    /// Expose every tool (default).
+    #[default]
+    Full,
+    /// Repo metadata, files/search, issues, PRs, composite views, and raw API escape hatch.
+    Core,
+    /// CI/CD workflows, runs, jobs, logs, artifacts, watch/triage, commit statuses, and workspace brief.
+    Ci,
+    /// PR context, diff, files, comments, review threads, reviews, reactions, and workspace brief.
+    Review,
+    /// Local gix workspace tools plus composite views (`get_workspace_brief`, `get_pr_context`, `triage_ci`).
+    Workspace,
+}
+
+impl McpToolset {
+    fn allows(&self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => matches!(
+                tool_name,
+                "get_repo_info"
+                    | "list_branches"
+                    | "create_branch"
+                    | "list_tags"
+                    | "get_commit"
+                    | "list_commits"
+                    | "search_commits"
+                    | "compare_branches"
+                    | "get_file"
+                    | "list_tree"
+                    | "search_issues"
+                    | "search_code"
+                    | "list_issues"
+                    | "get_issue"
+                    | "create_issue"
+                    | "update_issue"
+                    | "add_issue_comment"
+                    | "list_pull_requests"
+                    | "get_pull_request"
+                    | "create_pull_request"
+                    | "update_pull_request"
+                    | "create_pull_request_from_diff"
+                    | "get_commit_status"
+                    | "get_pr_context"
+                    | "triage_ci"
+                    | "get_workspace_brief"
+                    | "request_json"
+            ),
+            Self::Ci => matches!(
+                tool_name,
+                "get_repo_info"
+                    | "get_commit_status"
+                    | "list_workflow_runs"
+                    | "list_workflow_jobs"
+                    | "get_job_logs"
+                    | "dispatch_workflow"
+                    | "rerun_workflow_run"
+                    | "cancel_workflow_run"
+                    | "list_workflow_artifacts"
+                    | "download_workflow_artifact"
+                    | "watch_workflow_run"
+                    | "triage_ci"
+                    | "get_workspace_brief"
+            ),
+            Self::Review => matches!(
+                tool_name,
+                "get_repo_info"
+                    | "list_pull_requests"
+                    | "get_pull_request"
+                    | "update_pull_request"
+                    | "get_pr_diff"
+                    | "list_pr_files"
+                    | "list_pr_comments"
+                    | "add_pr_comment"
+                    | "add_pr_review_comment"
+                    | "update_pr_comment"
+                    | "delete_pr_comment"
+                    | "submit_pr_review"
+                    | "merge_pull_request"
+                    | "list_pr_review_threads"
+                    | "reply_pr_review_thread"
+                    | "resolve_pr_review_thread"
+                    | "list_pr_reactions"
+                    | "add_pr_reaction"
+                    | "remove_pr_reaction"
+                    | "list_comment_reactions"
+                    | "add_comment_reaction"
+                    | "remove_comment_reaction"
+                    | "get_commit_status"
+                    | "get_pr_context"
+                    | "get_workspace_brief"
+            ),
+            Self::Workspace => matches!(
+                tool_name,
+                "workspace_status"
+                    | "workspace_diff"
+                    | "workspace_current_pr"
+                    | "workspace_current_status"
+                    | "create_pr_from_current_branch"
+                    | "create_pr_from_local_diff"
+                    | "get_workspace_brief"
+                    | "get_pr_context"
+                    | "triage_ci"
+            ),
+        }
+    }
+}
+
+/// Configuration for [`GitHarborMcp`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct McpConfig {
+    /// Expose only tools annotated with `readOnlyHint = true` (blocks all mutations & destructive ops).
+    pub read_only: bool,
+    /// Toolset preset controlling which tool categories are registered.
+    pub toolset: McpToolset,
+}
+
+/// MCP server exposing GitHarbor repository operations, resources, and workflow prompts over stdio.
 ///
 /// Caches opened [`Repository`] and [`Workspace`] handles so repeated tool calls reuse the
 /// underlying `reqwest` connection pool, in-memory ETag (`304 Not Modified`) cache, and
@@ -39,19 +174,56 @@ pub struct GitHarborMcp {
     base_opts: ClientOptions,
     repos: RepoCache,
     workspaces: WorkspaceCache,
+    tool_router: ToolRouter<Self>,
 }
 
 impl GitHarborMcp {
     pub fn new(default_repo: Option<String>, base_opts: ClientOptions) -> Self {
+        Self::new_with_config(default_repo, base_opts, McpConfig::default())
+    }
+
+    pub fn new_with_config(
+        default_repo: Option<String>,
+        base_opts: ClientOptions,
+        config: McpConfig,
+    ) -> Self {
+        let mut router = Self::tool_router();
+        let to_remove: Vec<String> = router
+            .list_all()
+            .into_iter()
+            .filter(|t| {
+                let allowed_by_set = config.toolset.allows(t.name.as_ref());
+                let is_ro = t
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    .unwrap_or(false);
+                !allowed_by_set || (config.read_only && !is_ro)
+            })
+            .map(|t| t.name.into_owned())
+            .collect();
+        for name in to_remove {
+            router.remove_route(&name);
+        }
+
         Self {
             default_repo,
             base_opts,
             repos: Arc::new(RwLock::new(HashMap::new())),
             workspaces: Arc::new(RwLock::new(HashMap::new())),
+            tool_router: router,
         }
     }
 
-    async fn resolve_repo(&self, repo_arg: Option<&str>) -> Result<Repository, McpError> {
+    /// Return the filtered list of registered MCP tools (useful for inspection and testing).
+    pub fn registered_tools(&self) -> Vec<Tool> {
+        self.tool_router.list_all()
+    }
+
+    pub(crate) async fn resolve_repo(
+        &self,
+        repo_arg: Option<&str>,
+    ) -> Result<Repository, McpError> {
         let target = repo_arg.or(self.default_repo.as_deref()).unwrap_or(".");
         if let Some(cached) = self.repos.read().await.get(target).cloned() {
             return Ok(cached);
@@ -67,7 +239,7 @@ impl GitHarborMcp {
         Ok(repo)
     }
 
-    async fn resolve_workspace(
+    pub(crate) async fn resolve_workspace(
         &self,
         path_arg: Option<&str>,
         remote: Option<&str>,
@@ -87,6 +259,105 @@ impl GitHarborMcp {
         cache.insert(key, ws.clone());
         Ok(ws)
     }
+
+    pub(crate) async fn watch_workflow_run_inner(
+        &self,
+        p: WatchWorkflowRunParam,
+        ctx: Option<&RequestContext<RoleServer>>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let interval = Duration::from_secs(p.interval_secs.unwrap_or(5).max(1));
+        let max_wait = Duration::from_secs(p.timeout_secs.unwrap_or(600).max(1));
+        let include_triage = p.include_triage.unwrap_or(true);
+        let progress_token = ctx.and_then(|c| c.meta.get_progress_token());
+
+        let target_id = match p.run_id {
+            Some(id) => id,
+            None => repo
+                .list_workflow_runs(&ListWorkflowRunsOpts {
+                    branch: p.branch.clone(),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await
+                .map_err(map_err)?
+                .into_iter()
+                .next()
+                .map(|r| r.id)
+                .ok_or_else(|| McpError::invalid_params("no workflow runs found to watch", None))?,
+        };
+
+        let start = Instant::now();
+        let mut poll_count = 0u64;
+        let final_run = loop {
+            let run = repo.get_workflow_run(&target_id).await.map_err(map_err)?;
+            poll_count += 1;
+
+            if let (Some(c), Some(tok)) = (ctx, progress_token.clone()) {
+                let elapsed = start.elapsed().as_secs();
+                let msg = format!(
+                    "Run #{} '{}' [{} / {}] ({elapsed}s elapsed)",
+                    run.id,
+                    run.name,
+                    run.status,
+                    run.conclusion.as_deref().unwrap_or("pending")
+                );
+                let _ = c
+                    .peer
+                    .notify_progress(
+                        ProgressNotificationParam::new(tok, poll_count as f64).with_message(msg),
+                    )
+                    .await;
+            }
+
+            if is_terminal_run_status(&run.status) {
+                break run;
+            }
+            if start.elapsed() >= max_wait {
+                return Err(McpError::internal_error(
+                    format!(
+                        "timed out after {}s waiting for workflow run {}",
+                        max_wait.as_secs(),
+                        run.id
+                    ),
+                    None,
+                ));
+            }
+
+            if let Some(c) = ctx {
+                tokio::select! {
+                    () = c.ct.cancelled() => {
+                        return Err(McpError::internal_error(
+                            format!("cancelled watching workflow run {}", run.id),
+                            None,
+                        ));
+                    }
+                    () = tokio::time::sleep(interval) => {}
+                }
+            } else {
+                tokio::time::sleep(interval).await;
+            }
+        };
+
+        let failed = is_failed_run(&final_run.status, final_run.conclusion.as_deref());
+        let triage = if failed && include_triage {
+            repo.ci_triage(&CiTriageOpts {
+                run_id: Some(final_run.id.clone()),
+                ..Default::default()
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        to_json_text(&serde_json::json!({
+            "run": final_run,
+            "failed": failed,
+            "polls": poll_count,
+            "triage": triage,
+        }))
+    }
 }
 
 fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
@@ -105,19 +376,24 @@ fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
     out
 }
 
-fn to_json_text<T: Serialize>(value: &T) -> Result<String, McpError> {
+pub(crate) fn to_json_text<T: Serialize>(value: &T) -> Result<String, McpError> {
     serde_json::to_string_pretty(value)
         .map_err(|e| McpError::internal_error(format!("serialization error: {e}"), None))
 }
 
-fn map_err(e: githarbor::Error) -> McpError {
+pub(crate) fn map_err(e: githarbor::Error) -> McpError {
     McpError::internal_error(e.to_string(), None)
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl GitHarborMcp {
     /// Get repository metadata (stars, default branch, description, topics, license, etc.).
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_repo_info(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -128,7 +404,12 @@ impl GitHarborMcp {
     }
 
     /// List all branches in a repository.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_branches(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -139,7 +420,12 @@ impl GitHarborMcp {
     }
 
     /// List all tags in a repository.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_tags(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -150,7 +436,12 @@ impl GitHarborMcp {
     }
 
     /// List commits in a repository with optional branch, author, path, and limit filters.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_commits(
         &self,
         Parameters(p): Parameters<ListCommitsParam>,
@@ -170,7 +461,12 @@ impl GitHarborMcp {
     }
 
     /// Compare two branches or commits and return commits + changed files.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn compare_branches(
         &self,
         Parameters(p): Parameters<CompareParam>,
@@ -184,7 +480,12 @@ impl GitHarborMcp {
     }
 
     /// List repository issues.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_issues(
         &self,
         Parameters(p): Parameters<ListIssuesParam>,
@@ -208,7 +509,12 @@ impl GitHarborMcp {
     }
 
     /// Get a single issue by number.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_issue(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -219,7 +525,12 @@ impl GitHarborMcp {
     }
 
     /// Create a new issue.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_issue(
         &self,
         Parameters(p): Parameters<CreateIssueParam>,
@@ -238,7 +549,12 @@ impl GitHarborMcp {
     }
 
     /// List pull / merge requests.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_pull_requests(
         &self,
         Parameters(p): Parameters<ListPrsParam>,
@@ -262,7 +578,12 @@ impl GitHarborMcp {
     }
 
     /// Get a single pull / merge request by number.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_pull_request(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -273,7 +594,12 @@ impl GitHarborMcp {
     }
 
     /// Create a new pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_pull_request(
         &self,
         Parameters(p): Parameters<CreatePrParam>,
@@ -293,7 +619,12 @@ impl GitHarborMcp {
     }
 
     /// Add a comment to a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn add_pr_comment(
         &self,
         Parameters(p): Parameters<CommentParam>,
@@ -307,7 +638,12 @@ impl GitHarborMcp {
     }
 
     /// List repository releases.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_releases(
         &self,
         Parameters(p): Parameters<ListReleasesParam>,
@@ -325,7 +661,12 @@ impl GitHarborMcp {
     }
 
     /// Get the latest release of a repository.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_latest_release(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -339,7 +680,12 @@ impl GitHarborMcp {
     }
 
     /// Fetch the UTF-8 contents of a file from a repository.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_file(
         &self,
         Parameters(p): Parameters<GetFileParam>,
@@ -356,7 +702,12 @@ impl GitHarborMcp {
     }
 
     /// List files and directories in a repository tree.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_tree(
         &self,
         Parameters(p): Parameters<ListTreeParam>,
@@ -378,7 +729,12 @@ impl GitHarborMcp {
     }
 
     /// Get repository language statistics.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_languages(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -389,7 +745,12 @@ impl GitHarborMcp {
     }
 
     /// Get repository contributors sorted by commit count.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_contributors(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -406,7 +767,12 @@ impl GitHarborMcp {
     }
 
     /// Get combined CI / commit status checks for a git ref or SHA.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_commit_status(
         &self,
         Parameters(p): Parameters<StatusParam>,
@@ -417,7 +783,12 @@ impl GitHarborMcp {
     }
 
     /// Fetch the raw unified diff of a pull / merge request (truncated to `max_bytes`, default 256 KiB).
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_pr_diff(
         &self,
         Parameters(p): Parameters<PrDiffParam>,
@@ -431,7 +802,12 @@ impl GitHarborMcp {
     }
 
     /// List files changed by a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_pr_files(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -442,7 +818,12 @@ impl GitHarborMcp {
     }
 
     /// List comments on an issue.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_issue_comments(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -453,7 +834,12 @@ impl GitHarborMcp {
     }
 
     /// List comments on a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_pr_comments(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -464,7 +850,12 @@ impl GitHarborMcp {
     }
 
     /// Update an issue's title, body, state, labels, or assignees.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn update_issue(
         &self,
         Parameters(p): Parameters<UpdateIssueParam>,
@@ -498,7 +889,12 @@ impl GitHarborMcp {
     }
 
     /// Submit a review (approve, request_changes, or comment) on a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn submit_pr_review(
         &self,
         Parameters(p): Parameters<SubmitReviewParam>,
@@ -522,7 +918,12 @@ impl GitHarborMcp {
     }
 
     /// Merge a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn merge_pull_request(
         &self,
         Parameters(p): Parameters<MergePrParam>,
@@ -549,7 +950,12 @@ impl GitHarborMcp {
     }
 
     /// Create a new repository release.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_release(
         &self,
         Parameters(p): Parameters<CreateReleaseParam>,
@@ -570,7 +976,12 @@ impl GitHarborMcp {
     }
 
     /// Upload a local file as an asset attached to an existing release.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn upload_release_asset(
         &self,
         Parameters(p): Parameters<UploadReleaseAssetParam>,
@@ -590,7 +1001,12 @@ impl GitHarborMcp {
     }
 
     /// Search issues within a repository by query, optional state, and labels.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn search_issues(
         &self,
         Parameters(p): Parameters<SearchIssuesParam>,
@@ -618,7 +1034,12 @@ impl GitHarborMcp {
     }
 
     /// Search code within a repository by query with optional ref, path, and extension filters.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn search_code(
         &self,
         Parameters(p): Parameters<SearchCodeParam>,
@@ -640,7 +1061,12 @@ impl GitHarborMcp {
     }
 
     /// Raw authenticated REST API escape hatch against the forge base URL.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn request_json(
         &self,
         Parameters(p): Parameters<RawRequestParam>,
@@ -654,7 +1080,12 @@ impl GitHarborMcp {
     }
 
     /// Inspect local Git checkout status (branch, HEAD SHA, changed files) paired with remote forge metadata.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn workspace_status(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
@@ -667,7 +1098,12 @@ impl GitHarborMcp {
     }
 
     /// Compute a pure-Rust unified diff of local workspace changes (or between a base ref and HEAD).
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn workspace_diff(
         &self,
         Parameters(p): Parameters<WorkspaceDiffParam>,
@@ -685,7 +1121,12 @@ impl GitHarborMcp {
     }
 
     /// Find the open remote pull / merge request matching the local checkout's current branch.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn workspace_current_pr(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
@@ -698,7 +1139,12 @@ impl GitHarborMcp {
     }
 
     /// Fetch remote CI / commit status checks for the local checkout's HEAD commit.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn workspace_current_status(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
@@ -711,7 +1157,12 @@ impl GitHarborMcp {
     }
 
     /// List CI/CD workflow or pipeline runs with optional workflow, branch, and status filters.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_workflow_runs(
         &self,
         Parameters(p): Parameters<ListWorkflowRunsParam>,
@@ -730,7 +1181,12 @@ impl GitHarborMcp {
     }
 
     /// List jobs and steps inside a CI/CD workflow or pipeline run.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_workflow_jobs(
         &self,
         Parameters(p): Parameters<RunIdParam>,
@@ -741,7 +1197,12 @@ impl GitHarborMcp {
     }
 
     /// Fetch raw plain-text log output for a CI/CD job.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_job_logs(
         &self,
         Parameters(p): Parameters<JobIdParam>,
@@ -752,7 +1213,12 @@ impl GitHarborMcp {
     }
 
     /// Trigger a manual CI/CD workflow dispatch / pipeline run on a branch or tag.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn dispatch_workflow(
         &self,
         Parameters(p): Parameters<DispatchWorkflowParam>,
@@ -773,7 +1239,12 @@ impl GitHarborMcp {
     }
 
     /// Rerun a CI/CD workflow or pipeline run (optionally only failed jobs on GitHub).
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn rerun_workflow_run(
         &self,
         Parameters(p): Parameters<RerunWorkflowParam>,
@@ -786,7 +1257,12 @@ impl GitHarborMcp {
     }
 
     /// Cancel a running CI/CD workflow or pipeline run.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn cancel_workflow_run(
         &self,
         Parameters(p): Parameters<RunIdParam>,
@@ -797,7 +1273,12 @@ impl GitHarborMcp {
     }
 
     /// List downloadable build / CI artifacts produced by a workflow or pipeline run.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_workflow_artifacts(
         &self,
         Parameters(p): Parameters<RunIdParam>,
@@ -811,7 +1292,12 @@ impl GitHarborMcp {
     }
 
     /// Download a workflow or pipeline artifact archive to a local file path.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn download_workflow_artifact(
         &self,
         Parameters(p): Parameters<DownloadArtifactParam>,
@@ -829,7 +1315,12 @@ impl GitHarborMcp {
     }
 
     /// List repository labels.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_labels(
         &self,
         Parameters(p): Parameters<RepoParam>,
@@ -840,7 +1331,12 @@ impl GitHarborMcp {
     }
 
     /// Create a repository label.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_label(
         &self,
         Parameters(p): Parameters<CreateLabelParam>,
@@ -858,7 +1354,12 @@ impl GitHarborMcp {
     }
 
     /// Delete a repository label by name.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn delete_label(
         &self,
         Parameters(p): Parameters<DeleteLabelParam>,
@@ -869,7 +1370,12 @@ impl GitHarborMcp {
     }
 
     /// List repository milestones.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_milestones(
         &self,
         Parameters(p): Parameters<ListMilestonesParam>,
@@ -886,7 +1392,12 @@ impl GitHarborMcp {
     }
 
     /// Create a repository milestone.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_milestone(
         &self,
         Parameters(p): Parameters<CreateMilestoneParam>,
@@ -904,7 +1415,12 @@ impl GitHarborMcp {
     }
 
     /// List emoji reactions on an issue.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_issue_reactions(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -915,7 +1431,12 @@ impl GitHarborMcp {
     }
 
     /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to an issue.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn add_issue_reaction(
         &self,
         Parameters(p): Parameters<AddReactionParam>,
@@ -929,7 +1450,12 @@ impl GitHarborMcp {
     }
 
     /// Remove an emoji reaction (by emoji shortcode or reaction ID) from an issue.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn remove_issue_reaction(
         &self,
         Parameters(p): Parameters<RemoveReactionParam>,
@@ -946,7 +1472,12 @@ impl GitHarborMcp {
     }
 
     /// List emoji reactions on a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_pr_reactions(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -957,7 +1488,12 @@ impl GitHarborMcp {
     }
 
     /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn add_pr_reaction(
         &self,
         Parameters(p): Parameters<AddReactionParam>,
@@ -971,7 +1507,12 @@ impl GitHarborMcp {
     }
 
     /// Remove an emoji reaction (by emoji shortcode or reaction ID) from a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn remove_pr_reaction(
         &self,
         Parameters(p): Parameters<RemoveReactionParam>,
@@ -988,7 +1529,12 @@ impl GitHarborMcp {
     }
 
     /// Edit an existing issue comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn update_issue_comment(
         &self,
         Parameters(p): Parameters<UpdateCommentParam>,
@@ -1002,7 +1548,12 @@ impl GitHarborMcp {
     }
 
     /// Delete an existing issue comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn delete_issue_comment(
         &self,
         Parameters(p): Parameters<DeleteCommentParam>,
@@ -1019,7 +1570,12 @@ impl GitHarborMcp {
     }
 
     /// Edit an existing pull / merge request comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn update_pr_comment(
         &self,
         Parameters(p): Parameters<UpdateCommentParam>,
@@ -1033,7 +1589,12 @@ impl GitHarborMcp {
     }
 
     /// Delete an existing pull / merge request comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn delete_pr_comment(
         &self,
         Parameters(p): Parameters<DeleteCommentParam>,
@@ -1050,7 +1611,12 @@ impl GitHarborMcp {
     }
 
     /// List emoji reactions on an issue or pull/merge request comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_comment_reactions(
         &self,
         Parameters(p): Parameters<ListCommentReactionsParam>,
@@ -1064,7 +1630,12 @@ impl GitHarborMcp {
     }
 
     /// Add an emoji reaction to an issue or pull/merge request comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn add_comment_reaction(
         &self,
         Parameters(p): Parameters<AddCommentReactionParam>,
@@ -1083,7 +1654,12 @@ impl GitHarborMcp {
     }
 
     /// Remove an emoji reaction from an issue or pull/merge request comment.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn remove_comment_reaction(
         &self,
         Parameters(p): Parameters<RemoveCommentReactionParam>,
@@ -1106,7 +1682,12 @@ impl GitHarborMcp {
     }
 
     /// List line-level code review discussion threads (including resolved status) on a pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn list_pr_review_threads(
         &self,
         Parameters(p): Parameters<NumberParam>,
@@ -1120,7 +1701,12 @@ impl GitHarborMcp {
     }
 
     /// Reply to a pull / merge request review discussion thread.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn reply_pr_review_thread(
         &self,
         Parameters(p): Parameters<ReplyReviewThreadParam>,
@@ -1134,7 +1720,12 @@ impl GitHarborMcp {
     }
 
     /// Resolve or unresolve a pull / merge request review discussion thread.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn resolve_pr_review_thread(
         &self,
         Parameters(p): Parameters<ResolveReviewThreadParam>,
@@ -1151,7 +1742,12 @@ impl GitHarborMcp {
     }
 
     /// Turn uncommitted local workspace edits directly into a remote pull / merge request.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
     pub async fn create_pr_from_local_diff(
         &self,
         Parameters(p): Parameters<PrFromLocalDiffParam>,
@@ -1175,7 +1771,12 @@ impl GitHarborMcp {
 
     /// Gather complete, token-budgeted PR context in one call: metadata, combined CI/Check Runs
     /// status, changed files, unresolved review threads, and size-capped unified diff.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_pr_context(
         &self,
         Parameters(p): Parameters<GetPrContextParam>,
@@ -1195,7 +1796,12 @@ impl GitHarborMcp {
 
     /// Triage a CI workflow / pipeline run in one call: finds failing jobs, extracts failed step
     /// names, and fetches ANSI-stripped, tail-truncated failure logs concurrently.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn triage_ci(
         &self,
         Parameters(p): Parameters<TriageCiParam>,
@@ -1222,7 +1828,12 @@ impl GitHarborMcp {
 
     /// Single-call workspace orientation: local git status, open PR for the current branch,
     /// combined CI status, unresolved review threads, and failing CI triage when CI is red.
-    #[tool]
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
     pub async fn get_workspace_brief(
         &self,
         Parameters(p): Parameters<WorkspaceBriefParam>,
@@ -1242,6 +1853,343 @@ impl GitHarborMcp {
         }
         let brief = ws.brief(&opts).await.map_err(map_err)?;
         to_json_text(&brief)
+    }
+
+    /// Add a comment to an issue.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn add_issue_comment(
+        &self,
+        Parameters(p): Parameters<CommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comment = repo
+            .add_issue_comment(p.number, &p.body)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Update an existing pull / merge request (title, body, state, or base branch).
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn update_pull_request(
+        &self,
+        Parameters(p): Parameters<UpdatePrParam>,
+    ) -> Result<String, McpError> {
+        let state = match p.state.as_deref() {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("invalid state '{other}' (expected 'open' or 'closed')"),
+                    None,
+                ));
+            }
+            None => None,
+        };
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let pr = repo
+            .update_pull_request(
+                p.number,
+                &UpdatePullRequest {
+                    title: p.title,
+                    body: p.body,
+                    state,
+                    base_branch: p.base_branch,
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&pr)
+    }
+
+    /// Post an inline line-level review comment on a pull / merge request diff.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn add_pr_review_comment(
+        &self,
+        Parameters(p): Parameters<AddPrReviewCommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comment = repo
+            .add_pr_review_comment(&CreatePullRequestReviewComment {
+                number: p.number,
+                body: p.body,
+                commit_id: p.commit_id,
+                path: p.path,
+                line: p.line,
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Create a remote pull / merge request directly from a unified diff (no local clone needed).
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn create_pull_request_from_diff(
+        &self,
+        Parameters(p): Parameters<CreatePrFromDiffParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let pr = repo
+            .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+                title: p.title,
+                body: p.body.unwrap_or_default(),
+                base_branch: p.base_branch,
+                diff: p.diff,
+                head_branch: p.head_branch,
+                draft: p.draft.unwrap_or(false),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&pr)
+    }
+
+    /// Create a new remote branch pointing at a base commit SHA or branch.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn create_branch(
+        &self,
+        Parameters(p): Parameters<CreateBranchParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let branch = repo
+            .create_branch(&p.name, &p.base_commit)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&branch)
+    }
+
+    /// Get detailed metadata and stats for a single commit by SHA or ref.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn get_commit(
+        &self,
+        Parameters(p): Parameters<GetCommitParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let commit = repo.get_commit(&p.sha).await.map_err(map_err)?;
+        to_json_text(&commit)
+    }
+
+    /// Search commit messages within a repository.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn search_commits(
+        &self,
+        Parameters(p): Parameters<SearchCommitsParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let commits = repo
+            .search_commits(
+                &p.query,
+                &SearchCommitsOpts {
+                    branch: p.branch,
+                    path: p.path,
+                    limit: p.limit.or(Some(20)),
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&commits)
+    }
+
+    /// Open a remote pull / merge request from the local workspace's current pushed branch.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn create_pr_from_current_branch(
+        &self,
+        Parameters(p): Parameters<PrFromCurrentBranchParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let pr = ws
+            .create_pr_from_current_branch(&CreatePrFromCurrentBranch {
+                title: p.title,
+                body: p.body.unwrap_or_default(),
+                base_branch: p.base_branch,
+                draft: p.draft.unwrap_or(false),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&pr)
+    }
+
+    /// Fetch profile information for a forge user, organization, or group URL.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn get_owner_user(
+        &self,
+        Parameters(p): Parameters<OwnerParam>,
+    ) -> Result<String, McpError> {
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let user = owner.get_user().await.map_err(map_err)?;
+        to_json_text(&user)
+    }
+
+    /// List repositories owned by a user, organization, or group URL.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn list_owner_repositories(
+        &self,
+        Parameters(p): Parameters<ListOwnerReposParam>,
+    ) -> Result<String, McpError> {
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let repos = owner
+            .list_repositories(&ListOwnerReposOpts {
+                limit: p.limit.or(Some(30)),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&repos)
+    }
+
+    /// Create a new repository under a user, organization, or group URL.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = false,
+        open_world_hint = true
+    ))]
+    pub async fn create_repository(
+        &self,
+        Parameters(p): Parameters<CreateRepoParam>,
+    ) -> Result<String, McpError> {
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let repo = owner
+            .create_repository(&CreateRepoRequest {
+                name: p.name,
+                description: p.description.unwrap_or_default(),
+                private: p.private.unwrap_or(false),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&repo)
+    }
+
+    /// Poll a CI workflow / pipeline run until it reaches a terminal state, streaming MCP progress
+    /// notifications and automatically attaching compact failure triage if the run fails.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn watch_workflow_run(
+        &self,
+        Parameters(p): Parameters<WatchWorkflowRunParam>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<String, McpError> {
+        self.watch_workflow_run_inner(p, Some(&ctx)).await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for GitHarborMcp {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("githarbor", env!("CARGO_PKG_VERSION")));
+        info.instructions = Some(
+            "Unified GitHub, GitLab, and Gitea/Forgejo forge + local git (gix) MCP server. \
+             Prefer the composite tools (`get_workspace_brief`, `get_pr_context`, `triage_ci`) \
+             and `githarbor://` resources to orient in a single round-trip before calling fine-grained tools."
+                .to_string(),
+        );
+        info
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(resources::list_static_resources())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(resources::list_templates())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let res = resources::read_uri(self, &request.uri).await?;
+        Ok(res.into())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(prompts::list_all_prompts())
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let res = prompts::render_prompt(self, request).await?;
+        Ok(res.into())
     }
 }
 
@@ -1264,7 +2212,7 @@ pub async fn serve_stdio(
         opts = opts.with_base_url(b);
     }
 
-    serve_stdio_with_opts(default_repo, opts).await
+    serve_stdio_with_config(default_repo, opts, McpConfig::default()).await
 }
 
 /// Run the GitHarbor MCP server over stdio with pre-built [`ClientOptions`].
@@ -1272,7 +2220,16 @@ pub async fn serve_stdio_with_opts(
     default_repo: Option<String>,
     opts: ClientOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let handler = GitHarborMcp::new(default_repo, opts);
+    serve_stdio_with_config(default_repo, opts, McpConfig::default()).await
+}
+
+/// Run the GitHarbor MCP server over stdio with explicit [`ClientOptions`] and [`McpConfig`].
+pub async fn serve_stdio_with_config(
+    default_repo: Option<String>,
+    opts: ClientOptions,
+    config: McpConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let handler = GitHarborMcp::new_with_config(default_repo, opts, config);
     let service = handler.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
