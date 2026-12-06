@@ -1,0 +1,100 @@
+# Changelog
+
+All notable changes to `githarbor-rs` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.4.0] - 2026-12-06
+
+### Added
+- **Comment & PR review thread lifecycle** across GitHub, GitLab, Gitea/Forgejo, CLI, MCP, Python,
+  and TypeScript/Bun:
+  - Edit & delete comments: `update_issue_comment`, `delete_issue_comment`, `update_pr_comment`,
+    `delete_pr_comment`.
+  - Comment reactions: `list_comment_reactions`, `add_comment_reaction`, `remove_comment_reaction`.
+  - Line-level PR review threads: `ReviewThread`, `list_pr_review_threads`,
+    `reply_pr_review_thread`, `resolve_pr_review_thread` (GitHub GraphQL + numeric REST reply
+    fallback, GitLab Discussions API, and Gitea review comments).
+- **GitHub Check Runs in `get_commit_status`**: merges `/commits/{ref}/check-runs` with legacy
+  `/commits/{ref}/status` and recomputes combined `CommitStatus.state` so GitHub Actions checks are
+  reported accurately.
+- **Workflow / pipeline artifacts**: `WorkflowArtifact`, `list_workflow_artifacts`,
+  `download_workflow_artifact`, and `download_workflow_artifact_to` across GitHub Actions and
+  GitLab Pipelines (`NotSupported` on Gitea/Forgejo).
+- **CLI parity & ergonomics**:
+  - Added `create-release`, `create-issue`, `update-issue`, `create-pr`, `update-pr`, `review-pr`,
+    `comment`, `edit-comment`, `delete-comment`, `comment-reactions`, `react-comment`,
+    `unreact-comment`, `pr-threads`, `reply-thread`, `resolve-thread`, `workflow-artifacts`,
+    `download-artifact`, plus `--pr` on `comments`.
+  - Added `watch-run [run-id]` to poll a workflow run (or latest run) until completion and exit
+    non-zero on failure.
+  - Added `completions <bash|zsh|fish|elvish|powershell>` via `clap_complete`.
+
+### Fixed
+- Split `githarbor-cli::run` into `Box::pin`-dispatched handler groups to prevent debug-mode future
+  stack overflow as the subcommand surface grew.
+- Fixed `release_napi.yml` npm publish directory handling.
+
+## [0.3.1] - 2026-12-06
+
+### Changed
+- Modularized provider implementations (`providers/{github,gitlab,gitea}/{mod,types,tests}.rs`) and
+  `githarbor-napi` (`src/{lib,models,repository,workspace}.rs`).
+- Automated crates.io publishing via OIDC Trusted Publishing in `.github/workflows/release_crates.yml`.
+
+### Fixed
+- Fixed `napi-rs` async rejection handling and expanded multi-forge, Owner CRUD, and write-path test
+  coverage across Rust, Python, and Bun.
+
+## [0.3.0] - 2026-12-06
+
+### Added
+- **CI / workflow debugging loop** across GitHub Actions and GitLab Pipelines (`NotSupported` on
+  Gitea/Forgejo): `WorkflowStep`, `WorkflowJob`, `ListWorkflowRunsOpts`, `DispatchWorkflow`,
+  `list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `dispatch_workflow`,
+  `rerun_workflow_run`, `cancel_workflow_run`.
+- **Labels & milestones CRUD** across GitHub, GitLab, and Gitea/Forgejo: `CreateLabel`,
+  `Milestone`, `CreateMilestone`, `list_labels`, `create_label`, `delete_label`, `list_milestones`,
+  `create_milestone`.
+- **Issue & PR emoji reactions** across GitHub, GitLab (Award Emoji with canonical `+1`/`-1`/
+  `laugh`/`hooray` normalization), and Gitea/Forgejo: `Reaction`, `normalize_reaction_content`,
+  `list_issue_reactions`, `add_issue_reaction`, `remove_issue_reaction`, `list_pr_reactions`,
+  `add_pr_reaction`, `remove_pr_reaction` (plus CLI `reactions`/`react`/`unreact`).
+
+### Fixed
+- Hardened pagination (rejecting cross-origin `Link` next URLs and stopping early on filtered
+  pages), cross-origin redirect credential safety, OID tree diffing for nested subtrees, diff
+  pre-validation before creating PR branches, and MCP repository/ETag caching + diff/tree truncation.
+
+## [0.2.0] - 2026-12-06
+
+### Added
+- **Host-scoped CLI credential discovery**: reads tokens from `gh` (`hosts.yml`), `glab`
+  (`config.yml`), and `tea` (`config.yml`), strictly keyed by destination hostname (opt out via
+  `--no-cli-credentials` / `cli_credentials=False`).
+- **Release asset upload**: `upload_release_asset` and `upload_release_asset_file` across GitHub,
+  GitLab, and Gitea/Forgejo.
+- **Repository-scoped search**: `search_issues` and `search_code` (`CodeSearchResult`) across all
+  three forges.
+
+## [0.1.0] - 2026-12-06
+
+### Added
+- Initial unified async Rust client (`githarbor`) for **GitHub**, **GitLab** (including nested
+  subgroups), and **Gitea / Forgejo / Codeberg** built on `reqwest` (`rustls`) + `serde`.
+- Core read/write API: repo info, branches, tags, commits, file/tree/download, issues, PRs +
+  reviews/diffs/merges, releases, commit statuses, languages, contributors, workflows, rate limits,
+  owner repo CRUD, cross-forge `create_pull_request_from_diff`, `open_auto` self-hosted probing,
+  in-memory ETag (`304 Not Modified`) cache, and `request_json` escape hatch.
+- Pure-Rust (`gix`) local workspace augmentation (`open_workspace`, `status`, `local_diff`,
+  `current_pr`, `current_status`, `create_pr_from_current_branch`, `create_pr_from_local_diff`).
+- Single-binary CLI & stdio MCP server (`githarbor-cli`), async-only PyO3 Python bindings
+  (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
+  (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
+
+[0.4.0]: https://github.com/phil65/githarbor-rs/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/phil65/githarbor-rs/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/phil65/githarbor-rs/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/phil65/githarbor-rs/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/phil65/githarbor-rs/releases/tag/v0.1.0

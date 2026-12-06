@@ -157,4 +157,5 @@ cd crates/githarbor-py && uv sync && uv run pytest -q
 cd crates/githarbor-napi && bun install && bun run build && bun test
 ```
 
-See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for architecture and roadmap details.
+See [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md), and [PLAN.md](PLAN.md) for release notes,
+architecture, and roadmap details.
