@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use githarbor::{
     ClientOptions, CreateIssue, CreateLabel, CreateMilestone, CreatePrFromLocalDiff,
@@ -12,12 +13,26 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+const MAX_CACHED_HANDLES: usize = 64;
+const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_TREE_ENTRIES: usize = 500;
+
+type RepoCache = Arc<RwLock<HashMap<String, Repository>>>;
+type WorkspaceCache = Arc<RwLock<HashMap<(String, Option<String>), Workspace>>>;
 
 /// MCP server exposing GitHarbor repository operations over stdio.
+///
+/// Caches opened [`Repository`] and [`Workspace`] handles so repeated tool calls reuse the
+/// underlying `reqwest` connection pool, in-memory ETag (`304 Not Modified`) cache, and
+/// self-hosted forge detection results.
 #[derive(Clone)]
 pub struct GitHarborMcp {
     default_repo: Option<String>,
     base_opts: ClientOptions,
+    repos: RepoCache,
+    workspaces: WorkspaceCache,
 }
 
 impl GitHarborMcp {
@@ -25,14 +40,25 @@ impl GitHarborMcp {
         Self {
             default_repo,
             base_opts,
+            repos: Arc::new(RwLock::new(HashMap::new())),
+            workspaces: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
     async fn resolve_repo(&self, repo_arg: Option<&str>) -> Result<Repository, McpError> {
         let target = repo_arg.or(self.default_repo.as_deref()).unwrap_or(".");
-        open_auto(target, self.base_opts.clone())
+        if let Some(cached) = self.repos.read().await.get(target).cloned() {
+            return Ok(cached);
+        }
+        let repo = open_auto(target, self.base_opts.clone())
             .await
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let mut cache = self.repos.write().await;
+        if cache.len() >= MAX_CACHED_HANDLES && !cache.contains_key(target) {
+            cache.clear();
+        }
+        cache.insert(target.to_string(), repo.clone());
+        Ok(repo)
     }
 
     async fn resolve_workspace(
@@ -41,10 +67,36 @@ impl GitHarborMcp {
         remote: Option<&str>,
     ) -> Result<Workspace, McpError> {
         let path = path_arg.unwrap_or(".");
-        open_workspace_auto(path, remote, self.base_opts.clone())
+        let key = (path.to_string(), remote.map(str::to_string));
+        if let Some(cached) = self.workspaces.read().await.get(&key).cloned() {
+            return Ok(cached);
+        }
+        let ws = open_workspace_auto(path, remote, self.base_opts.clone())
             .await
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+        let mut cache = self.workspaces.write().await;
+        if cache.len() >= MAX_CACHED_HANDLES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, ws.clone());
+        Ok(ws)
     }
+}
+
+fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let total = text.len();
+    let mut out = text[..end].to_string();
+    out.push_str(&format!(
+        "\n\n[truncated: showed {end} of {total} bytes; pass a larger max_bytes to view more]"
+    ));
+    out
 }
 
 fn to_json_text<T: Serialize>(value: &T) -> Result<String, McpError> {
@@ -107,7 +159,17 @@ pub struct ListPrsParam {
     pub repo: Option<String>,
     /// Filter by state: "open", "closed", or "all".
     pub state: Option<String>,
+    /// Optional head/source branch name filter.
+    pub head_branch: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PrDiffParam {
+    pub repo: Option<String>,
+    pub number: u64,
+    /// Maximum UTF-8 bytes to return before truncating (defaults to 262144).
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -148,6 +210,8 @@ pub struct ListTreeParam {
     pub path: Option<String>,
     pub git_ref: Option<String>,
     pub recursive: Option<bool>,
+    /// Maximum number of entries to return (defaults to 500).
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -322,6 +386,8 @@ pub struct WorkspaceDiffParam {
     pub base_ref: Option<String>,
     pub include_untracked: Option<bool>,
     pub remote: Option<String>,
+    /// Maximum UTF-8 bytes to return before truncating (defaults to 262144).
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -475,6 +541,7 @@ impl GitHarborMcp {
         let prs = repo
             .list_pull_requests(&ListPullRequestsOpts {
                 state,
+                head_branch: p.head_branch,
                 limit: p.limit.or(Some(50)),
             })
             .await
@@ -583,7 +650,7 @@ impl GitHarborMcp {
         Parameters(p): Parameters<ListTreeParam>,
     ) -> Result<String, McpError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
-        let entries = repo
+        let mut entries = repo
             .list_tree(
                 p.path.as_deref().unwrap_or(""),
                 p.git_ref.as_deref(),
@@ -591,6 +658,10 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
+        let limit = p.limit.unwrap_or(DEFAULT_MAX_TREE_ENTRIES);
+        if entries.len() > limit {
+            entries.truncate(limit);
+        }
         to_json_text(&entries)
     }
 
@@ -633,14 +704,18 @@ impl GitHarborMcp {
         to_json_text(&status)
     }
 
-    /// Fetch the raw unified diff of a pull / merge request.
+    /// Fetch the raw unified diff of a pull / merge request (truncated to `max_bytes`, default 256 KiB).
     #[tool]
     pub async fn get_pr_diff(
         &self,
-        Parameters(p): Parameters<NumberParam>,
+        Parameters(p): Parameters<PrDiffParam>,
     ) -> Result<String, McpError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
-        repo.get_pr_diff(p.number).await.map_err(map_err)
+        let diff = repo.get_pr_diff(p.number).await.map_err(map_err)?;
+        Ok(truncate_utf8_with_notice(
+            diff,
+            p.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
+        ))
     }
 
     /// List files changed by a pull / merge request.
@@ -888,8 +963,13 @@ impl GitHarborMcp {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
-        ws.local_diff(p.base_ref.as_deref(), p.include_untracked.unwrap_or(false))
-            .map_err(map_err)
+        let diff = ws
+            .local_diff(p.base_ref.as_deref(), p.include_untracked.unwrap_or(false))
+            .map_err(map_err)?;
+        Ok(truncate_utf8_with_notice(
+            diff,
+            p.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
+        ))
     }
 
     /// Find the open remote pull / merge request matching the local checkout's current branch.
@@ -955,7 +1035,8 @@ impl GitHarborMcp {
         Parameters(p): Parameters<JobIdParam>,
     ) -> Result<String, McpError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
-        repo.get_job_logs(&p.job_id).await.map_err(map_err)
+        let logs = repo.get_job_logs(&p.job_id).await.map_err(map_err)?;
+        Ok(truncate_utf8_with_notice(logs, DEFAULT_MAX_DIFF_BYTES))
     }
 
     /// Trigger a manual CI/CD workflow dispatch / pipeline run on a branch or tag.
@@ -1125,4 +1206,187 @@ pub async fn serve_stdio(
     let service = handler.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn mcp_caches_repository_and_reuses_etag_across_calls() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"v1\"")
+                    .set_body_json(serde_json::json!({
+                        "name": "githarbor",
+                        "full_name": "phil65/githarbor",
+                        "owner": {"login": "phil65"},
+                        "default_branch": "main",
+                        "stargazers_count": 50,
+                        "html_url": "https://github.com/phil65/githarbor"
+                    })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Second call MUST send If-None-Match: "v1" from the cached Repository's ETag cache!
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor"))
+            .and(header("if-none-match", "\"v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mcp = GitHarborMcp::new(
+            Some("https://github.com/phil65/githarbor".into()),
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_cli_credentials(false),
+        );
+
+        let first = mcp
+            .get_repo_info(Parameters(RepoParam { repo: None }))
+            .await
+            .unwrap();
+        let second = mcp
+            .get_repo_info(Parameters(RepoParam { repo: None }))
+            .await
+            .unwrap();
+
+        assert_eq!(first, second);
+        assert!(first.contains("\"stars\": 50"));
+    }
+
+    #[tokio::test]
+    async fn mcp_truncates_large_pr_diff_and_tree_entries() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls/9"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("a".repeat(200)))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/contents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"path": "a.rs", "name": "a.rs", "type": "file", "sha": "1"},
+                {"path": "b.rs", "name": "b.rs", "type": "file", "sha": "2"},
+                {"path": "c.rs", "name": "c.rs", "type": "file", "sha": "3"}
+            ])))
+            .mount(&server)
+            .await;
+
+        let mcp = GitHarborMcp::new(
+            Some("https://github.com/phil65/githarbor".into()),
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_cli_credentials(false),
+        );
+
+        let diff = mcp
+            .get_pr_diff(Parameters(PrDiffParam {
+                repo: None,
+                number: 9,
+                max_bytes: Some(50),
+            }))
+            .await
+            .unwrap();
+        assert!(diff.starts_with(&"a".repeat(50)));
+        assert!(diff.contains("[truncated: showed 50 of 200 bytes"));
+
+        let tree_json = mcp
+            .list_tree(Parameters(ListTreeParam {
+                repo: None,
+                path: None,
+                git_ref: None,
+                recursive: Some(false),
+                limit: Some(2),
+            }))
+            .await
+            .unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&tree_json).unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mcp_search_and_upload_asset_tools_work() {
+        let server = MockServer::start().await;
+        let upload_url = format!("{}/uploads/releases/1/assets{{?name,label}}", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{"number": 3, "title": "MCP issue", "body": "", "state": "open"}]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/releases/tags/v0.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 1,
+                "upload_url": upload_url,
+                "tag_name": "v0.2.0",
+                "draft": false,
+                "prerelease": false
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/uploads/releases/1/assets"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "mcp.txt",
+                "browser_download_url": "https://github.com/phil65/githarbor/releases/download/v0.2.0/mcp.txt",
+                "size": 3,
+                "download_count": 0
+            })))
+            .mount(&server)
+            .await;
+
+        let mcp = GitHarborMcp::new(
+            Some("https://github.com/phil65/githarbor".into()),
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_cli_credentials(false),
+        );
+
+        let issues_json = mcp
+            .search_issues(Parameters(SearchIssuesParam {
+                repo: None,
+                query: "MCP".into(),
+                state: Some("open".into()),
+                labels: None,
+                limit: Some(5),
+            }))
+            .await
+            .unwrap();
+        assert!(issues_json.contains("MCP issue"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("mcp.txt");
+        std::fs::write(&file, b"abc").unwrap();
+
+        let asset_json = mcp
+            .upload_release_asset(Parameters(UploadReleaseAssetParam {
+                repo: None,
+                tag_name: "v0.2.0".into(),
+                file_path: file.to_string_lossy().into_owned(),
+                name: None,
+                label: None,
+                content_type: None,
+            }))
+            .await
+            .unwrap();
+        assert!(asset_json.contains("\"name\": \"mcp.txt\""));
+    }
 }

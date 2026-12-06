@@ -602,7 +602,15 @@ impl ForgeRepository for GiteaRepository {
         let query = vec![("state", state.to_string()), ("limit", "50".to_string())];
         let raw: Vec<GtPullRequest> = self
             .http
-            .paginate_link(&self.repo_path("/pulls"), &query, opts.limit)
+            .paginate_link_filtered(
+                &self.repo_path("/pulls"),
+                &query,
+                opts.limit,
+                |pr: &GtPullRequest| match opts.head_branch.as_deref() {
+                    Some(branch) => pr.head.git_ref == branch,
+                    None => true,
+                },
+            )
             .await?;
         Ok(raw.into_iter().map(GtPullRequest::into_model).collect())
     }
@@ -840,19 +848,16 @@ impl ForgeRepository for GiteaRepository {
         let query = vec![("limit", "50".to_string())];
         let raw: Vec<GtRelease> = self
             .http
-            .paginate_link(&self.repo_path("/releases"), &query, None)
+            .paginate_link_filtered(
+                &self.repo_path("/releases"),
+                &query,
+                opts.limit,
+                |r: &GtRelease| {
+                    (opts.include_drafts || !r.draft) && (opts.include_prereleases || !r.prerelease)
+                },
+            )
             .await?;
-        let mut releases: Vec<Release> = raw
-            .into_iter()
-            .filter(|r| {
-                (opts.include_drafts || !r.draft) && (opts.include_prereleases || !r.prerelease)
-            })
-            .map(GtRelease::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            releases.truncate(max);
-        }
-        Ok(releases)
+        Ok(raw.into_iter().map(GtRelease::into_model).collect())
     }
 
     async fn create_release(&self, req: &CreateRelease) -> Result<Release> {

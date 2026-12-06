@@ -534,20 +534,18 @@ impl ForgeRepository for GitHubRepository {
             query.push(("labels", opts.labels.join(",")));
         }
 
-        // GitHub's /issues endpoint includes PRs, so fetch without premature truncation if needed
+        // GitHub's /issues endpoint includes PRs; filter in-flight per page so we stop as soon as
+        // `opts.limit` real issues have been collected.
         let raw: Vec<GhIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &query, None)
+            .paginate_link_filtered(
+                &self.repo_path("/issues"),
+                &query,
+                opts.limit,
+                |i: &GhIssue| i.pull_request.is_none(),
+            )
             .await?;
-        let mut issues: Vec<Issue> = raw
-            .into_iter()
-            .filter(|i| i.pull_request.is_none())
-            .map(GhIssue::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            issues.truncate(max);
-        }
-        Ok(issues)
+        Ok(raw.into_iter().map(GhIssue::into_model).collect())
     }
 
     async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
@@ -671,10 +669,18 @@ impl ForgeRepository for GitHubRepository {
             PullRequestStateFilter::Closed => "closed",
             PullRequestStateFilter::All => "all",
         };
-        let query = vec![
+        let mut query = vec![
             ("state", state.to_string()),
             ("per_page", "100".to_string()),
         ];
+        if let Some(ref branch) = opts.head_branch {
+            let head = if branch.contains(':') {
+                branch.clone()
+            } else {
+                format!("{}:{branch}", self.repo_ref.owner)
+            };
+            query.push(("head", head));
+        }
         let raw: Vec<GhPullRequest> = self
             .http
             .paginate_link(&self.repo_path("/pulls"), &query, opts.limit)
@@ -887,19 +893,16 @@ impl ForgeRepository for GitHubRepository {
         let query = vec![("per_page", "100".to_string())];
         let raw: Vec<GhRelease> = self
             .http
-            .paginate_link(&self.repo_path("/releases"), &query, None)
+            .paginate_link_filtered(
+                &self.repo_path("/releases"),
+                &query,
+                opts.limit,
+                |r: &GhRelease| {
+                    (opts.include_drafts || !r.draft) && (opts.include_prereleases || !r.prerelease)
+                },
+            )
             .await?;
-        let mut releases: Vec<Release> = raw
-            .into_iter()
-            .filter(|r| {
-                (opts.include_drafts || !r.draft) && (opts.include_prereleases || !r.prerelease)
-            })
-            .map(GhRelease::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            releases.truncate(max);
-        }
-        Ok(releases)
+        Ok(raw.into_iter().map(GhRelease::into_model).collect())
     }
 
     async fn create_release(&self, req: &CreateRelease) -> Result<Release> {

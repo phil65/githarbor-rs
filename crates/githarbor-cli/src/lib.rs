@@ -613,6 +613,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .await?
                 .list_pull_requests(&ListPullRequestsOpts {
                     state: *state,
+                    head_branch: None,
                     limit: Some(*limit),
                 })
                 .await?;

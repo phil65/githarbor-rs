@@ -470,18 +470,23 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (*, state = "open", limit = None))]
+    #[pyo3(signature = (*, state = "open", head_branch = None, limit = None))]
     fn list_pull_requests<'py>(
         &self,
         py: Python<'py>,
         state: &str,
+        head_branch: Option<String>,
         limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let state: PullRequestStateFilter = state.parse().map_err(err_to_py)?;
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let items = repo
-                .list_pull_requests(&ListPullRequestsOpts { state, limit })
+                .list_pull_requests(&ListPullRequestsOpts {
+                    state,
+                    head_branch,
+                    limit,
+                })
                 .await
                 .map_err(err_to_py)?;
             Ok(items

@@ -613,6 +613,8 @@ impl CreateIssue {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListPullRequestsOpts {
     pub state: PullRequestStateFilter,
+    #[serde(default)]
+    pub head_branch: Option<String>,
     pub limit: Option<usize>,
 }
 

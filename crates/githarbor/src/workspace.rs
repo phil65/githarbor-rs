@@ -319,27 +319,14 @@ impl Workspace {
                 .peel_to_tree()
                 .map_err(|e| Error::LocalGit(format!("'{spec}' is not a commit/tree: {e}")))?;
 
-            let old_blobs = collect_tree_blobs(&repo, &base_tree)?;
-            let new_blobs = match head_tree {
-                Some(ref t) => collect_tree_blobs(&repo, t)?,
-                None => BTreeMap::new(),
-            };
-
-            let all_paths: BTreeSet<&str> = old_blobs
-                .keys()
-                .chain(new_blobs.keys())
-                .map(String::as_str)
-                .collect();
-
             let mut out = String::new();
-            for path in all_paths {
-                let old_bytes = old_blobs.get(path).map(Vec::as_slice);
-                let new_bytes = new_blobs.get(path).map(Vec::as_slice);
-                if old_bytes == new_bytes {
-                    continue;
-                }
-                append_file_diff(&mut out, path, old_bytes, new_bytes)?;
-            }
+            diff_trees_by_oid(
+                &repo,
+                "",
+                Some(base_tree.id),
+                head_tree.as_ref().map(|t| t.id),
+                &mut out,
+            )?;
             return Ok(out);
         }
 
@@ -382,7 +369,8 @@ impl Workspace {
             .remote
             .list_pull_requests(&ListPullRequestsOpts {
                 state: PullRequestStateFilter::Open,
-                limit: None,
+                head_branch: Some(branch.clone()),
+                limit: Some(1),
             })
             .await?;
         Ok(prs.into_iter().find(|pr| pr.source_branch == branch))
@@ -472,37 +460,99 @@ fn read_blob_at_path(tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>
     Ok(Some(obj.data.to_vec()))
 }
 
-fn collect_tree_blobs(
-    repo: &gix::Repository,
-    tree: &gix::Tree<'_>,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    let mut stack: Vec<(String, gix::ObjectId)> = vec![(String::new(), tree.id)];
+fn read_blob_by_oid(repo: &gix::Repository, oid: gix::ObjectId, path: &str) -> Result<Vec<u8>> {
+    let blob = repo
+        .find_blob(oid)
+        .map_err(|e| Error::LocalGit(format!("failed to read blob '{path}': {e}")))?;
+    Ok(blob.data.to_vec())
+}
 
-    while let Some((prefix, tree_id)) = stack.pop() {
-        let t = repo
-            .find_tree(tree_id)
-            .map_err(|e| Error::LocalGit(format!("failed to read tree {tree_id}: {e}")))?;
-        for entry_res in t.iter() {
-            let entry =
-                entry_res.map_err(|e| Error::LocalGit(format!("tree iteration failed: {e}")))?;
-            let name = entry.filename().to_str_lossy();
-            let full = if prefix.is_empty() {
-                name.into_owned()
-            } else {
-                format!("{prefix}/{name}")
+/// Compare two Git trees in lockstep by `ObjectId`, skipping identical subtrees and blobs without
+/// ever loading unchanged file contents into memory.
+fn diff_trees_by_oid(
+    repo: &gix::Repository,
+    prefix: &str,
+    old_tree_id: Option<gix::ObjectId>,
+    new_tree_id: Option<gix::ObjectId>,
+    out: &mut String,
+) -> Result<()> {
+    use gix::objs::tree::EntryKind;
+
+    if old_tree_id == new_tree_id {
+        return Ok(());
+    }
+
+    let read_entries =
+        |tree_id: Option<gix::ObjectId>| -> Result<BTreeMap<String, (EntryKind, gix::ObjectId)>> {
+            let mut map = BTreeMap::new();
+            let Some(id) = tree_id else {
+                return Ok(map);
             };
-            if entry.mode().is_tree() {
-                stack.push((full, entry.oid().to_owned()));
-            } else if entry.mode().is_blob() {
-                let blob = repo
-                    .find_blob(entry.oid())
-                    .map_err(|e| Error::LocalGit(format!("failed to read blob '{full}': {e}")))?;
-                out.insert(full, blob.data.to_vec());
+            let tree = repo
+                .find_tree(id)
+                .map_err(|e| Error::LocalGit(format!("failed to read tree {id}: {e}")))?;
+            for entry_res in tree.iter() {
+                let entry = entry_res
+                    .map_err(|e| Error::LocalGit(format!("tree iteration failed: {e}")))?;
+                let name = entry.filename().to_str_lossy().into_owned();
+                map.insert(name, (entry.mode().kind(), entry.oid().to_owned()));
             }
+            Ok(map)
+        };
+
+    let old_entries = read_entries(old_tree_id)?;
+    let new_entries = read_entries(new_tree_id)?;
+    let all_names: BTreeSet<&str> = old_entries
+        .keys()
+        .chain(new_entries.keys())
+        .map(String::as_str)
+        .collect();
+
+    for name in all_names {
+        let old_e = old_entries.get(name).copied();
+        let new_e = new_entries.get(name).copied();
+        if old_e == new_e {
+            continue;
+        }
+
+        let full_path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+
+        let old_subtree = old_e.and_then(|(k, id)| (k == EntryKind::Tree).then_some(id));
+        let new_subtree = new_e.and_then(|(k, id)| (k == EntryKind::Tree).then_some(id));
+        let old_blob = old_e.and_then(|(k, id)| {
+            matches!(k, EntryKind::Blob | EntryKind::BlobExecutable).then_some(id)
+        });
+        let new_blob = new_e.and_then(|(k, id)| {
+            matches!(k, EntryKind::Blob | EntryKind::BlobExecutable).then_some(id)
+        });
+
+        if old_subtree.is_some() || new_subtree.is_some() {
+            if let Some(oid) = old_blob {
+                let bytes = read_blob_by_oid(repo, oid, &full_path)?;
+                append_file_diff(out, &full_path, Some(&bytes), None)?;
+            }
+            if let Some(oid) = new_blob {
+                let bytes = read_blob_by_oid(repo, oid, &full_path)?;
+                append_file_diff(out, &full_path, None, Some(&bytes))?;
+            }
+            diff_trees_by_oid(repo, &full_path, old_subtree, new_subtree, out)?;
+        } else if old_blob != new_blob {
+            let old_bytes = match old_blob {
+                Some(oid) => Some(read_blob_by_oid(repo, oid, &full_path)?),
+                None => None,
+            };
+            let new_bytes = match new_blob {
+                Some(oid) => Some(read_blob_by_oid(repo, oid, &full_path)?),
+                None => None,
+            };
+            append_file_diff(out, &full_path, old_bytes.as_deref(), new_bytes.as_deref())?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn append_file_diff(
@@ -759,5 +809,37 @@ mod tests {
             .unwrap();
         assert_eq!(created.number, 12);
         assert_eq!(created.source_branch, "feat/from-diff");
+    }
+
+    #[test]
+    fn local_diff_against_base_ref_handles_nested_subtrees() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        std::fs::create_dir_all(dir.path().join("unchanged/deep")).unwrap();
+        std::fs::create_dir_all(dir.path().join("changed/sub")).unwrap();
+        std::fs::write(dir.path().join("unchanged/deep/stay.txt"), "same\n").unwrap();
+        std::fs::write(dir.path().join("changed/sub/edit.txt"), "before\n").unwrap();
+        std::fs::write(dir.path().join("changed/remove.txt"), "bye\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "add nested files"]);
+
+        git(dir.path(), &["checkout", "-b", "feat/tree"]);
+        std::fs::write(dir.path().join("changed/sub/edit.txt"), "after\n").unwrap();
+        std::fs::remove_file(dir.path().join("changed/remove.txt")).unwrap();
+        std::fs::write(dir.path().join("changed/new.txt"), "added\n").unwrap();
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-m", "nested tree edits"]);
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(Some("main"), false).unwrap();
+
+        assert!(!diff.contains("unchanged/deep/stay.txt"));
+        assert!(diff.contains("diff --git a/changed/sub/edit.txt b/changed/sub/edit.txt"));
+        assert!(diff.contains("-before"));
+        assert!(diff.contains("+after"));
+        assert!(diff.contains("diff --git a/changed/remove.txt b/changed/remove.txt"));
+        assert!(diff.contains("+++ /dev/null"));
+        assert!(diff.contains("diff --git a/changed/new.txt b/changed/new.txt"));
+        assert!(diff.contains("--- /dev/null"));
     }
 }

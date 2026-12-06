@@ -39,9 +39,34 @@ pub struct FilePatch {
 }
 
 fn strip_diff_prefix(raw: &str) -> String {
-    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
+    let mut trimmed = raw.split('\t').next().unwrap_or(raw).trim();
     if trimmed == "/dev/null" {
         return "/dev/null".to_string();
+    }
+    let unquoted;
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        unquoted = out;
+        trimmed = &unquoted;
     }
     trimmed
         .strip_prefix("a/")
@@ -168,6 +193,11 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
     } else {
         original.lines().map(ToString::to_string).collect()
     };
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_newline = original.ends_with('\n');
 
     let mut out: Vec<String> = Vec::with_capacity(orig_lines.len());
@@ -233,14 +263,31 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
         out.extend_from_slice(&orig_lines[orig_idx..]);
     }
 
-    let mut result = out.join("\n");
+    let mut result = out.join(eol);
     if (had_trailing_newline || original.is_empty()) && !out.is_empty() {
-        result.push('\n');
+        result.push_str(eol);
     }
     Ok(result)
 }
 
+enum PlannedChange {
+    Upsert {
+        path: String,
+        content: Vec<u8>,
+        message: String,
+        existing_sha: Option<String>,
+    },
+    Delete {
+        path: String,
+        message: String,
+        existing_sha: Option<String>,
+    },
+}
+
 /// Orchestrate creating a branch, applying a unified diff via forge file APIs, and opening a PR.
+///
+/// All patches are fetched against `base_branch` and applied in memory *before* creating the
+/// remote branch so a context mismatch or missing file never leaves an orphaned branch behind.
 pub(crate) async fn create_pr_from_diff(
     repo: &dyn ForgeRepository,
     req: &CreatePullRequestFromDiff,
@@ -252,37 +299,70 @@ pub(crate) async fn create_pr_from_diff(
         .clone()
         .unwrap_or_else(|| format!("githarbor/pr-{}", Utc::now().timestamp()));
 
-    repo.create_branch(&head_branch, &base.sha).await?;
-
+    // Phase 1: Validate and compute all file mutations in memory against base SHA.
+    let mut planned = Vec::with_capacity(patches.len());
     for patch in &patches {
         match patch.kind {
             FileChangeKind::Added => {
                 let content = apply_hunks("", &patch.hunks)?;
-                let msg = format!("Add {}", patch.path);
-                repo.upsert_file(&patch.path, &head_branch, content.as_bytes(), &msg, None)
-                    .await?;
+                planned.push(PlannedChange::Upsert {
+                    path: patch.path.clone(),
+                    content: content.into_bytes(),
+                    message: format!("Add {}", patch.path),
+                    existing_sha: None,
+                });
             }
             FileChangeKind::Deleted => {
-                let existing = repo.get_file(&patch.path, Some(&head_branch)).await?;
-                let msg = format!("Delete {}", patch.path);
-                repo.delete_file(&patch.path, &head_branch, &msg, existing.sha.as_deref())
-                    .await?;
+                let existing = repo.get_file(&patch.path, Some(&base.sha)).await?;
+                planned.push(PlannedChange::Delete {
+                    path: patch.path.clone(),
+                    message: format!("Delete {}", patch.path),
+                    existing_sha: existing.sha,
+                });
             }
             FileChangeKind::Modified => {
-                let existing = repo.get_file(&patch.path, Some(&head_branch)).await?;
+                let existing = repo.get_file(&patch.path, Some(&base.sha)).await?;
                 let orig_text = existing.text().map_err(|e| {
                     Error::Diff(format!("file '{}' is not valid UTF-8: {e}", patch.path))
                 })?;
                 let updated = apply_hunks(orig_text, &patch.hunks)?;
-                let msg = format!("Update {}", patch.path);
+                planned.push(PlannedChange::Upsert {
+                    path: patch.path.clone(),
+                    content: updated.into_bytes(),
+                    message: format!("Update {}", patch.path),
+                    existing_sha: existing.sha,
+                });
+            }
+        }
+    }
+
+    // Phase 2: All patches validated — create remote branch, commit changes, and open PR.
+    repo.create_branch(&head_branch, &base.sha).await?;
+
+    for change in &planned {
+        match change {
+            PlannedChange::Upsert {
+                path,
+                content,
+                message,
+                existing_sha,
+            } => {
                 repo.upsert_file(
-                    &patch.path,
+                    path,
                     &head_branch,
-                    updated.as_bytes(),
-                    &msg,
-                    existing.sha.as_deref(),
+                    content,
+                    message,
+                    existing_sha.as_deref(),
                 )
                 .await?;
+            }
+            PlannedChange::Delete {
+                path,
+                message,
+                existing_sha,
+            } => {
+                repo.delete_file(path, &head_branch, message, existing_sha.as_deref())
+                    .await?;
             }
         }
     }
@@ -426,5 +506,76 @@ diff --git a/old.txt b/old.txt
 
         assert_eq!(pr.number, 42);
         assert_eq!(pr.source_branch, "feat/diff");
+    }
+
+    #[test]
+    fn preserves_crlf_and_parses_quoted_paths() {
+        let diff = "--- \"a/dir/my file.txt\"\n+++ \"b/dir/my file.txt\"\n@@ -1,2 +1,2 @@\n first\n-second\n+SECOND\n";
+        let patches = parse_unified_diff(diff).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].path, "dir/my file.txt");
+
+        let updated = apply_hunks("first\r\nsecond\r\n", &patches[0].hunks).unwrap();
+        assert_eq!(updated, "first\r\nSECOND\r\n");
+    }
+
+    #[tokio::test]
+    async fn pr_from_diff_prevalidates_before_creating_branch() {
+        use crate::{ClientOptions, open_url};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/branches/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "main",
+                "commit": {"sha": "base123", "commit": {"message": "init"}}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/hello.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": "hello.txt",
+                "sha": "file_sha_1",
+                "size": 12,
+                "content": "b2xkMQpvbGQyCg=="
+            })))
+            .mount(&server)
+            .await;
+
+        // Branch creation must NEVER be called when hunk validation fails!
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let repo = open_url(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let err = repo
+            .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+                title: "Bad patch".into(),
+                body: "".into(),
+                base_branch: "main".into(),
+                diff: "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n wrong_context\n-old2\n+new2\n"
+                    .into(),
+                head_branch: Some("feat/orphan".into()),
+                draft: false,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::Diff(_)));
     }
 }

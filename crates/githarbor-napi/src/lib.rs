@@ -760,6 +760,7 @@ pub struct JsCreateIssueInput {
 #[derive(Default)]
 pub struct JsListPullRequestsOptions {
     pub state: Option<String>,
+    pub head_branch: Option<String>,
     pub limit: Option<u32>,
 }
 
@@ -1328,6 +1329,7 @@ impl JsRepository {
             .inner
             .list_pull_requests(&ListPullRequestsOpts {
                 state,
+                head_branch: o.head_branch,
                 limit: o.limit.map(|v| v as usize),
             })
             .await

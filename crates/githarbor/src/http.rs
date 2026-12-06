@@ -150,9 +150,32 @@ impl HttpClient {
         opts: &ClientOptions,
     ) -> Result<Self> {
         let user_agent = opts.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        // `reqwest` automatically strips standard `Authorization` headers on cross-origin
+        // redirects (preserving GitHub's 302 job-log downloads to Azure Blob Storage), but does
+        // NOT strip custom headers like GitLab's `PRIVATE-TOKEN`. Refuse cross-origin redirects
+        // whenever a custom auth header is attached.
+        let has_custom_auth_header = token.is_some() && auth_scheme == AuthScheme::PrivateToken;
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if has_custom_auth_header
+                && let Some(prev) = attempt.previous().last()
+                && prev.origin() != attempt.url().origin()
+            {
+                let msg = format!(
+                    "refusing cross-origin redirect with credentials: {} -> {}",
+                    prev.origin().ascii_serialization(),
+                    attempt.url().origin().ascii_serialization()
+                );
+                return attempt.error(msg);
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .user_agent(user_agent)
             .timeout(opts.timeout)
+            .redirect(redirect_policy)
             .build()?;
 
         Ok(Self {
@@ -569,6 +592,28 @@ impl HttpClient {
         query: &[(&str, String)],
         limit: Option<usize>,
     ) -> Result<Vec<T>> {
+        self.paginate_link_filtered(path, query, limit, |_| true)
+            .await
+    }
+
+    /// Paginate a `Link: rel="next"` endpoint while filtering each page in flight, stopping as
+    /// soon as `limit` matching items have been collected.
+    ///
+    /// Refuses cross-origin `next` URLs to prevent credential leakage.
+    pub async fn paginate_link_filtered<T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        limit: Option<usize>,
+        mut predicate: F,
+    ) -> Result<Vec<T>>
+    where
+        T: DeserializeOwned,
+        F: FnMut(&T) -> bool,
+    {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut results = Vec::new();
         let mut next_target = Some((path.to_string(), query.to_vec()));
 
@@ -576,18 +621,27 @@ impl HttpClient {
             let (page, headers): (Vec<T>, HeaderMap) =
                 self.get_json_with_headers(&target, &q).await?;
             let page_empty = page.is_empty();
-            results.extend(page);
-
-            if let Some(max) = limit
-                && results.len() >= max
-            {
-                results.truncate(max);
-                break;
+            for item in page {
+                if predicate(&item) {
+                    results.push(item);
+                    if let Some(max) = limit
+                        && results.len() >= max
+                    {
+                        return Ok(results);
+                    }
+                }
             }
             if page_empty {
                 break;
             }
             if let Some(next_url) = parse_next_link(&headers) {
+                if (next_url.starts_with("http://") || next_url.starts_with("https://"))
+                    && !same_origin(&self.base_url, &next_url)
+                {
+                    return Err(Error::Validation(format!(
+                        "refusing to follow cross-origin pagination link: '{next_url}'"
+                    )));
+                }
                 next_target = Some((next_url, Vec::new()));
             }
         }
@@ -602,6 +656,26 @@ impl HttpClient {
         base_query: &[(&str, String)],
         limit: Option<usize>,
     ) -> Result<Vec<T>> {
+        self.paginate_next_page_filtered(path, base_query, limit, |_| true)
+            .await
+    }
+
+    /// Paginate a GitLab `x-next-page` endpoint while filtering each page in flight, stopping as
+    /// soon as `limit` matching items have been collected.
+    pub async fn paginate_next_page_filtered<T, F>(
+        &self,
+        path: &str,
+        base_query: &[(&str, String)],
+        limit: Option<usize>,
+        mut predicate: F,
+    ) -> Result<Vec<T>>
+    where
+        T: DeserializeOwned,
+        F: FnMut(&T) -> bool,
+    {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut results = Vec::new();
         let mut page_num: Option<String> = Some("1".to_string());
 
@@ -615,13 +689,15 @@ impl HttpClient {
             let (page, headers): (Vec<T>, HeaderMap) =
                 self.get_json_with_headers(path, &query).await?;
             let page_empty = page.is_empty();
-            results.extend(page);
-
-            if let Some(max) = limit
-                && results.len() >= max
-            {
-                results.truncate(max);
-                break;
+            for item in page {
+                if predicate(&item) {
+                    results.push(item);
+                    if let Some(max) = limit
+                        && results.len() >= max
+                    {
+                        return Ok(results);
+                    }
+                }
             }
             if page_empty {
                 break;
@@ -720,10 +796,27 @@ fn is_retryable_err(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect()
 }
 
+fn same_origin(base: &str, candidate: &str) -> bool {
+    let Ok(a) = url::Url::parse(base) else {
+        return false;
+    };
+    let Ok(b) = url::Url::parse(candidate) else {
+        return false;
+    };
+    a.origin() == b.origin()
+}
+
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let val = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(secs) = val.parse::<u64>() {
+    if let Some(val) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok())
+        && let Ok(secs) = val.trim().parse::<u64>()
+    {
         return Some(Duration::from_secs(secs));
+    }
+    if let Some(reset_ts) = parse_u64_header(headers, &["x-ratelimit-reset", "ratelimit-reset"]) {
+        let now = Utc::now().timestamp().max(0) as u64;
+        if reset_ts > now {
+            return Some(Duration::from_secs(reset_ts - now));
+        }
     }
     None
 }
@@ -1191,5 +1284,125 @@ mod tests {
         assert!(text.contains("name=\"attachment\"; filename=\"tool.tar.gz\""));
         assert!(text.contains("Content-Type: application/gzip"));
         assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+    }
+
+    #[tokio::test]
+    async fn filtered_pagination_stops_before_unneeded_pages() {
+        let server = MockServer::start().await;
+        let next_p2 = format!("{}/items?page=2", server.uri());
+        let next_p3 = format!("{}/items?page=3", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Link", format!("<{next_p2}>; rel=\"next\""))
+                    .set_body_json(serde_json::json!([{"id": 1}, {"id": 2}])),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .and(query_param("page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Link", format!("<{next_p3}>; rel=\"next\""))
+                    .set_body_json(serde_json::json!([{"id": 3}, {"id": 4}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Page 3 must NEVER be requested once we have 2 even items (id=2 and id=4).
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .and(query_param("page", "3"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let evens: Vec<Item> = http
+            .paginate_link_filtered("/items", &[], Some(2), |item: &Item| {
+                item.id.is_multiple_of(2)
+            })
+            .await
+            .unwrap();
+        assert_eq!(evens, vec![Item { id: 2 }, Item { id: 4 }]);
+    }
+
+    #[tokio::test]
+    async fn paginate_link_rejects_cross_origin_next_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Link", "<https://evil.example/steal?page=2>; rel=\"next\"")
+                    .set_body_json(serde_json::json!([{"id": 1}])),
+            )
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            Some(SecretString::from("secret-tok")),
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let err = http
+            .paginate_link::<Item>("/items", &[], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn refuses_cross_origin_redirect_with_token() {
+        let origin_server = MockServer::start().await;
+        let other_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/secret"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/stolen", other_server.uri())),
+            )
+            .mount(&origin_server)
+            .await;
+
+        // Destination must NEVER receive the redirected request with PRIVATE-TOKEN
+        Mock::given(method("GET"))
+            .and(path("/stolen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 1})))
+            .expect(0)
+            .mount(&other_server)
+            .await;
+
+        let http = HttpClient::new(
+            origin_server.uri(),
+            AuthScheme::PrivateToken,
+            Some(SecretString::from("glpat-secret")),
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+
+        let err = http.get_json::<Item>("/secret", &[]).await.unwrap_err();
+        assert!(matches!(err, Error::Http(_)));
     }
 }

@@ -351,6 +351,7 @@ export interface JsListIssuesOptions {
 
 export interface JsListPullRequestsOptions {
   state?: string
+  headBranch?: string
   limit?: number
 }
 

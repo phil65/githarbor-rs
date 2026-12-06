@@ -605,7 +605,10 @@ impl ForgeRepository for GitLabRepository {
             PullRequestStateFilter::Closed => "closed",
             PullRequestStateFilter::All => "all",
         };
-        let query = vec![("state", state.to_string())];
+        let mut query = vec![("state", state.to_string())];
+        if let Some(ref branch) = opts.head_branch {
+            query.push(("source_branch", branch.clone()));
+        }
         let raw: Vec<GlMergeRequest> = self
             .http
             .paginate_next_page(&self.project_path("/merge_requests"), &query, opts.limit)
@@ -866,20 +869,14 @@ impl ForgeRepository for GitLabRepository {
     async fn list_releases(&self, opts: &ListReleasesOpts) -> Result<Vec<Release>> {
         let raw: Vec<GlRelease> = self
             .http
-            .paginate_next_page(&self.project_path("/releases"), &[], None)
+            .paginate_next_page_filtered(
+                &self.project_path("/releases"),
+                &[],
+                opts.limit,
+                |r: &GlRelease| opts.include_prereleases || !r.upcoming_release.unwrap_or(false),
+            )
             .await?;
-        let mut releases: Vec<Release> = raw
-            .into_iter()
-            .filter(|r| {
-                let is_pre = r.upcoming_release.unwrap_or(false);
-                opts.include_prereleases || !is_pre
-            })
-            .map(GlRelease::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            releases.truncate(max);
-        }
-        Ok(releases)
+        Ok(raw.into_iter().map(GlRelease::into_model).collect())
     }
 
     async fn create_release(&self, req: &CreateRelease) -> Result<Release> {

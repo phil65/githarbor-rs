@@ -385,7 +385,11 @@ class Repository:
     async def add_issue_comment(self, number: int, body: str) -> Comment: ...
     async def get_pull_request(self, number: int) -> PullRequest: ...
     async def list_pull_requests(
-        self, *, state: PullRequestState = "open", limit: int | None = None
+        self,
+        *,
+        state: PullRequestState = "open",
+        head_branch: str | None = None,
+        limit: int | None = None,
     ) -> list[PullRequest]: ...
     async def create_pull_request(
         self,
