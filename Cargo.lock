@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "githarbor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "githarbor-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "githarbor",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "githarbor-napi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "githarbor",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "githarbor-py"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "githarbor",
