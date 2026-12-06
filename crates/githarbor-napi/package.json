@@ -1,6 +1,6 @@
 {
   "name": "githarbor-rs",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript / Bun / Node native bindings for githarbor-rs (GitHub, GitLab, Gitea/Forgejo + local gix workspace)",
   "license": "MIT",
   "homepage": "https://github.com/phil65/githarbor-rs",
