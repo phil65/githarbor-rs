@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { open, openWorkspace, resolveLocalRemote, version } from "../index.js";
+import { open, openOwner, openWorkspace, resolveLocalRemote, version } from "../index.js";
 
 let server: ReturnType<typeof Bun.serve>;
 let baseUrl: string;
@@ -24,7 +24,7 @@ beforeAll(() => {
           html_url: "https://github.com/phil65/githarbor",
         });
       }
-      if (url.pathname === "/repos/phil65/githarbor/issues") {
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues") {
         return Response.json([
           { number: 1, title: "Bun test issue", body: "works!", state: "open" },
           { number: 2, title: "Filtered PR", state: "open", pull_request: {} },
@@ -202,6 +202,159 @@ beforeAll(() => {
       ) {
         return new Response(null, { status: 204 });
       }
+      if (req.method === "POST" && url.pathname === "/repos/phil65/githarbor/issues") {
+        return req.json().then((body) =>
+          Response.json(
+            {
+              number: 42,
+              title: body.title,
+              body: body.body ?? "",
+              state: "open",
+              user: { login: "phil65" },
+              labels: (body.labels ?? []).map((name: string) => ({ name })),
+              assignees: [],
+              created_at: "2026-01-01T00:00:00Z",
+              updated_at: "2026-01-01T00:00:00Z",
+              closed_at: null,
+              html_url: "https://github.com/phil65/githarbor/issues/42",
+            },
+            { status: 201 },
+          ),
+        );
+      }
+      if (req.method === "PATCH" && url.pathname === "/repos/phil65/githarbor/issues/42") {
+        return req.json().then((body) =>
+          Response.json({
+            number: 42,
+            title: body.title ?? "Updated",
+            body: body.body ?? "",
+            state: body.state ?? "closed",
+            user: { login: "phil65" },
+            labels: [],
+            assignees: [],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-02T00:00:00Z",
+            closed_at: "2026-01-02T00:00:00Z",
+            html_url: "https://github.com/phil65/githarbor/issues/42",
+          }),
+        );
+      }
+      if (req.method === "POST" && url.pathname === "/repos/phil65/githarbor/pulls/7/reviews") {
+        return req.json().then((body) =>
+          Response.json(
+            {
+              id: 303,
+              body: body.body ?? "",
+              user: { login: "phil65" },
+              submitted_at: "2026-01-02T00:00:00Z",
+              html_url: "https://github.com/phil65/githarbor/pull/7#pullrequestreview-303",
+            },
+            { status: 200 },
+          ),
+        );
+      }
+      if (req.method === "PUT" && url.pathname === "/repos/phil65/githarbor/pulls/7/merge") {
+        return Response.json({ merged: true, sha: "deadbeef" });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues/401") {
+        return Response.json({ message: "Bad credentials" }, { status: 401 });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues/429") {
+        return Response.json({ message: "API rate limit exceeded" }, { status: 429 });
+      }
+      if (req.method === "GET" && url.pathname === "/users/phil65") {
+        return Response.json({
+          login: "phil65",
+          name: "Phil",
+          email: "phil@example.com",
+          avatar_url: "https://avatars/phil65",
+          html_url: "https://github.com/phil65",
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/users/phil65/repos") {
+        return Response.json([
+          {
+            owner: { login: "phil65" },
+            name: "githarbor",
+            full_name: "phil65/githarbor",
+            description: "Harbor",
+            default_branch: "main",
+            private: false,
+            fork: false,
+            archived: false,
+            stargazers_count: 77,
+            forks_count: 3,
+            open_issues_count: 1,
+            language: "Rust",
+            html_url: "https://github.com/phil65/githarbor",
+          },
+        ]);
+      }
+      if (req.method === "POST" && url.pathname === "/user/repos") {
+        return req.json().then((body) =>
+          Response.json(
+            {
+              owner: { login: "phil65" },
+              name: body.name,
+              full_name: `phil65/${body.name}`,
+              description: body.description ?? "",
+              default_branch: "main",
+              private: Boolean(body.private),
+              fork: false,
+              archived: false,
+              stargazers_count: 0,
+              forks_count: 0,
+              open_issues_count: 0,
+              language: null,
+              html_url: `https://github.com/phil65/${body.name}`,
+            },
+            { status: 201 },
+          ),
+        );
+      }
+      if (req.method === "DELETE" && url.pathname === "/repos/phil65/newpkg") {
+        return new Response(null, { status: 204 });
+      }
+      if (req.method === "GET" && url.pathname === "/projects/org%2Fsub%2Fapp") {
+        if (req.headers.get("private-token") !== "glpat-bun") {
+          return Response.json({ message: "401 Unauthorized" }, { status: 401 });
+        }
+        return Response.json({
+          id: 99,
+          name: "app",
+          path: "app",
+          path_with_namespace: "org/sub/app",
+          namespace: { full_path: "org/sub" },
+          description: "Nested GitLab project",
+          default_branch: "main",
+          visibility: "private",
+          archived: false,
+          star_count: 12,
+          forks_count: 1,
+          open_issues_count: 2,
+          web_url: "https://gitlab.com/org/sub/app",
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/forgejo/forgejo") {
+        if (req.headers.get("authorization") !== "token gt-bun") {
+          return Response.json({ message: "unauthorized" }, { status: 401 });
+        }
+        return Response.json({
+          owner: { login: "forgejo" },
+          name: "forgejo",
+          full_name: "forgejo/forgejo",
+          description: "Codeberg repo",
+          default_branch: "forgejo",
+          private: false,
+          fork: false,
+          archived: false,
+          stars_count: 55,
+          forks_count: 9,
+          open_issues_count: 4,
+          language: "Go",
+          html_url: "https://codeberg.org/forgejo/forgejo",
+        });
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -345,5 +498,76 @@ describe("githarbor-napi", () => {
     const st = ws.status();
     expect(st.headSha).toBeTruthy();
     expect(Array.isArray(ws.localBranches())).toBe(true);
+  });
+
+  test("supports multi-forge, Owner CRUD, write mutations, and rejected errors", async () => {
+    const gh = open("https://github.com/phil65/githarbor", {
+      baseUrl,
+      token: "tok",
+    });
+
+    const created = await gh.createIssue({
+      title: "Bun write issue",
+      body: "created from bun",
+      labels: ["bug"],
+    });
+    expect(created.number).toBe(42);
+    expect(created.title).toBe("Bun write issue");
+    expect(created.labels.map((l) => l.name)).toEqual(["bug"]);
+
+    const closed = await gh.updateIssue(42, { state: "closed", title: "Done" });
+    expect(closed.state).toBe("closed");
+    expect(closed.title).toBe("Done");
+
+    const review = await gh.submitPrReview(7, "approve", "LGTM");
+    expect(review.id).toBe("303");
+    expect(review.body).toBe("LGTM");
+
+    await gh.mergePullRequest(7, { method: "squash", commitTitle: "Ship #7" });
+
+    // Async API errors must reject the JS Promise rather than resolving to an Error.
+    await expect(gh.getIssue(401)).rejects.toThrow(/Bad credentials|auth/i);
+    await expect(gh.getIssue(429)).rejects.toThrow(/rate limit/i);
+    await expect(gh.getIssue(999)).rejects.toThrow(/not found/i);
+
+    // Owner CRUD
+    const owner = openOwner("https://github.com/phil65", {
+      baseUrl,
+      token: "tok",
+    });
+    expect(owner.forge).toBe("github");
+    expect(owner.name).toBe("phil65");
+    const user = await owner.getUser();
+    expect(user.username).toBe("phil65");
+    const repos = await owner.listRepositories(5);
+    expect(repos.length).toBe(1);
+    expect(repos[0]!.name).toBe("githarbor");
+    const newRepo = await owner.createRepository("newpkg", "desc", true);
+    expect(newRepo.name).toBe("newpkg");
+    expect(newRepo.private).toBe(true);
+    await owner.deleteRepository("newpkg");
+
+    // GitLab nested subgroup
+    const gl = open("https://gitlab.com/org/sub/app", {
+      baseUrl,
+      token: "glpat-bun",
+    });
+    expect(gl.forge).toBe("gitlab");
+    expect(gl.owner).toBe("org/sub");
+    expect(gl.name).toBe("app");
+    const glInfo = await gl.getInfo();
+    expect(glInfo.stars).toBe(12);
+    expect(glInfo.private).toBe(true);
+
+    // Codeberg / Gitea + NotSupported rejection
+    const gt = open("https://codeberg.org/forgejo/forgejo", {
+      baseUrl,
+      token: "gt-bun",
+    });
+    expect(gt.forge).toBe("gitea");
+    expect(gt.capabilities.codeSearch).toBe(false);
+    const gtInfo = await gt.getInfo();
+    expect(gtInfo.stars).toBe(55);
+    await expect(gt.searchCode("main")).rejects.toThrow(/not supported/i);
   });
 });

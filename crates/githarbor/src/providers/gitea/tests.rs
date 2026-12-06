@@ -1,0 +1,640 @@
+use super::*;
+use crate::open_url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn gitea_codeberg_info_languages_compare_and_workflows_not_supported() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo"))
+        .and(header("Authorization", "token gt_tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "forgejo",
+            "full_name": "forgejo/forgejo",
+            "owner": {"login": "forgejo"},
+            "default_branch": "forgejo",
+            "stars_count": 99,
+            "forks_count": 10,
+            "open_issues_count": 4,
+            "html_url": "https://codeberg.org/forgejo/forgejo"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/languages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Go": 50000})))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/compare/main...feat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_commits": 1,
+            "commits": [{
+                "sha": "deadbeef",
+                "commit": {"message": "feat: add thing"}
+            }],
+            "files": [{
+                "filename": "src/main.rs",
+                "status": "modified",
+                "additions": 3,
+                "deletions": 1
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("gt_tok");
+    let repo = open_url("https://codeberg.org/forgejo/forgejo", opts).unwrap();
+
+    assert!(!repo.capabilities().workflows);
+    assert!(matches!(
+        repo.list_workflows().await,
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea
+        })
+    ));
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.stars, 99);
+    assert_eq!(info.edit_base_uri, "_edit/forgejo/");
+
+    let langs = repo.get_languages().await.unwrap();
+    assert_eq!(langs.unit, LanguageUnit::Bytes);
+    assert_eq!(langs.languages.get("Go"), Some(&50000.0));
+
+    let cmp = repo.compare_branches("main", "feat").await.unwrap();
+    assert_eq!(cmp.total_additions, 3);
+    assert_eq!(cmp.commits.len(), 1);
+}
+
+#[tokio::test]
+async fn gitea_upload_release_asset_and_search() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/releases/tags/v1.0.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 77,
+            "tag_name": "v1.0.0",
+            "name": "v1.0.0",
+            "draft": false,
+            "prerelease": false
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/releases/77/assets"))
+        .and(query_param("name", "forgejo.bin"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "forgejo.bin",
+            "browser_download_url": "https://codeberg.org/forgejo/forgejo/releases/download/v1.0.0/forgejo.bin",
+            "size": 5,
+            "download_count": 0
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/issues"))
+        .and(query_param("type", "issues"))
+        .and(query_param("q", "sync"))
+        .and(query_param("state", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 21,
+                "title": "Mirror sync fails",
+                "body": "details",
+                "state": "closed"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("gt_tok");
+    let repo = open_url("https://codeberg.org/forgejo/forgejo", opts).unwrap();
+
+    assert!(!repo.capabilities().code_search);
+    assert!(matches!(
+        repo.search_code("main", &SearchCodeOpts::default()).await,
+        Err(Error::NotSupported {
+            feature: "code_search",
+            forge: ForgeKind::Gitea
+        })
+    ));
+
+    let asset = repo
+        .upload_release_asset(&UploadReleaseAsset {
+            tag_name: "v1.0.0".into(),
+            name: "forgejo.bin".into(),
+            label: None,
+            content_type: None,
+            bytes: b"hello".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(asset.name, "forgejo.bin");
+    assert_eq!(asset.size, 5);
+
+    let issues = repo
+        .search_issues("sync", &SearchIssuesOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 21);
+}
+
+#[tokio::test]
+async fn gitea_labels_and_milestones_crud() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/phil65/repo/labels"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 7,
+            "name": "triage",
+            "color": "0075ca"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/repo/labels"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 7,
+                "name": "triage",
+                "color": "0075ca"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/repos/phil65/repo/labels/7"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/phil65/repo/milestones"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 4,
+            "title": "0.3",
+            "state": "open"
+        })))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://codeberg.org/phil65/repo",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v1", server.uri()))
+            .with_token("gtok"),
+    )
+    .unwrap();
+
+    let lbl = repo
+        .create_label(&CreateLabel {
+            name: "triage".into(),
+            color: "0075ca".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lbl.name, "triage");
+    repo.delete_label("triage").await.unwrap();
+
+    let ms = repo
+        .create_milestone(&CreateMilestone {
+            title: "0.3".into(),
+            description: None,
+            due_on: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ms.number, 4);
+}
+
+#[tokio::test]
+async fn gitea_issue_and_pr_reactions() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "user": { "login": "phil65" },
+                "content": "+1",
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "user": { "login": "phil65" },
+            "content": "heart",
+            "created_at": "2026-01-02T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://codeberg.org/phil65/repo",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v1", server.uri()))
+            .with_token("gtok"),
+    )
+    .unwrap();
+
+    let list = repo.list_issue_reactions(3).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].content, "+1");
+    assert!(list[0].id.is_none());
+
+    let added = repo.add_pr_reaction(3, "heart").await.unwrap();
+    assert_eq!(added.content, "heart");
+
+    repo.remove_pr_reaction(3, "heart").await.unwrap();
+}
+
+#[tokio::test]
+async fn gitea_write_paths_diff_pr_and_owner_crud() {
+    use crate::{CreatePullRequestFromDiff, open_owner};
+    use wiremock::matchers::body_partial_json;
+
+    let server = MockServer::start().await;
+
+    // Issue create, update, comments
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/issues"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "number": 30,
+            "title": "GT issue",
+            "body": "Body",
+            "state": "open"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/forgejo/forgejo/issues/30"))
+        .and(body_partial_json(serde_json::json!({"state": "closed"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 30,
+            "title": "GT issue",
+            "body": "Done",
+            "state": "closed"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/issues/30/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 301,
+            "body": "Ack",
+            "user": {"login": "dev"},
+            "created_at": "2026-12-06T12:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/issues/30/comments"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 301,
+                "body": "Ack",
+                "user": {"login": "dev"},
+                "created_at": "2026-12-06T12:00:00Z"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    // Diff-to-PR hooks (branch + file get/upsert/delete + PR create)
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/branches/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "main",
+            "commit": {"id": "base777", "message": "init"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/branches"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "feat/gt",
+            "commit": {"id": "base777", "message": "init"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/contents/a.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "a.txt",
+            "sha": "gtsha1",
+            "size": 10,
+            "content": "b2xkMQpvbGQyCg=="
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/contents/gone.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "gone.txt",
+            "sha": "gtsha2",
+            "size": 4,
+            "content": "YnllCg=="
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/repos/forgejo/forgejo/contents/a.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/contents/new.txt"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/forgejo/forgejo/contents/gone.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/pulls"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "number": 40,
+            "title": "GT PR",
+            "body": "Diff PR",
+            "state": "open",
+            "head": {"ref": "feat/gt"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/forgejo/forgejo/pulls/40"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 40,
+            "title": "GT PR updated",
+            "body": "Diff PR",
+            "state": "open",
+            "head": {"ref": "feat/gt"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/pulls/40/files"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "filename": "a.txt",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/pulls/40.diff"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("--- a/a.txt\n+++ b/a.txt\n"))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/pulls/40/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 401,
+            "body": "Approved!",
+            "user": {"login": "reviewer"},
+            "submitted_at": "2026-12-06T12:05:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/pulls/40/merge"))
+        .and(body_partial_json(
+            serde_json::json!({"Do": "rebase", "delete_branch_after_merge": true}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/forgejo/forgejo/releases"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "tag_name": "v2.0.0",
+            "name": "v2.0.0",
+            "body": "Notes",
+            "draft": false,
+            "prerelease": false
+        })))
+        .mount(&server)
+        .await;
+
+    // Owner CRUD (org fallback on list_repositories)
+    Mock::given(method("GET"))
+        .and(path("/users/forgejo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "forgejo",
+            "full_name": "Forgejo"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/forgejo/repos"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/forgejo/repos"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "forgejo",
+                "full_name": "forgejo/forgejo",
+                "owner": {"login": "forgejo"},
+                "default_branch": "main",
+                "html_url": "https://codeberg.org/forgejo/forgejo"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "newrepo",
+            "full_name": "forgejo/newrepo",
+            "owner": {"login": "forgejo"},
+            "default_branch": "main",
+            "private": true,
+            "html_url": "https://codeberg.org/forgejo/newrepo"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/forgejo/newrepo"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("gt_tok");
+    let repo = open_url("https://codeberg.org/forgejo/forgejo", opts.clone()).unwrap();
+
+    assert_eq!(
+        repo.create_issue(&CreateIssue::new("GT issue", "Body"))
+            .await
+            .unwrap()
+            .number,
+        30
+    );
+    assert_eq!(
+        repo.update_issue(
+            30,
+            &UpdateIssue {
+                state: Some(IssueState::Closed),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .state,
+        IssueState::Closed
+    );
+    assert_eq!(repo.add_issue_comment(30, "Ack").await.unwrap().body, "Ack");
+    assert_eq!(repo.list_issue_comments(30).await.unwrap().len(), 1);
+
+    let pr = repo
+        .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+            title: "GT PR".into(),
+            body: "Diff PR".into(),
+            base_branch: "main".into(),
+            head_branch: Some("feat/gt".into()),
+            draft: false,
+            diff: concat!(
+                "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n old1\n-old2\n+new2\n",
+                "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n",
+                "--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n"
+            )
+            .into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(pr.number, 40);
+
+    assert_eq!(
+        repo.update_pull_request(
+            40,
+            &UpdatePullRequest {
+                title: Some("GT PR updated".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .title,
+        "GT PR updated"
+    );
+    assert_eq!(repo.list_pr_files(40).await.unwrap().len(), 1);
+    assert!(repo.get_pr_diff(40).await.unwrap().contains("a.txt"));
+    assert_eq!(
+        repo.submit_pr_review(
+            40,
+            &SubmitReview {
+                event: ReviewEvent::Approve,
+                body: "Approved!".into(),
+            }
+        )
+        .await
+        .unwrap()
+        .body,
+        "Approved!"
+    );
+    repo.merge_pull_request(
+        40,
+        &MergePullRequest {
+            method: MergeMethod::Rebase,
+            delete_branch: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.create_release(&CreateRelease {
+            tag_name: "v2.0.0".into(),
+            name: None,
+            body: "Notes".into(),
+            target_commitish: None,
+            draft: false,
+            prerelease: false,
+        })
+        .await
+        .unwrap()
+        .tag_name,
+        "v2.0.0"
+    );
+
+    let owner = open_owner("https://codeberg.org/forgejo", opts).unwrap();
+    assert_eq!(owner.get_user().await.unwrap().username, "forgejo");
+    assert_eq!(
+        owner
+            .list_repositories(&ListOwnerReposOpts::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let created_repo = owner
+        .create_repository(&CreateRepoRequest {
+            name: "newrepo".into(),
+            description: "New".into(),
+            private: true,
+        })
+        .await
+        .unwrap();
+    assert!(created_repo.private);
+    owner.delete_repository("newrepo").await.unwrap();
+}

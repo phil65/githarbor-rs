@@ -12,10 +12,10 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
 export declare class Owner {
   get forge(): string
   get name(): string
-  getUser(): Promise<NapiResult<JsUser>>
-  listRepositories(limit?: number | undefined | null): Promise<NapiResult<Array<JsRepoInfo>>>
-  createRepository(name: string, description?: string | undefined | null, private?: boolean | undefined | null): Promise<NapiResult<JsRepoInfo>>
-  deleteRepository(name: string): Promise<NapiResult<undefined>>
+  getUser(): Promise<JsUser>
+  listRepositories(limit?: number | undefined | null): Promise<Array<JsRepoInfo>>
+  createRepository(name: string, description?: string | undefined | null, private?: boolean | undefined | null): Promise<JsRepoInfo>
+  deleteRepository(name: string): Promise<void>
 }
 export type JsOwner = Owner
 
@@ -24,71 +24,71 @@ export declare class Repository {
   get owner(): string
   get name(): string
   get capabilities(): JsCapabilities
-  getInfo(): Promise<NapiResult<JsRepoInfo>>
-  getOwnerUser(): Promise<NapiResult<JsUser>>
-  getLanguages(): Promise<NapiResult<JsLanguageStats>>
-  getContributors(options?: JsListContributorsOptions | undefined | null): Promise<NapiResult<Array<JsUser>>>
-  getRateLimit(): Promise<NapiResult<JsRateLimit | undefined | null>>
-  getBranch(name: string): Promise<NapiResult<JsBranch>>
-  listBranches(): Promise<NapiResult<Array<JsBranch>>>
-  createBranch(name: string, baseCommit: string): Promise<NapiResult<JsBranch>>
-  compareBranches(base: string, head: string): Promise<NapiResult<JsCompareResult>>
-  getTag(name: string): Promise<NapiResult<JsTag>>
-  listTags(): Promise<NapiResult<Array<JsTag>>>
-  getCommit(sha: string): Promise<NapiResult<JsCommit>>
-  listCommits(options?: JsListCommitsOptions | undefined | null): Promise<NapiResult<Array<JsCommit>>>
-  searchCommits(query: string, options?: JsListCommitsOptions | undefined | null): Promise<NapiResult<Array<JsCommit>>>
-  getFile(path: string, gitRef?: string | undefined | null): Promise<NapiResult<JsFileContent>>
-  listTree(path?: string | undefined | null, gitRef?: string | undefined | null, recursive?: boolean | undefined | null): Promise<NapiResult<Array<JsFileEntry>>>
-  download(path: string, destination: string, options?: JsDownloadOptions | undefined | null): Promise<NapiResult<Array<string>>>
-  getIssue(number: number): Promise<NapiResult<JsIssue>>
-  listIssues(options?: JsListIssuesOptions | undefined | null): Promise<NapiResult<Array<JsIssue>>>
-  createIssue(input: JsCreateIssueInput): Promise<NapiResult<JsIssue>>
-  addIssueComment(number: number, body: string): Promise<NapiResult<JsComment>>
-  getPullRequest(number: number): Promise<NapiResult<JsPullRequest>>
-  listPullRequests(options?: JsListPullRequestsOptions | undefined | null): Promise<NapiResult<Array<JsPullRequest>>>
-  createPullRequest(input: JsCreatePullRequestInput): Promise<NapiResult<JsPullRequest>>
-  createPullRequestFromDiff(input: JsCreatePullRequestFromDiffInput): Promise<NapiResult<JsPullRequest>>
-  addPrComment(number: number, body: string): Promise<NapiResult<JsComment>>
-  addPrReviewComment(input: JsCreateReviewCommentInput): Promise<NapiResult<JsComment>>
-  getRelease(tag: string): Promise<NapiResult<JsRelease>>
-  getLatestRelease(options?: JsListReleasesOptions | undefined | null): Promise<NapiResult<JsRelease>>
-  listReleases(options?: JsListReleasesOptions | undefined | null): Promise<NapiResult<Array<JsRelease>>>
-  listWorkflows(): Promise<NapiResult<Array<JsWorkflow>>>
-  getWorkflow(workflowId: string): Promise<NapiResult<JsWorkflow>>
-  getWorkflowRun(runId: string): Promise<NapiResult<JsWorkflowRun>>
-  listWorkflowRuns(options?: JsListWorkflowRunsOptions | undefined | null): Promise<NapiResult<Array<JsWorkflowRun>>>
-  listWorkflowJobs(runId: string): Promise<NapiResult<Array<JsWorkflowJob>>>
-  getJobLogs(jobId: string): Promise<NapiResult<string>>
-  dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<NapiResult<undefined>>
-  rerunWorkflowRun(runId: string, failedOnly?: boolean | undefined | null): Promise<NapiResult<undefined>>
-  cancelWorkflowRun(runId: string): Promise<NapiResult<undefined>>
-  listLabels(): Promise<NapiResult<Array<JsLabel>>>
-  createLabel(input: JsCreateLabelInput): Promise<NapiResult<JsLabel>>
-  deleteLabel(name: string): Promise<NapiResult<undefined>>
-  listMilestones(state?: string | undefined | null): Promise<NapiResult<Array<JsMilestone>>>
-  createMilestone(input: JsCreateMilestoneInput): Promise<NapiResult<JsMilestone>>
-  getCommitStatus(gitRef: string): Promise<NapiResult<JsCommitStatus>>
-  updateIssue(number: number, input: JsUpdateIssueInput): Promise<NapiResult<JsIssue>>
-  listIssueComments(number: number): Promise<NapiResult<Array<JsComment>>>
-  listIssueReactions(number: number): Promise<NapiResult<Array<JsReaction>>>
-  addIssueReaction(number: number, content: string): Promise<NapiResult<JsReaction>>
-  removeIssueReaction(number: number, reaction: string): Promise<NapiResult<undefined>>
-  listPrReactions(number: number): Promise<NapiResult<Array<JsReaction>>>
-  addPrReaction(number: number, content: string): Promise<NapiResult<JsReaction>>
-  removePrReaction(number: number, reaction: string): Promise<NapiResult<undefined>>
-  updatePullRequest(number: number, input: JsUpdatePullRequestInput): Promise<NapiResult<JsPullRequest>>
-  listPrFiles(number: number): Promise<NapiResult<Array<JsDiffFile>>>
-  getPrDiff(number: number): Promise<NapiResult<string>>
-  listPrComments(number: number): Promise<NapiResult<Array<JsComment>>>
-  submitPrReview(number: number, event: string, body?: string | undefined | null): Promise<NapiResult<JsComment>>
-  mergePullRequest(number: number, options?: JsMergePullRequestInput | undefined | null): Promise<NapiResult<undefined>>
-  createRelease(input: JsCreateReleaseInput): Promise<NapiResult<JsRelease>>
-  uploadReleaseAsset(input: JsUploadReleaseAssetInput): Promise<NapiResult<JsAsset>>
-  uploadReleaseAssetFile(input: JsUploadReleaseAssetFileInput): Promise<NapiResult<JsAsset>>
-  searchIssues(query: string, options?: JsSearchIssuesOptions | undefined | null): Promise<NapiResult<Array<JsIssue>>>
-  searchCode(query: string, options?: JsSearchCodeOptions | undefined | null): Promise<NapiResult<Array<JsCodeSearchResult>>>
-  requestJson(method: string, path: string, body?: any | undefined | null): Promise<NapiResult<any>>
+  getInfo(): Promise<JsRepoInfo>
+  getOwnerUser(): Promise<JsUser>
+  getLanguages(): Promise<JsLanguageStats>
+  getContributors(options?: JsListContributorsOptions | undefined | null): Promise<Array<JsUser>>
+  getRateLimit(): Promise<JsRateLimit | null>
+  getBranch(name: string): Promise<JsBranch>
+  listBranches(): Promise<Array<JsBranch>>
+  createBranch(name: string, baseCommit: string): Promise<JsBranch>
+  compareBranches(base: string, head: string): Promise<JsCompareResult>
+  getTag(name: string): Promise<JsTag>
+  listTags(): Promise<Array<JsTag>>
+  getCommit(sha: string): Promise<JsCommit>
+  listCommits(options?: JsListCommitsOptions | undefined | null): Promise<Array<JsCommit>>
+  searchCommits(query: string, options?: JsListCommitsOptions | undefined | null): Promise<Array<JsCommit>>
+  getFile(path: string, gitRef?: string | undefined | null): Promise<JsFileContent>
+  listTree(path?: string | undefined | null, gitRef?: string | undefined | null, recursive?: boolean | undefined | null): Promise<Array<JsFileEntry>>
+  download(path: string, destination: string, options?: JsDownloadOptions | undefined | null): Promise<Array<string>>
+  getIssue(number: number): Promise<JsIssue>
+  listIssues(options?: JsListIssuesOptions | undefined | null): Promise<Array<JsIssue>>
+  createIssue(input: JsCreateIssueInput): Promise<JsIssue>
+  addIssueComment(number: number, body: string): Promise<JsComment>
+  getPullRequest(number: number): Promise<JsPullRequest>
+  listPullRequests(options?: JsListPullRequestsOptions | undefined | null): Promise<Array<JsPullRequest>>
+  createPullRequest(input: JsCreatePullRequestInput): Promise<JsPullRequest>
+  createPullRequestFromDiff(input: JsCreatePullRequestFromDiffInput): Promise<JsPullRequest>
+  addPrComment(number: number, body: string): Promise<JsComment>
+  addPrReviewComment(input: JsCreateReviewCommentInput): Promise<JsComment>
+  getRelease(tag: string): Promise<JsRelease>
+  getLatestRelease(options?: JsListReleasesOptions | undefined | null): Promise<JsRelease>
+  listReleases(options?: JsListReleasesOptions | undefined | null): Promise<Array<JsRelease>>
+  listWorkflows(): Promise<Array<JsWorkflow>>
+  getWorkflow(workflowId: string): Promise<JsWorkflow>
+  getWorkflowRun(runId: string): Promise<JsWorkflowRun>
+  listWorkflowRuns(options?: JsListWorkflowRunsOptions | undefined | null): Promise<Array<JsWorkflowRun>>
+  listWorkflowJobs(runId: string): Promise<Array<JsWorkflowJob>>
+  getJobLogs(jobId: string): Promise<string>
+  dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<void>
+  rerunWorkflowRun(runId: string, failedOnly?: boolean | undefined | null): Promise<void>
+  cancelWorkflowRun(runId: string): Promise<void>
+  listLabels(): Promise<Array<JsLabel>>
+  createLabel(input: JsCreateLabelInput): Promise<JsLabel>
+  deleteLabel(name: string): Promise<void>
+  listMilestones(state?: string | undefined | null): Promise<Array<JsMilestone>>
+  createMilestone(input: JsCreateMilestoneInput): Promise<JsMilestone>
+  getCommitStatus(gitRef: string): Promise<JsCommitStatus>
+  updateIssue(number: number, input: JsUpdateIssueInput): Promise<JsIssue>
+  listIssueComments(number: number): Promise<Array<JsComment>>
+  listIssueReactions(number: number): Promise<Array<JsReaction>>
+  addIssueReaction(number: number, content: string): Promise<JsReaction>
+  removeIssueReaction(number: number, reaction: string): Promise<void>
+  listPrReactions(number: number): Promise<Array<JsReaction>>
+  addPrReaction(number: number, content: string): Promise<JsReaction>
+  removePrReaction(number: number, reaction: string): Promise<void>
+  updatePullRequest(number: number, input: JsUpdatePullRequestInput): Promise<JsPullRequest>
+  listPrFiles(number: number): Promise<Array<JsDiffFile>>
+  getPrDiff(number: number): Promise<string>
+  listPrComments(number: number): Promise<Array<JsComment>>
+  submitPrReview(number: number, event: string, body?: string | undefined | null): Promise<JsComment>
+  mergePullRequest(number: number, options?: JsMergePullRequestInput | undefined | null): Promise<void>
+  createRelease(input: JsCreateReleaseInput): Promise<JsRelease>
+  uploadReleaseAsset(input: JsUploadReleaseAssetInput): Promise<JsAsset>
+  uploadReleaseAssetFile(input: JsUploadReleaseAssetFileInput): Promise<JsAsset>
+  searchIssues(query: string, options?: JsSearchIssuesOptions | undefined | null): Promise<Array<JsIssue>>
+  searchCode(query: string, options?: JsSearchCodeOptions | undefined | null): Promise<Array<JsCodeSearchResult>>
+  requestJson(method: string, path: string, body?: any | undefined | null): Promise<any>
 }
 export type JsRepository = Repository
 
@@ -97,17 +97,17 @@ export declare class Workspace {
   get remoteName(): string
   get remoteUrl(): string
   get remote(): Repository
-  currentBranch(): NapiResult<string | undefined | null>
-  headSha(): NapiResult<string | undefined | null>
-  localBranches(): NapiResult<Array<string>>
-  localTags(): NapiResult<Array<string>>
-  isDirty(): NapiResult<boolean>
-  status(): NapiResult<JsWorkspaceStatus>
-  localDiff(baseRef?: string | undefined | null, includeUntracked?: boolean | undefined | null): NapiResult<string>
-  currentPr(): Promise<NapiResult<JsPullRequest | undefined | null>>
-  currentStatus(): Promise<NapiResult<JsCommitStatus>>
-  createPrFromCurrentBranch(input: JsCreatePrFromCurrentBranchInput): Promise<NapiResult<JsPullRequest>>
-  createPrFromLocalDiff(input: JsCreatePrFromLocalDiffInput): Promise<NapiResult<JsPullRequest>>
+  currentBranch(): string | null
+  headSha(): string | null
+  localBranches(): Array<string>
+  localTags(): Array<string>
+  isDirty(): boolean
+  status(): JsWorkspaceStatus
+  localDiff(baseRef?: string | undefined | null, includeUntracked?: boolean | undefined | null): string
+  currentPr(): Promise<JsPullRequest | null>
+  currentStatus(): Promise<JsCommitStatus>
+  createPrFromCurrentBranch(input: JsCreatePrFromCurrentBranchInput): Promise<JsPullRequest>
+  createPrFromLocalDiff(input: JsCreatePrFromLocalDiffInput): Promise<JsPullRequest>
 }
 export type JsWorkspace = Workspace
 
@@ -613,18 +613,18 @@ export interface JsWorkspaceStatus {
   name: string
 }
 
-export declare function open(target: string, options?: JsClientOptions | undefined | null): NapiResult<Repository>
+export declare function open(target: string, options?: JsClientOptions | undefined | null): Repository
 
-export declare function openAuto(target: string, options?: JsClientOptions | undefined | null): Promise<NapiResult<Repository>>
+export declare function openAuto(target: string, options?: JsClientOptions | undefined | null): Promise<Repository>
 
-export declare function openLocal(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): NapiResult<Repository>
+export declare function openLocal(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): Repository
 
-export declare function openOwner(url: string, options?: JsClientOptions | undefined | null): NapiResult<Owner>
+export declare function openOwner(url: string, options?: JsClientOptions | undefined | null): Owner
 
-export declare function openWorkspace(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): NapiResult<Workspace>
+export declare function openWorkspace(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): Workspace
 
-export declare function openWorkspaceAuto(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): Promise<NapiResult<Workspace>>
+export declare function openWorkspaceAuto(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): Promise<Workspace>
 
-export declare function resolveLocalRemote(path?: string | undefined | null, remote?: string | undefined | null): NapiResult<string>
+export declare function resolveLocalRemote(path?: string | undefined | null, remote?: string | undefined | null): string
 
 export declare function version(): string

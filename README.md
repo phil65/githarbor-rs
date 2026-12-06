@@ -40,8 +40,8 @@ plus a single-binary **CLI & MCP server**.
   # or: npm install githarbor-rs
   ```
 - **CLI & MCP server**: download a prebuilt binary from
-  [GitHub Releases](https://github.com/phil65/githarbor-rs/releases), or build from source with
-  `cargo install --path crates/githarbor-cli`.
+  [GitHub Releases](https://github.com/phil65/githarbor-rs/releases), or install from crates.io with
+  `cargo install githarbor-cli`.
 - **Rust**:
   ```toml
   [dependencies]

@@ -1,0 +1,819 @@
+use super::*;
+use crate::open_url;
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn github_repo_info_issues_prs_file_and_releases() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor"))
+        .and(header("x-github-api-version", "2022-11-28"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "githarbor",
+            "full_name": "phil65/githarbor",
+            "owner": {"login": "phil65"},
+            "description": "Unified client",
+            "default_branch": "main",
+            "private": false,
+            "archived": false,
+            "fork": false,
+            "stargazers_count": 42,
+            "forks_count": 5,
+            "open_issues_count": 3,
+            "language": "Rust",
+            "topics": ["git", "rust"],
+            "license": {"spdx_id": "MIT"},
+            "html_url": "https://github.com/phil65/githarbor"
+        })))
+        .mount(&server)
+        .await;
+
+    // Issues endpoint returns 1 real issue + 1 PR (which must be filtered out)
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/issues"))
+        .and(query_param("state", "open"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 1,
+                "title": "Real issue",
+                "body": "Details",
+                "state": "open",
+                "user": {"login": "alice"},
+                "labels": [{"name": "bug", "color": "ff0000"}]
+            },
+            {
+                "number": 2,
+                "title": "Actually a PR",
+                "state": "open",
+                "pull_request": {"url": "https://api.github.com/repos/phil65/githarbor/pulls/2"}
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/README.md"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "README.md",
+            "sha": "abc123",
+            "size": 5,
+            "content": "aGVsbG8=\n"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v1.0.0",
+            "name": "v1.0.0",
+            "body": "Initial release",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "bin.tar.gz",
+                "browser_download_url": "https://example.com/bin.tar.gz",
+                "size": 1024,
+                "download_count": 7
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+    let repo = open_url("https://github.com/phil65/githarbor", opts).unwrap();
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.stars, 42);
+    assert_eq!(info.license.as_deref(), Some("MIT"));
+    assert_eq!(info.edit_base_uri, "edit/main/");
+
+    let issues = repo.list_issues(&ListIssuesOpts::default()).await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 1);
+    assert_eq!(issues[0].title, "Real issue");
+
+    let file = repo.get_file("README.md", None).await.unwrap();
+    assert_eq!(file.text().unwrap(), "hello");
+
+    let rel = repo
+        .get_latest_release(&GetLatestReleaseOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(rel.tag_name, "v1.0.0");
+    assert_eq!(rel.assets.len(), 1);
+}
+
+#[tokio::test]
+async fn github_upload_release_asset_and_search() {
+    let server = MockServer::start().await;
+    let upload_url = format!(
+        "{}/uploads/repos/phil65/githarbor/releases/42/assets{{?name,label}}",
+        server.uri()
+    );
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/releases/tags/v0.2.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 42,
+            "upload_url": upload_url,
+            "tag_name": "v0.2.0",
+            "name": "v0.2.0",
+            "draft": false,
+            "prerelease": false
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/uploads/repos/phil65/githarbor/releases/42/assets"))
+        .and(query_param("name", "githarbor.tar.gz"))
+        .and(query_param("label", "Linux binary"))
+        .and(header("content-type", "application/gzip"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "githarbor.tar.gz",
+            "browser_download_url": "https://github.com/phil65/githarbor/releases/download/v0.2.0/githarbor.tar.gz",
+            "size": 11,
+            "download_count": 0,
+            "content_type": "application/gzip"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/issues"))
+        .and(query_param(
+            "q",
+            "timeout repo:phil65/githarbor is:issue is:open label:bug",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "items": [{
+                "number": 15,
+                "title": "Fix request timeout",
+                "body": "Details",
+                "state": "open",
+                "user": {"login": "alice"},
+                "labels": [{"name": "bug", "color": "d73a4a"}]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/code"))
+        .and(header("accept", "application/vnd.github.text-match+json"))
+        .and(query_param(
+            "q",
+            "resolve_token repo:phil65/githarbor path:src extension:rs",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "items": [{
+                "name": "http.rs",
+                "path": "crates/githarbor/src/http.rs",
+                "sha": "abc123",
+                "html_url": "https://github.com/phil65/githarbor/blob/main/crates/githarbor/src/http.rs",
+                "text_matches": [{"fragment": "pub fn resolve_token(...)"}]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+    let repo = open_url("https://github.com/phil65/githarbor", opts).unwrap();
+    assert!(repo.capabilities().code_search);
+
+    let asset = repo
+        .upload_release_asset(&UploadReleaseAsset {
+            tag_name: "v0.2.0".into(),
+            name: "githarbor.tar.gz".into(),
+            label: Some("Linux binary".into()),
+            content_type: Some("application/gzip".into()),
+            bytes: b"binary-data".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(asset.name, "githarbor.tar.gz");
+    assert_eq!(asset.size, 11);
+
+    let issues = repo
+        .search_issues(
+            "timeout",
+            &SearchIssuesOpts {
+                state: Some(IssueStateFilter::Open),
+                labels: vec!["bug".into()],
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 15);
+
+    let hits = repo
+        .search_code(
+            "resolve_token",
+            &SearchCodeOpts {
+                git_ref: None,
+                path: Some("src".into()),
+                extension: Some("rs".into()),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "crates/githarbor/src/http.rs");
+    assert_eq!(
+        hits[0].snippet.as_deref(),
+        Some("pub fn resolve_token(...)")
+    );
+}
+
+#[tokio::test]
+async fn github_ci_debugging_loop_and_labels_milestones() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs"))
+        .and(query_param("branch", "main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "workflow_runs": [{
+                "id": 4200,
+                "workflow_id": 99,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "failure",
+                "head_branch": "main",
+                "head_sha": "abc123",
+                "run_number": 12
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/runs/4200/jobs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jobs": [{
+                "id": 777,
+                "run_id": 4200,
+                "name": "test (ubuntu)",
+                "status": "completed",
+                "conclusion": "failure",
+                "runner_name": "GitHub Actions 4",
+                "steps": [{"name": "Run pytest", "status": "completed", "conclusion": "failure", "number": 3}]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/actions/jobs/777/logs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("FAILED tests/test_foo.py::test_bar\n"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/repos/phil65/githarbor/actions/runs/4200/rerun-failed-jobs",
+        ))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/actions/runs/4200/cancel"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/labels"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "v0.3",
+            "color": "0e8a16",
+            "description": "Release 0.3"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/labels"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "v0.3",
+                "color": "0e8a16",
+                "description": "Release 0.3"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/phil65/githarbor/labels/v0.3"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/milestones"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "number": 3,
+            "title": "v0.3.0",
+            "description": "CI loop",
+            "state": "open",
+            "open_issues": 2,
+            "closed_issues": 5
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/milestones"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "number": 3,
+                "title": "v0.3.0",
+                "description": "CI loop",
+                "state": "open"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("tok"),
+    )
+    .unwrap();
+
+    let runs = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            branch: Some("main".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, "4200");
+
+    let jobs = repo.list_workflow_jobs("4200").await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].steps[0].name, "Run pytest");
+
+    let logs = repo.get_job_logs("777").await.unwrap();
+    assert!(logs.contains("FAILED tests/test_foo.py"));
+
+    repo.dispatch_workflow(&DispatchWorkflow {
+        workflow_id: "ci.yml".into(),
+        git_ref: "main".into(),
+        inputs: BTreeMap::from([("env".into(), "staging".into())]),
+    })
+    .await
+    .unwrap();
+    repo.rerun_workflow_run("4200", true).await.unwrap();
+    repo.cancel_workflow_run("4200").await.unwrap();
+
+    let created_lbl = repo
+        .create_label(&CreateLabel {
+            name: "v0.3".into(),
+            color: "#0e8a16".into(),
+            description: Some("Release 0.3".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(created_lbl.name, "v0.3");
+    assert_eq!(repo.list_labels().await.unwrap().len(), 1);
+    repo.delete_label("v0.3").await.unwrap();
+
+    let ms = repo
+        .create_milestone(&CreateMilestone {
+            title: "v0.3.0".into(),
+            description: Some("CI loop".into()),
+            due_on: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ms.number, 3);
+    assert_eq!(
+        repo.list_milestones(IssueStateFilter::Open)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn github_issue_and_pr_reactions() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": 77,
+                "content": "+1",
+                "user": { "login": "phil65" },
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 88,
+            "content": "rocket",
+            "user": { "login": "phil65" },
+            "created_at": "2026-01-02T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/phil65/githarbor/issues/12/reactions/77"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/phil65/githarbor/issues/12/reactions/88"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("tok"),
+    )
+    .unwrap();
+
+    let list = repo.list_issue_reactions(12).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id.as_deref(), Some("77"));
+    assert_eq!(list[0].content, "+1");
+
+    let added = repo.add_pr_reaction(12, "rocket").await.unwrap();
+    assert_eq!(added.id.as_deref(), Some("88"));
+    assert_eq!(added.content, "rocket");
+
+    // Remove by content (resolves id 77 via list) and by explicit id (88).
+    repo.remove_issue_reaction(12, "thumbsup").await.unwrap();
+    repo.remove_pr_reaction(12, "88").await.unwrap();
+}
+
+#[tokio::test]
+async fn github_write_paths_pr_reviews_and_owner_crud() {
+    use crate::open_owner;
+    use wiremock::matchers::body_partial_json;
+
+    let server = MockServer::start().await;
+
+    // Issue create, update, comments
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/issues"))
+        .and(body_partial_json(serde_json::json!({"title": "New bug"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "number": 10,
+            "title": "New bug",
+            "body": "Steps",
+            "state": "open"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/phil65/githarbor/issues/10"))
+        .and(body_partial_json(serde_json::json!({"state": "closed"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 10,
+            "title": "New bug",
+            "body": "Fixed",
+            "state": "closed"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/issues/10/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 101,
+            "body": "Confirmed",
+            "user": {"login": "phil65"},
+            "created_at": "2026-12-06T12:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/issues/10/comments"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 101,
+                "body": "Confirmed",
+                "user": {"login": "phil65"},
+                "created_at": "2026-12-06T12:00:00Z"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    // PR create, update, files, diff, review comment, review, merge
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/pulls"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "number": 20,
+            "title": "Feat PR",
+            "body": "Body",
+            "state": "open",
+            "head": {"ref": "feat/x"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/phil65/githarbor/pulls/20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 20,
+            "title": "Feat PR updated",
+            "body": "Body",
+            "state": "open",
+            "head": {"ref": "feat/x"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/pulls/20/files"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 4,
+                "deletions": 1,
+                "patch": "@@ -1 +1 @@\n-a\n+b"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/pulls/20"))
+        .and(header("accept", "application/vnd.github.v3.diff"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("--- a/src/lib.rs\n+++ b/src/lib.rs\n"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/pulls/20/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 202,
+            "body": "Nit",
+            "user": {"login": "reviewer"},
+            "created_at": "2026-12-06T12:01:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/pulls/20/reviews"))
+        .and(body_partial_json(serde_json::json!({"event": "APPROVE"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 303,
+            "body": "LGTM",
+            "user": {"login": "reviewer"},
+            "submitted_at": "2026-12-06T12:02:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/repos/phil65/githarbor/pulls/20/merge"))
+        .and(body_partial_json(
+            serde_json::json!({"merge_method": "squash"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"merged": true})))
+        .mount(&server)
+        .await;
+
+    // Branch + Release create
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/git/refs"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "object": {"sha": "deadbeef"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/releases"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "tag_name": "v0.3.0",
+            "name": "v0.3.0",
+            "body": "Release notes",
+            "draft": false,
+            "prerelease": false
+        })))
+        .mount(&server)
+        .await;
+
+    // Owner CRUD (Organization)
+    Mock::given(method("GET"))
+        .and(path("/users/myorg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "myorg",
+            "name": "My Org",
+            "type": "Organization"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/myorg/repos"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "alpha",
+                "full_name": "myorg/alpha",
+                "owner": {"login": "myorg"},
+                "default_branch": "main",
+                "html_url": "https://github.com/myorg/alpha"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/orgs/myorg/repos"))
+        .and(body_partial_json(
+            serde_json::json!({"name": "beta", "private": true}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "beta",
+            "full_name": "myorg/beta",
+            "owner": {"login": "myorg"},
+            "default_branch": "main",
+            "private": true,
+            "html_url": "https://github.com/myorg/beta"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/myorg/beta"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+    let repo = open_url("https://github.com/phil65/githarbor", opts.clone()).unwrap();
+
+    let created = repo
+        .create_issue(&CreateIssue::new("New bug", "Steps"))
+        .await
+        .unwrap();
+    assert_eq!(created.number, 10);
+
+    let updated = repo
+        .update_issue(
+            10,
+            &UpdateIssue {
+                state: Some(IssueState::Closed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.state, IssueState::Closed);
+
+    let comment = repo.add_issue_comment(10, "Confirmed").await.unwrap();
+    assert_eq!(comment.body, "Confirmed");
+    assert_eq!(repo.list_issue_comments(10).await.unwrap().len(), 1);
+
+    let pr = repo
+        .create_pull_request(&CreatePullRequest {
+            title: "Feat PR".into(),
+            body: "Body".into(),
+            head_branch: "feat/x".into(),
+            base_branch: "main".into(),
+            draft: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pr.number, 20);
+
+    let pr_upd = repo
+        .update_pull_request(
+            20,
+            &UpdatePullRequest {
+                title: Some("Feat PR updated".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pr_upd.title, "Feat PR updated");
+    assert_eq!(repo.list_pr_files(20).await.unwrap().len(), 1);
+    assert!(repo.get_pr_diff(20).await.unwrap().contains("src/lib.rs"));
+
+    let rc = repo
+        .add_pr_review_comment(&CreatePullRequestReviewComment {
+            number: 20,
+            body: "Nit".into(),
+            commit_id: "deadbeef".into(),
+            path: "src/lib.rs".into(),
+            line: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rc.body, "Nit");
+
+    let rev = repo
+        .submit_pr_review(
+            20,
+            &SubmitReview {
+                event: ReviewEvent::Approve,
+                body: "LGTM".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev.body, "LGTM");
+
+    repo.merge_pull_request(
+        20,
+        &MergePullRequest {
+            method: MergeMethod::Squash,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let br = repo.create_branch("feat/new", "deadbeef").await.unwrap();
+    assert_eq!(br.name, "feat/new");
+    assert_eq!(br.sha, "deadbeef");
+
+    let rel = repo
+        .create_release(&CreateRelease {
+            tag_name: "v0.3.0".into(),
+            name: Some("v0.3.0".into()),
+            body: "Release notes".into(),
+            target_commitish: None,
+            draft: false,
+            prerelease: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rel.tag_name, "v0.3.0");
+
+    let owner = open_owner("https://github.com/myorg", opts).unwrap();
+    assert_eq!(owner.get_user().await.unwrap().username, "myorg");
+    assert_eq!(
+        owner
+            .list_repositories(&ListOwnerReposOpts::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let beta = owner
+        .create_repository(&CreateRepoRequest {
+            name: "beta".into(),
+            description: "Private repo".into(),
+            private: true,
+        })
+        .await
+        .unwrap();
+    assert!(beta.private);
+    owner.delete_repository("beta").await.unwrap();
+}

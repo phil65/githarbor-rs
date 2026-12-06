@@ -1,0 +1,804 @@
+use super::*;
+use crate::open_url;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[tokio::test]
+async fn gitlab_nested_subgroup_info_languages_and_mrs() {
+    let server = MockServer::start().await;
+    let pid = "org%2Fsub%2Fapp";
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}")))
+        .and(header("PRIVATE-TOKEN", "glpat-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "app",
+            "path_with_namespace": "org/sub/app",
+            "namespace": {"full_path": "org/sub"},
+            "default_branch": "main",
+            "visibility": "public",
+            "star_count": 12,
+            "forks_count": 2,
+            "open_issues_count": 1,
+            "web_url": "https://gitlab.com/org/sub/app"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/languages")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"Rust": 82.5, "Python": 17.5})),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/merge_requests")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "iid": 9,
+                "title": "Add Rust core",
+                "description": "Nice",
+                "state": "opened",
+                "draft": false,
+                "source_branch": "feat/rust",
+                "target_branch": "main",
+                "merge_status": "can_be_merged",
+                "web_url": "https://gitlab.com/org/sub/app/-/merge_requests/9"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let repo = open_url("https://gitlab.com/org/sub/app", opts).unwrap();
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.owner, "org/sub");
+    assert_eq!(info.edit_base_uri, "-/edit/main/");
+
+    let langs = repo.get_languages().await.unwrap();
+    assert_eq!(langs.unit, LanguageUnit::Percent);
+    assert_eq!(langs.languages.get("Rust"), Some(&82.5));
+
+    let prs = repo
+        .list_pull_requests(&ListPullRequestsOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0].number, 9);
+    assert_eq!(prs[0].mergeable, Some(true));
+}
+
+#[tokio::test]
+async fn gitlab_upload_release_asset_and_search() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let pid = "org%2Fsub%2Fapp";
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/uploads")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "alt": "app.zip",
+            "url": "/uploads/abc/app.zip",
+            "full_path": "/org/sub/app/uploads/abc/app.zip"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/projects/{pid}/releases/v0.2.0/assets/links"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "app.zip",
+            "url": "https://gitlab.com/org/sub/app/uploads/abc/app.zip",
+            "direct_asset_url": "https://gitlab.com/org/sub/app/-/releases/v0.2.0/downloads/app.zip"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/issues")))
+        .and(query_param("search", "crash"))
+        .and(query_param("state", "opened"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "iid": 4,
+                "title": "Crash on startup",
+                "description": "stack trace",
+                "state": "opened",
+                "labels": ["bug"]
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/search")))
+        .and(query_param("scope", "blobs"))
+        .and(query_param("search", "fn main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "basename": "main.rs",
+                "data": "fn main() {}",
+                "path": "src/main.rs",
+                "id": "sha1",
+                "ref": "main",
+                "startline": 12
+            },
+            {
+                "basename": "README.md",
+                "data": "fn main example",
+                "path": "docs/README.md",
+                "id": "sha2",
+                "ref": "main",
+                "startline": 3
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let repo = open_url("https://gitlab.com/org/sub/app", opts).unwrap();
+    assert!(repo.capabilities().code_search);
+
+    let asset = repo
+        .upload_release_asset(&UploadReleaseAsset {
+            tag_name: "v0.2.0".into(),
+            name: "app.zip".into(),
+            label: None,
+            content_type: Some("application/zip".into()),
+            bytes: b"PK\x03\x04".to_vec(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(asset.name, "app.zip");
+    assert_eq!(asset.size, 4);
+    assert!(asset.url.ends_with("/downloads/app.zip"));
+
+    let issues = repo
+        .search_issues(
+            "crash",
+            &SearchIssuesOpts {
+                state: Some(IssueStateFilter::Open),
+                labels: vec![],
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 4);
+
+    let hits = repo
+        .search_code(
+            "fn main",
+            &SearchCodeOpts {
+                git_ref: Some("main".into()),
+                path: Some("src".into()),
+                extension: Some("rs".into()),
+                limit: Some(10),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "src/main.rs");
+    assert_eq!(hits[0].line, Some(12));
+    assert_eq!(
+        hits[0].url.as_deref(),
+        Some("https://gitlab.com/org/sub/app/-/blob/main/src/main.rs#L12")
+    );
+}
+
+#[tokio::test]
+async fn gitlab_ci_loop_and_labels_milestones() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 501,
+                "status": "failed",
+                "ref": "main",
+                "sha": "deadbeef"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/jobs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 9001,
+                "name": "cargo-test",
+                "status": "failed",
+                "runner": {"description": "shared-linux"}
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/jobs/9001/trace"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string("error[E0308]: mismatched types\n"),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipeline"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/retry"))
+        .respond_with(ResponseTemplate::new(201))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/cancel",
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/labels"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "bug",
+            "color": "#ff0000"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/milestones"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "iid": 2,
+                "title": "Sprint 2",
+                "state": "active",
+                "due_date": "2026-12-31"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://gitlab.com/org/sub/app",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("gltok"),
+    )
+    .unwrap();
+
+    let runs = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(runs[0].id, "501");
+
+    let jobs = repo.list_workflow_jobs("501").await.unwrap();
+    assert_eq!(jobs[0].runner_name.as_deref(), Some("shared-linux"));
+
+    let trace = repo.get_job_logs("9001").await.unwrap();
+    assert!(trace.contains("E0308"));
+
+    repo.dispatch_workflow(&DispatchWorkflow {
+        workflow_id: "default".into(),
+        git_ref: "main".into(),
+        inputs: BTreeMap::new(),
+    })
+    .await
+    .unwrap();
+    repo.rerun_workflow_run("501", false).await.unwrap();
+    repo.cancel_workflow_run("501").await.unwrap();
+
+    let lbl = repo
+        .create_label(&CreateLabel {
+            name: "bug".into(),
+            color: "ff0000".into(),
+            description: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lbl.color, "ff0000");
+
+    let milestones = repo.list_milestones(IssueStateFilter::Open).await.unwrap();
+    assert_eq!(milestones[0].state, "open");
+    assert!(milestones[0].due_on.is_some());
+}
+
+#[tokio::test]
+async fn gitlab_issue_and_mr_reactions() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": 101,
+                "name": "thumbsup",
+                "user": { "username": "alice" },
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/award_emoji",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 202,
+            "name": "tada",
+            "user": { "username": "alice" },
+            "created_at": "2026-01-02T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji/101"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/award_emoji/202",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://gitlab.com/grp/app",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("gltok"),
+    )
+    .unwrap();
+
+    let list = repo.list_issue_reactions(5).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].content, "+1");
+    assert_eq!(list[0].id.as_deref(), Some("101"));
+
+    let added = repo.add_pr_reaction(9, "hooray").await.unwrap();
+    assert_eq!(added.content, "hooray");
+    assert_eq!(added.id.as_deref(), Some("202"));
+
+    repo.remove_issue_reaction(5, "+1").await.unwrap();
+    repo.remove_pr_reaction(9, "202").await.unwrap();
+}
+
+#[tokio::test]
+async fn gitlab_write_paths_diff_pr_and_owner_crud() {
+    use crate::{CreatePullRequestFromDiff, open_owner};
+    use wiremock::matchers::{body_partial_json, query_param};
+
+    let server = MockServer::start().await;
+    let pid = "org%2Fsub%2Fapp";
+
+    // Issues CRUD + comments
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/issues")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "iid": 5,
+            "title": "GL bug",
+            "description": "Details",
+            "state": "opened"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/projects/{pid}/issues/5")))
+        .and(body_partial_json(
+            serde_json::json!({"state_event": "close"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 5,
+            "title": "GL bug",
+            "description": "Fixed",
+            "state": "closed"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/issues/5/notes")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 50,
+            "body": "Noted",
+            "author": {"username": "alice"},
+            "created_at": "2026-12-06T12:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/issues/5/notes")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "id": 50,
+                "body": "Noted",
+                "author": {"username": "alice"},
+                "created_at": "2026-12-06T12:00:00Z"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    // MR create, update, diffs, notes, discussion, approve, merge
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/merge_requests")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "iid": 14,
+            "title": "MR title",
+            "description": "Body",
+            "state": "opened",
+            "source_branch": "feat/gl",
+            "target_branch": "main",
+            "diff_refs": {"base_sha": "b1", "start_sha": "s1", "head_sha": "h1"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/merge_requests/14")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 14,
+            "title": "MR title",
+            "description": "Body",
+            "state": "opened",
+            "source_branch": "feat/gl",
+            "target_branch": "main",
+            "diff_refs": {"base_sha": "b1", "start_sha": "s1", "head_sha": "h1"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/projects/{pid}/merge_requests/14")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 14,
+            "title": "MR renamed",
+            "description": "Body",
+            "state": "opened",
+            "source_branch": "feat/gl",
+            "target_branch": "main"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/merge_requests/14/diffs")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "new_path": "lib.rs",
+                "diff": "@@ -1 +1 @@\n-old\n+new\n"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/merge_requests/14/notes")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 61,
+            "body": "Looks good",
+            "author": {"username": "bob"},
+            "created_at": "2026-12-06T12:01:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/projects/{pid}/merge_requests/14/discussions"
+        )))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "notes": [{
+                "id": 62,
+                "body": "Line comment",
+                "author": {"username": "bob"},
+                "created_at": "2026-12-06T12:02:00Z"
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/merge_requests/14/approve")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/projects/{pid}/merge_requests/14/merge")))
+        .and(body_partial_json(
+            serde_json::json!({"squash": true, "should_remove_source_branch": true}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+
+    // Diff-to-PR hooks (branch + file get/upsert/delete + release)
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/repository/branches/main")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "main",
+            "commit": {"id": "base999", "message": "init"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/repository/branches")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "feat/gl",
+            "commit": {"id": "base999", "message": "init"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/repository/files/a.txt")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "file_path": "a.txt",
+            "blob_id": "blob1",
+            "size": 10,
+            "content": "b2xkMQpvbGQyCg=="
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{pid}/repository/files/gone.txt")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "file_path": "gone.txt",
+            "blob_id": "blob2",
+            "size": 4,
+            "content": "YnllCg=="
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(format!("/projects/{pid}/repository/files/a.txt")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"file_path": "a.txt"})),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/repository/files/new.txt")))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"file_path": "new.txt"})),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path(format!("/projects/{pid}/repository/files/gone.txt")))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{pid}/releases")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "tag_name": "v0.3.0",
+            "name": "v0.3.0",
+            "description": "Notes"
+        })))
+        .mount(&server)
+        .await;
+
+    // Owner CRUD
+    Mock::given(method("GET"))
+        .and(path("/users"))
+        .and(query_param("username", "alice"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "username": "alice",
+                "name": "Alice"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/alice/projects"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/alice/projects"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "demo",
+                "path_with_namespace": "alice/demo",
+                "namespace": {"full_path": "alice"},
+                "default_branch": "main",
+                "web_url": "https://gitlab.com/alice/demo"
+            }])),
+        )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "demo2",
+            "path_with_namespace": "alice/demo2",
+            "namespace": {"full_path": "alice"},
+            "default_branch": "main",
+            "visibility": "private",
+            "web_url": "https://gitlab.com/alice/demo2"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/projects/alice%2Fdemo2"))
+        .respond_with(ResponseTemplate::new(202))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let repo = open_url("https://gitlab.com/org/sub/app", opts.clone()).unwrap();
+
+    assert_eq!(
+        repo.create_issue(&CreateIssue::new("GL bug", "Details"))
+            .await
+            .unwrap()
+            .number,
+        5
+    );
+    assert_eq!(
+        repo.update_issue(
+            5,
+            &UpdateIssue {
+                state: Some(IssueState::Closed),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .state,
+        IssueState::Closed
+    );
+    assert_eq!(
+        repo.add_issue_comment(5, "Noted").await.unwrap().body,
+        "Noted"
+    );
+    assert_eq!(repo.list_issue_comments(5).await.unwrap().len(), 1);
+
+    let mr = repo
+        .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+            title: "MR title".into(),
+            body: "Body".into(),
+            base_branch: "main".into(),
+            head_branch: Some("feat/gl".into()),
+            draft: false,
+            diff: concat!(
+                "--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n old1\n-old2\n+new2\n",
+                "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n",
+                "--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n"
+            )
+            .into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(mr.number, 14);
+
+    assert_eq!(
+        repo.update_pull_request(
+            14,
+            &UpdatePullRequest {
+                title: Some("MR renamed".into()),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap()
+        .title,
+        "MR renamed"
+    );
+    assert_eq!(repo.list_pr_files(14).await.unwrap().len(), 1);
+    assert!(repo.get_pr_diff(14).await.unwrap().contains("+new"));
+    assert_eq!(
+        repo.add_pr_review_comment(&CreatePullRequestReviewComment {
+            number: 14,
+            body: "Line comment".into(),
+            commit_id: "h1".into(),
+            path: "lib.rs".into(),
+            line: 1,
+        })
+        .await
+        .unwrap()
+        .body,
+        "Line comment"
+    );
+    assert_eq!(
+        repo.submit_pr_review(
+            14,
+            &SubmitReview {
+                event: ReviewEvent::Approve,
+                body: "Looks good".into(),
+            }
+        )
+        .await
+        .unwrap()
+        .body,
+        "Looks good"
+    );
+    repo.merge_pull_request(
+        14,
+        &MergePullRequest {
+            method: MergeMethod::Squash,
+            delete_branch: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.create_release(&CreateRelease {
+            tag_name: "v0.3.0".into(),
+            name: None,
+            body: "Notes".into(),
+            target_commitish: None,
+            draft: false,
+            prerelease: false,
+        })
+        .await
+        .unwrap()
+        .tag_name,
+        "v0.3.0"
+    );
+
+    let owner = open_owner("https://gitlab.com/alice", opts).unwrap();
+    assert_eq!(owner.get_user().await.unwrap().username, "alice");
+    assert_eq!(
+        owner
+            .list_repositories(&ListOwnerReposOpts::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let created_repo = owner
+        .create_repository(&CreateRepoRequest {
+            name: "demo2".into(),
+            description: "Private".into(),
+            private: true,
+        })
+        .await
+        .unwrap();
+    assert!(created_repo.private);
+    owner.delete_repository("demo2").await.unwrap();
+}

@@ -158,6 +158,61 @@ class _MockHandler(BaseHTTPRequestHandler):
                 200,
                 [{"id": 77, "content": "+1", "user": {"login": "phil65"}}],
             )
+        elif self.path == "/repos/phil65/githarbor/issues/401":
+            self._send_json(401, {"message": "Bad credentials"})
+        elif self.path == "/repos/phil65/githarbor/issues/429":
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "0")
+            payload = json.dumps({"message": "API rate limit exceeded"}).encode()
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        elif self.path == "/repos/phil65/githarbor/issues/422":
+            self._send_json(422, {"message": "Validation Failed"})
+        elif self.path == "/users/phil65":
+            self._send_json(200, {"login": "phil65", "name": "Phil", "type": "User"})
+        elif self.path.split("?", 1)[0] == "/users/phil65/repos":
+            self._send_json(
+                200,
+                [
+                    {
+                        "name": "githarbor",
+                        "full_name": "phil65/githarbor",
+                        "owner": {"login": "phil65"},
+                        "default_branch": "main",
+                        "html_url": "https://github.com/phil65/githarbor",
+                    }
+                ],
+            )
+        elif self.path == "/projects/org%2Fsub%2Fapp":
+            assert self.headers.get("PRIVATE-TOKEN") == "glpat-py"
+            self._send_json(
+                200,
+                {
+                    "name": "app",
+                    "path_with_namespace": "org/sub/app",
+                    "namespace": {"full_path": "org/sub"},
+                    "default_branch": "main",
+                    "star_count": 7,
+                    "forks_count": 1,
+                    "open_issues_count": 0,
+                    "web_url": "https://gitlab.com/org/sub/app",
+                },
+            )
+        elif self.path == "/repos/forgejo/forgejo":
+            assert self.headers.get("Authorization") == "token gt-py"
+            self._send_json(
+                200,
+                {
+                    "name": "forgejo",
+                    "full_name": "forgejo/forgejo",
+                    "owner": {"login": "forgejo"},
+                    "default_branch": "forgejo",
+                    "stars_count": 55,
+                    "html_url": "https://codeberg.org/forgejo/forgejo",
+                },
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -213,6 +268,61 @@ class _MockHandler(BaseHTTPRequestHandler):
                 201,
                 {"id": 88, "content": data["content"], "user": {"login": "phil65"}},
             )
+        elif self.path == "/repos/phil65/githarbor/issues":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {"number": 42, "title": data["title"], "body": data.get("body", ""), "state": "open"},
+            )
+        elif self.path == "/repos/phil65/githarbor/pulls/5/reviews":
+            data = json.loads(body)
+            self._send_json(
+                200,
+                {
+                    "id": 77,
+                    "body": data.get("body", ""),
+                    "user": {"login": "reviewer"},
+                    "submitted_at": "2026-12-06T12:00:00Z",
+                },
+            )
+        elif self.path == "/user/repos":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {
+                    "name": data["name"],
+                    "full_name": f"phil65/{data['name']}",
+                    "owner": {"login": "phil65"},
+                    "default_branch": "main",
+                    "private": data.get("private", False),
+                    "html_url": f"https://github.com/phil65/{data['name']}",
+                },
+            )
+        else:
+            self._send_json(404, {"message": "Not Found"})
+
+    def do_PATCH(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        if self.path == "/repos/phil65/githarbor/issues/42":
+            data = json.loads(body)
+            self._send_json(
+                200,
+                {
+                    "number": 42,
+                    "title": data.get("title", "Updated"),
+                    "body": "",
+                    "state": data.get("state", "closed"),
+                },
+            )
+        else:
+            self._send_json(404, {"message": "Not Found"})
+
+    def do_PUT(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        if self.path == "/repos/phil65/githarbor/pulls/5/merge":
+            self._send_json(200, {"merged": True})
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -221,6 +331,7 @@ class _MockHandler(BaseHTTPRequestHandler):
             "/repos/phil65/githarbor/labels/triage",
             "/repos/phil65/githarbor/issues/1/reactions/77",
             "/repos/phil65/githarbor/issues/1/reactions/88",
+            "/repos/phil65/newpkg",
         ):
             self.send_response(204)
             self.send_header("Content-Length", "0")
@@ -354,6 +465,49 @@ async def test_not_found_raises_typed_error(mock_server: str) -> None:
     repo = githarbor_rs.open("https://github.com/phil65/githarbor", base_url=mock_server)
     with pytest.raises(githarbor_rs.NotFoundError):
         await repo.get_issue(999)
+    with pytest.raises(githarbor_rs.AuthError):
+        await repo.get_issue(401)
+    with pytest.raises(githarbor_rs.RateLimitError):
+        await repo.get_issue(429)
+    with pytest.raises(githarbor_rs.ValidationError):
+        await repo.get_issue(422)
+
+
+async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
+    gh = githarbor_rs.open(
+        "https://github.com/phil65/githarbor", base_url=mock_server, token="test-tok"
+    )
+    created = await gh.create_issue("Py bug", "Body")
+    assert created.number == 42
+    updated = await gh.update_issue(42, state="closed")
+    assert updated.state == "closed"
+    review = await gh.submit_pr_review(5, "approve", "Ship it")
+    assert review.body == "Ship it"
+    await gh.merge_pull_request(5, method="squash")
+
+    owner = githarbor_rs.open_owner(
+        "https://github.com/phil65", base_url=mock_server, token="test-tok"
+    )
+    assert (await owner.get_user()).username == "phil65"
+    assert len(await owner.list_repositories()) == 1
+    new_repo = await owner.create_repository("newpkg", description="desc", private=True)
+    assert new_repo.private is True
+    await owner.delete_repository("newpkg")
+
+    gl = githarbor_rs.open(
+        "https://gitlab.com/org/sub/app", base_url=mock_server, token="glpat-py"
+    )
+    assert gl.forge == "gitlab"
+    assert (await gl.get_info()).owner == "org/sub"
+
+    gt = githarbor_rs.open(
+        "https://codeberg.org/forgejo/forgejo", base_url=mock_server, token="gt-py"
+    )
+    assert gt.forge == "gitea"
+    assert gt.capabilities.code_search is False
+    assert (await gt.get_info()).stars == 55
+    with pytest.raises(githarbor_rs.NotSupportedError):
+        await gt.search_code("main")
 
 
 def test_resolve_local_remote(tmp_path: Path) -> None:

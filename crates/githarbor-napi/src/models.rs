@@ -1,0 +1,980 @@
+use std::collections::HashMap;
+
+use githarbor::*;
+use napi::bindgen_prelude::Buffer;
+use napi_derive::napi;
+
+use crate::dt_opt;
+
+#[napi(object)]
+pub struct JsCapabilities {
+    pub workflows: bool,
+    pub commit_search: bool,
+    pub code_search: bool,
+    pub review_comments: bool,
+    pub releases: bool,
+    pub languages: bool,
+    pub diff_to_pr: bool,
+}
+
+impl From<Capabilities> for JsCapabilities {
+    fn from(c: Capabilities) -> Self {
+        Self {
+            workflows: c.workflows,
+            commit_search: c.commit_search,
+            code_search: c.code_search,
+            review_comments: c.review_comments,
+            releases: c.releases,
+            languages: c.languages,
+            diff_to_pr: c.diff_to_pr,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCodeSearchResult {
+    pub path: String,
+    pub name: String,
+    pub sha: Option<String>,
+    pub git_ref: Option<String>,
+    pub line: Option<f64>,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<CodeSearchResult> for JsCodeSearchResult {
+    fn from(r: CodeSearchResult) -> Self {
+        Self {
+            path: r.path,
+            name: r.name,
+            sha: r.sha,
+            git_ref: r.git_ref,
+            line: r.line.map(|l| l as f64),
+            snippet: r.snippet,
+            url: r.url,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSearchIssuesOptions {
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSearchCodeOptions {
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
+    pub extension: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsUploadReleaseAssetInput {
+    pub tag_name: String,
+    pub name: String,
+    pub data: Buffer,
+    pub label: Option<String>,
+    pub content_type: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsUploadReleaseAssetFileInput {
+    pub tag_name: String,
+    pub file_path: String,
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub content_type: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsRepoInfo {
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub default_branch: String,
+    pub private: bool,
+    pub archived: bool,
+    pub fork: bool,
+    pub stars: f64,
+    pub forks: f64,
+    pub open_issues_count: f64,
+    pub language: Option<String>,
+    pub topics: Vec<String>,
+    pub license: Option<String>,
+    pub html_url: String,
+    pub clone_url: Option<String>,
+    pub edit_base_uri: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub pushed_at: Option<String>,
+}
+
+impl From<RepoInfo> for JsRepoInfo {
+    fn from(r: RepoInfo) -> Self {
+        Self {
+            owner: r.owner,
+            name: r.name,
+            full_name: r.full_name,
+            description: r.description,
+            default_branch: r.default_branch,
+            private: r.private,
+            archived: r.archived,
+            fork: r.fork,
+            stars: r.stars as f64,
+            forks: r.forks as f64,
+            open_issues_count: r.open_issues_count as f64,
+            language: r.language,
+            topics: r.topics,
+            license: r.license,
+            html_url: r.html_url,
+            clone_url: r.clone_url,
+            edit_base_uri: r.edit_base_uri,
+            created_at: dt_opt(r.created_at),
+            updated_at: dt_opt(r.updated_at),
+            pushed_at: dt_opt(r.pushed_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsUser {
+    pub username: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub company: Option<String>,
+    pub blog: Option<String>,
+    pub url: Option<String>,
+    pub is_admin: Option<bool>,
+    pub followers: Option<f64>,
+    pub following: Option<f64>,
+    pub public_repos: Option<f64>,
+    pub created_at: Option<String>,
+}
+
+impl From<User> for JsUser {
+    fn from(u: User) -> Self {
+        Self {
+            username: u.username,
+            name: u.name,
+            email: u.email,
+            avatar_url: u.avatar_url,
+            bio: u.bio,
+            location: u.location,
+            company: u.company,
+            blog: u.blog,
+            url: u.url,
+            is_admin: u.is_admin,
+            followers: u.followers.map(|v| v as f64),
+            following: u.following.map(|v| v as f64),
+            public_repos: u.public_repos.map(|v| v as f64),
+            created_at: dt_opt(u.created_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsLabel {
+    pub name: String,
+    pub color: String,
+    pub description: String,
+    pub url: Option<String>,
+}
+
+impl From<Label> for JsLabel {
+    fn from(l: Label) -> Self {
+        Self {
+            name: l.name,
+            color: l.color,
+            description: l.description,
+            url: l.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsComment {
+    pub id: String,
+    pub body: String,
+    pub author: JsUser,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+    pub reply_to: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Comment> for JsComment {
+    fn from(c: Comment) -> Self {
+        Self {
+            id: c.id,
+            body: c.body,
+            author: c.author.into(),
+            created_at: c.created_at.to_rfc3339(),
+            updated_at: dt_opt(c.updated_at),
+            reply_to: c.reply_to,
+            url: c.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsBranch {
+    pub name: String,
+    pub sha: String,
+    pub protected: bool,
+    pub default: bool,
+    pub last_commit_date: Option<String>,
+    pub last_commit_message: Option<String>,
+    pub last_commit_author: Option<JsUser>,
+}
+
+impl From<Branch> for JsBranch {
+    fn from(b: Branch) -> Self {
+        Self {
+            name: b.name,
+            sha: b.sha,
+            protected: b.protected,
+            default: b.default,
+            last_commit_date: dt_opt(b.last_commit_date),
+            last_commit_message: b.last_commit_message,
+            last_commit_author: b.last_commit_author.map(Into::into),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsTag {
+    pub name: String,
+    pub sha: String,
+    pub message: Option<String>,
+    pub created_at: Option<String>,
+    pub author: Option<JsUser>,
+    pub url: Option<String>,
+    pub verified: bool,
+}
+
+impl From<Tag> for JsTag {
+    fn from(t: Tag) -> Self {
+        Self {
+            name: t.name,
+            sha: t.sha,
+            message: t.message,
+            created_at: dt_opt(t.created_at),
+            author: t.author.map(Into::into),
+            url: t.url,
+            verified: t.verified,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCommitStats {
+    pub additions: f64,
+    pub deletions: f64,
+    pub total: f64,
+}
+
+impl From<CommitStats> for JsCommitStats {
+    fn from(s: CommitStats) -> Self {
+        Self {
+            additions: s.additions as f64,
+            deletions: s.deletions as f64,
+            total: s.total as f64,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCommit {
+    pub sha: String,
+    pub message: String,
+    pub author: Option<JsUser>,
+    pub committer: Option<JsUser>,
+    pub created_at: Option<String>,
+    pub parents: Vec<String>,
+    pub url: Option<String>,
+    pub verified: bool,
+    pub stats: Option<JsCommitStats>,
+    pub files_changed: Vec<String>,
+}
+
+impl From<Commit> for JsCommit {
+    fn from(c: Commit) -> Self {
+        Self {
+            sha: c.sha,
+            message: c.message,
+            author: c.author.map(Into::into),
+            committer: c.committer.map(Into::into),
+            created_at: dt_opt(c.created_at),
+            parents: c.parents,
+            url: c.url,
+            verified: c.verified,
+            stats: c.stats.map(Into::into),
+            files_changed: c.files_changed,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsDiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: f64,
+    pub deletions: f64,
+    pub patch: Option<String>,
+}
+
+impl From<DiffFile> for JsDiffFile {
+    fn from(f: DiffFile) -> Self {
+        Self {
+            path: f.path,
+            status: f.status,
+            additions: f.additions as f64,
+            deletions: f.deletions as f64,
+            patch: f.patch,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCompareResult {
+    pub base: String,
+    pub head: String,
+    pub ahead_by: Option<f64>,
+    pub behind_by: Option<f64>,
+    pub commits: Vec<JsCommit>,
+    pub files: Vec<JsDiffFile>,
+    pub total_additions: f64,
+    pub total_deletions: f64,
+}
+
+impl From<CompareResult> for JsCompareResult {
+    fn from(c: CompareResult) -> Self {
+        Self {
+            base: c.base,
+            head: c.head,
+            ahead_by: c.ahead_by.map(|v| v as f64),
+            behind_by: c.behind_by.map(|v| v as f64),
+            commits: c.commits.into_iter().map(Into::into).collect(),
+            files: c.files.into_iter().map(Into::into).collect(),
+            total_additions: c.total_additions as f64,
+            total_deletions: c.total_deletions as f64,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsFileEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub sha: Option<String>,
+    pub size: Option<f64>,
+    pub download_url: Option<String>,
+}
+
+impl From<FileEntry> for JsFileEntry {
+    fn from(e: FileEntry) -> Self {
+        let kind = match e.kind {
+            FileKind::File => "file",
+            FileKind::Dir => "dir",
+            FileKind::Symlink => "symlink",
+            FileKind::Submodule => "submodule",
+        };
+        Self {
+            path: e.path,
+            name: e.name,
+            kind: kind.to_string(),
+            sha: e.sha,
+            size: e.size.map(|v| v as f64),
+            download_url: e.download_url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsFileContent {
+    pub path: String,
+    pub sha: Option<String>,
+    pub size: f64,
+    pub content: Buffer,
+    pub text: Option<String>,
+}
+
+impl From<FileContent> for JsFileContent {
+    fn from(f: FileContent) -> Self {
+        let text = std::str::from_utf8(&f.bytes).ok().map(ToString::to_string);
+        Self {
+            path: f.path,
+            sha: f.sha,
+            size: f.size as f64,
+            content: Buffer::from(f.bytes),
+            text,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsIssue {
+    pub number: f64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: Option<JsUser>,
+    pub assignees: Vec<JsUser>,
+    pub labels: Vec<JsLabel>,
+    pub milestone: Option<String>,
+    pub comments_count: f64,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Issue> for JsIssue {
+    fn from(i: Issue) -> Self {
+        let state = match i.state {
+            IssueState::Open => "open",
+            IssueState::Closed => "closed",
+        };
+        Self {
+            number: i.number as f64,
+            title: i.title,
+            body: i.body,
+            state: state.to_string(),
+            author: i.author.map(Into::into),
+            assignees: i.assignees.into_iter().map(Into::into).collect(),
+            labels: i.labels.into_iter().map(Into::into).collect(),
+            milestone: i.milestone,
+            comments_count: i.comments_count as f64,
+            created_at: dt_opt(i.created_at),
+            updated_at: dt_opt(i.updated_at),
+            closed_at: dt_opt(i.closed_at),
+            url: i.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsPullRequest {
+    pub number: f64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub draft: bool,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author: Option<JsUser>,
+    pub assignees: Vec<JsUser>,
+    pub labels: Vec<JsLabel>,
+    pub merged_by: Option<JsUser>,
+    pub mergeable: Option<bool>,
+    pub commits_count: Option<f64>,
+    pub review_comments_count: Option<f64>,
+    pub additions: Option<f64>,
+    pub deletions: Option<f64>,
+    pub changed_files: Option<f64>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<PullRequest> for JsPullRequest {
+    fn from(pr: PullRequest) -> Self {
+        let state = match pr.state {
+            PullRequestState::Open => "open",
+            PullRequestState::Closed => "closed",
+            PullRequestState::Merged => "merged",
+        };
+        Self {
+            number: pr.number as f64,
+            title: pr.title,
+            body: pr.body,
+            state: state.to_string(),
+            draft: pr.draft,
+            source_branch: pr.source_branch,
+            target_branch: pr.target_branch,
+            author: pr.author.map(Into::into),
+            assignees: pr.assignees.into_iter().map(Into::into).collect(),
+            labels: pr.labels.into_iter().map(Into::into).collect(),
+            merged_by: pr.merged_by.map(Into::into),
+            mergeable: pr.mergeable,
+            commits_count: pr.commits_count.map(|v| v as f64),
+            review_comments_count: pr.review_comments_count.map(|v| v as f64),
+            additions: pr.additions.map(|v| v as f64),
+            deletions: pr.deletions.map(|v| v as f64),
+            changed_files: pr.changed_files.map(|v| v as f64),
+            created_at: dt_opt(pr.created_at),
+            updated_at: dt_opt(pr.updated_at),
+            merged_at: dt_opt(pr.merged_at),
+            closed_at: dt_opt(pr.closed_at),
+            url: pr.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsAsset {
+    pub name: String,
+    pub url: String,
+    pub size: f64,
+    pub download_count: f64,
+    pub content_type: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<Asset> for JsAsset {
+    fn from(a: Asset) -> Self {
+        Self {
+            name: a.name,
+            url: a.url,
+            size: a.size as f64,
+            download_count: a.download_count as f64,
+            content_type: a.content_type,
+            created_at: dt_opt(a.created_at),
+            updated_at: dt_opt(a.updated_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsRelease {
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub target_commitish: Option<String>,
+    pub author: Option<JsUser>,
+    pub assets: Vec<JsAsset>,
+    pub created_at: Option<String>,
+    pub published_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Release> for JsRelease {
+    fn from(r: Release) -> Self {
+        Self {
+            tag_name: r.tag_name,
+            name: r.name,
+            body: r.body,
+            draft: r.draft,
+            prerelease: r.prerelease,
+            target_commitish: r.target_commitish,
+            author: r.author.map(Into::into),
+            assets: r.assets.into_iter().map(Into::into).collect(),
+            created_at: dt_opt(r.created_at),
+            published_at: dt_opt(r.published_at),
+            url: r.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsWorkflow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub state: String,
+    pub badge_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<Workflow> for JsWorkflow {
+    fn from(w: Workflow) -> Self {
+        Self {
+            id: w.id,
+            name: w.name,
+            path: w.path,
+            state: w.state,
+            badge_url: w.badge_url,
+            created_at: dt_opt(w.created_at),
+            updated_at: dt_opt(w.updated_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsWorkflowRun {
+    pub id: String,
+    pub workflow_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub run_number: Option<f64>,
+    pub url: Option<String>,
+    pub logs_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<WorkflowRun> for JsWorkflowRun {
+    fn from(w: WorkflowRun) -> Self {
+        Self {
+            id: w.id,
+            workflow_id: w.workflow_id,
+            name: w.name,
+            status: w.status,
+            conclusion: w.conclusion,
+            branch: w.branch,
+            commit_sha: w.commit_sha,
+            run_number: w.run_number.map(|v| v as f64),
+            url: w.url,
+            logs_url: w.logs_url,
+            created_at: dt_opt(w.created_at),
+            updated_at: dt_opt(w.updated_at),
+            started_at: dt_opt(w.started_at),
+            completed_at: dt_opt(w.completed_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsLanguageStats {
+    pub unit: String,
+    pub languages: HashMap<String, f64>,
+}
+
+impl From<LanguageStats> for JsLanguageStats {
+    fn from(l: LanguageStats) -> Self {
+        let unit = match l.unit {
+            LanguageUnit::Bytes => "bytes",
+            LanguageUnit::Percent => "percent",
+        };
+        Self {
+            unit: unit.to_string(),
+            languages: l.languages.into_iter().collect(),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsRateLimit {
+    pub limit: f64,
+    pub remaining: f64,
+    pub reset_at: Option<String>,
+}
+
+impl From<RateLimit> for JsRateLimit {
+    fn from(r: RateLimit) -> Self {
+        Self {
+            limit: r.limit as f64,
+            remaining: r.remaining as f64,
+            reset_at: dt_opt(r.reset_at),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListCommitsOptions {
+    pub branch: Option<String>,
+    pub author: Option<String>,
+    pub path: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListIssuesOptions {
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsCreateIssueInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListPullRequestsOptions {
+    pub state: Option<String>,
+    pub head_branch: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsCreatePullRequestInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCreatePullRequestFromDiffInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub base_branch: String,
+    pub diff: String,
+    pub head_branch: Option<String>,
+    pub draft: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCreateReviewCommentInput {
+    pub number: u32,
+    pub body: String,
+    pub commit_id: String,
+    pub path: String,
+    pub line: u32,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListReleasesOptions {
+    pub include_drafts: Option<bool>,
+    pub include_prereleases: Option<bool>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListContributorsOptions {
+    pub sort_by: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsDownloadOptions {
+    pub git_ref: Option<String>,
+    pub recursive: Option<bool>,
+}
+
+fn status_state_str(s: CommitStatusState) -> String {
+    match s {
+        CommitStatusState::Success => "success",
+        CommitStatusState::Pending => "pending",
+        CommitStatusState::Failure => "failure",
+        CommitStatusState::Error => "error",
+        CommitStatusState::Unknown => "unknown",
+    }
+    .to_string()
+}
+
+#[napi(object)]
+pub struct JsStatusCheck {
+    pub context: String,
+    pub state: String,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<StatusCheck> for JsStatusCheck {
+    fn from(c: StatusCheck) -> Self {
+        Self {
+            context: c.context,
+            state: status_state_str(c.state),
+            description: c.description,
+            target_url: c.target_url,
+            created_at: dt_opt(c.created_at),
+            updated_at: dt_opt(c.updated_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCommitStatus {
+    pub sha: String,
+    pub state: String,
+    pub checks: Vec<JsStatusCheck>,
+}
+
+impl From<CommitStatus> for JsCommitStatus {
+    fn from(s: CommitStatus) -> Self {
+        Self {
+            sha: s.sha,
+            state: status_state_str(s.state),
+            checks: s.checks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsUpdateIssueInput {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsUpdatePullRequestInput {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<String>,
+    pub base_branch: Option<String>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsMergePullRequestInput {
+    pub method: Option<String>,
+    pub commit_title: Option<String>,
+    pub commit_message: Option<String>,
+    pub delete_branch: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCreateReleaseInput {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub body: Option<String>,
+    pub target_commitish: Option<String>,
+    pub draft: Option<bool>,
+    pub prerelease: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsWorkflowStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub number: Option<f64>,
+}
+
+impl From<WorkflowStep> for JsWorkflowStep {
+    fn from(s: WorkflowStep) -> Self {
+        Self {
+            name: s.name,
+            status: s.status,
+            conclusion: s.conclusion,
+            number: s.number.map(|v| v as f64),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsWorkflowJob {
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub runner_name: Option<String>,
+    pub url: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub steps: Vec<JsWorkflowStep>,
+}
+
+impl From<WorkflowJob> for JsWorkflowJob {
+    fn from(j: WorkflowJob) -> Self {
+        Self {
+            id: j.id,
+            run_id: j.run_id,
+            name: j.name,
+            status: j.status,
+            conclusion: j.conclusion,
+            runner_name: j.runner_name,
+            url: j.url,
+            started_at: dt_opt(j.started_at),
+            completed_at: dt_opt(j.completed_at),
+            steps: j.steps.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListWorkflowRunsOptions {
+    pub workflow_id: Option<String>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsDispatchWorkflowInput {
+    pub workflow_id: String,
+    pub git_ref: Option<String>,
+    pub inputs: Option<HashMap<String, String>>,
+}
+
+#[napi(object)]
+pub struct JsCreateLabelInput {
+    pub name: String,
+    pub color: String,
+    pub description: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsMilestone {
+    pub number: f64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub open_issues: Option<f64>,
+    pub closed_issues: Option<f64>,
+    pub due_on: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Milestone> for JsMilestone {
+    fn from(m: Milestone) -> Self {
+        Self {
+            number: m.number as f64,
+            title: m.title,
+            description: m.description,
+            state: m.state,
+            open_issues: m.open_issues.map(|v| v as f64),
+            closed_issues: m.closed_issues.map(|v| v as f64),
+            due_on: dt_opt(m.due_on),
+            url: m.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCreateMilestoneInput {
+    pub title: String,
+    pub description: Option<String>,
+    pub due_on: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsReaction {
+    pub id: Option<String>,
+    pub content: String,
+    pub user: Option<JsUser>,
+    pub created_at: Option<String>,
+}
+
+impl From<Reaction> for JsReaction {
+    fn from(r: Reaction) -> Self {
+        Self {
+            id: r.id,
+            content: r.content,
+            user: r.user.map(Into::into),
+            created_at: dt_opt(r.created_at),
+        }
+    }
+}
