@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::header::{ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, RETRY_AFTER};
 
 /// RFC 3986 unreserved characters (`-`, `_`, `.`, `~`) remain unencoded; everything else
 /// (including `/`, spaces, `#`, `?`) is percent-encoded for safe path-segment interpolation.
@@ -29,8 +30,26 @@ pub fn encode_file_path(path: &str) -> String {
 }
 use reqwest::{Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Lenient deserializer for optional RFC 3339 timestamps.
+///
+/// Real Git commits can contain out-of-range timestamps (e.g. year 292277024627) that overflow
+/// `chrono::DateTime`; returning `Ok(None)` avoids failing an entire list response over one bad date.
+pub fn deserialize_opt_datetime<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.and_then(|s| {
+        DateTime::parse_from_rfc3339(&s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+    }))
+}
 
 use crate::error::{Error, Result};
 use crate::model::{ClientOptions, ForgeKind, RateLimit};
@@ -66,7 +85,7 @@ pub fn resolve_token(
     let env_vars: &[&str] = match forge {
         ForgeKind::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
         ForgeKind::GitLab => &["GITLAB_TOKEN"],
-        ForgeKind::Gitea => &["CODEBERG_TOKEN", "GITEA_TOKEN"],
+        ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
     };
 
     for var in env_vars {
@@ -77,6 +96,15 @@ pub fn resolve_token(
         }
     }
     None
+}
+
+const MAX_ETAG_ENTRIES: usize = 256;
+
+#[derive(Clone)]
+struct CachedEntry {
+    etag: String,
+    body: String,
+    headers: HeaderMap,
 }
 
 /// Shared HTTP client used by all remote forge providers.
@@ -90,6 +118,7 @@ pub struct HttpClient {
     max_retries: u32,
     base_backoff: Duration,
     last_rate_limit: Arc<RwLock<Option<RateLimit>>>,
+    etag_cache: Option<Arc<RwLock<HashMap<String, CachedEntry>>>>,
 }
 
 impl HttpClient {
@@ -115,6 +144,9 @@ impl HttpClient {
             max_retries: opts.max_retries,
             base_backoff: Duration::from_millis(200),
             last_rate_limit: Arc::new(RwLock::new(None)),
+            etag_cache: opts
+                .etag_cache
+                .then(|| Arc::new(RwLock::new(HashMap::new()))),
         })
     }
 
@@ -171,6 +203,7 @@ impl HttpClient {
         path_or_url: &str,
         query: &[(&str, String)],
         json_body: Option<&serde_json::Value>,
+        extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
         let url = self.build_url(path_or_url);
         let idempotent = method == Method::GET || method == Method::HEAD;
@@ -179,6 +212,11 @@ impl HttpClient {
         for attempt in 0..max_attempts {
             let mut req = self.client.request(method.clone(), &url);
             req = self.apply_headers(req);
+            if let Some(hdrs) = extra_req_headers {
+                for (k, v) in hdrs {
+                    req = req.header(k, v);
+                }
+            }
             if !query.is_empty() {
                 req = req.query(query);
             }
@@ -198,7 +236,7 @@ impl HttpClient {
             self.record_rate_limit(resp.headers());
             let status = resp.status();
 
-            if status.is_success() {
+            if status.is_success() || status == StatusCode::NOT_MODIFIED {
                 return Ok(resp);
             }
 
@@ -216,6 +254,22 @@ impl HttpClient {
         unreachable!("loop returns on final attempt")
     }
 
+    fn cache_key(&self, path: &str, query: &[(&str, String)]) -> String {
+        let mut key = self.build_url(path);
+        if !query.is_empty() {
+            key.push('?');
+            for (i, (k, v)) in query.iter().enumerate() {
+                if i > 0 {
+                    key.push('&');
+                }
+                key.push_str(k);
+                key.push('=');
+                key.push_str(v);
+            }
+        }
+        key
+    }
+
     fn backoff_for(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
         let cap = Duration::from_secs(10);
         if let Some(d) = retry_after {
@@ -230,8 +284,8 @@ impl HttpClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let resp = self.send_raw(Method::GET, path, query, None).await?;
-        decode_json(path, resp).await
+        let (data, _) = self.get_json_with_headers(path, query).await?;
+        Ok(data)
     }
 
     pub async fn get_json_with_headers<T: DeserializeOwned>(
@@ -239,15 +293,90 @@ impl HttpClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<(T, HeaderMap)> {
-        let resp = self.send_raw(Method::GET, path, query, None).await?;
+        let key = self.cache_key(path, query);
+        let cached = self
+            .etag_cache
+            .as_ref()
+            .and_then(|c| c.read().ok()?.get(&key).cloned());
+
+        let mut req_headers = HeaderMap::new();
+        if let Some(ref entry) = cached
+            && let Ok(hv) = HeaderValue::from_str(&entry.etag)
+        {
+            req_headers.insert(IF_NONE_MATCH, hv);
+        }
+
+        let resp = self
+            .send_raw(
+                Method::GET,
+                path,
+                query,
+                None,
+                (!req_headers.is_empty()).then_some(&req_headers),
+            )
+            .await?;
+
+        if resp.status() == StatusCode::NOT_MODIFIED
+            && let Some(entry) = cached
+        {
+            let data = serde_json::from_str(&entry.body).map_err(|e| Error::Decode {
+                context: path.to_string(),
+                message: e.to_string(),
+            })?;
+            return Ok((data, entry.headers));
+        }
+
         let headers = resp.headers().clone();
-        let data = decode_json(path, resp).await?;
+        let text = resp.text().await?;
+
+        if let Some(ref cache) = self.etag_cache
+            && let Some(etag) = headers.get(ETAG).and_then(|v| v.to_str().ok())
+            && let Ok(mut map) = cache.write()
+        {
+            if map.len() >= MAX_ETAG_ENTRIES && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(
+                key,
+                CachedEntry {
+                    etag: etag.to_string(),
+                    body: text.clone(),
+                    headers: headers.clone(),
+                },
+            );
+        }
+
+        let data = serde_json::from_str(&text).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: format!("{e} (body prefix: {})", truncate_preview(&text, 200)),
+        })?;
         Ok((data, headers))
     }
 
     pub async fn get_bytes(&self, path_or_url: &str, query: &[(&str, String)]) -> Result<Vec<u8>> {
-        let resp = self.send_raw(Method::GET, path_or_url, query, None).await?;
+        let resp = self
+            .send_raw(Method::GET, path_or_url, query, None, None)
+            .await?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    pub async fn get_text_with_accept(&self, path: &str, accept: Option<&str>) -> Result<String> {
+        let mut hdrs = HeaderMap::new();
+        if let Some(a) = accept
+            && let Ok(hv) = HeaderValue::from_str(a)
+        {
+            hdrs.insert(reqwest::header::ACCEPT, hv);
+        }
+        let resp = self
+            .send_raw(
+                Method::GET,
+                path,
+                &[],
+                None,
+                (!hdrs.is_empty()).then_some(&hdrs),
+            )
+            .await?;
+        Ok(resp.text().await?)
     }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -259,8 +388,15 @@ impl HttpClient {
             context: path.to_string(),
             message: e.to_string(),
         })?;
-        let resp = self.send_raw(Method::POST, path, &[], Some(&val)).await?;
+        let resp = self
+            .send_raw(Method::POST, path, &[], Some(&val), None)
+            .await?;
         decode_json(path, resp).await
+    }
+
+    pub async fn post_empty(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
+        self.send_raw(Method::POST, path, &[], body, None).await?;
+        Ok(())
     }
 
     pub async fn put_json<B: Serialize, T: DeserializeOwned>(
@@ -272,7 +408,34 @@ impl HttpClient {
             context: path.to_string(),
             message: e.to_string(),
         })?;
-        let resp = self.send_raw(Method::PUT, path, &[], Some(&val)).await?;
+        let resp = self
+            .send_raw(Method::PUT, path, &[], Some(&val), None)
+            .await?;
+        decode_json(path, resp).await
+    }
+
+    pub async fn put_empty<B: Serialize>(&self, path: &str, body: &B) -> Result<()> {
+        let val = serde_json::to_value(body).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: e.to_string(),
+        })?;
+        self.send_raw(Method::PUT, path, &[], Some(&val), None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn patch_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        let val = serde_json::to_value(body).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: e.to_string(),
+        })?;
+        let resp = self
+            .send_raw(Method::PATCH, path, &[], Some(&val), None)
+            .await?;
         decode_json(path, resp).await
     }
 
@@ -284,14 +447,34 @@ impl HttpClient {
             })?),
             None => None,
         };
-        self.send_raw(Method::DELETE, path, &[], val.as_ref())
+        self.send_raw(Method::DELETE, path, &[], val.as_ref(), None)
             .await?;
         Ok(())
     }
 
     pub async fn delete(&self, path: &str) -> Result<()> {
-        self.send_raw(Method::DELETE, path, &[], None).await?;
+        self.send_raw(Method::DELETE, path, &[], None, None).await?;
         Ok(())
+    }
+
+    /// Raw escape hatch: execute an arbitrary HTTP request against the forge REST base URL.
+    pub async fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let http_method = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+            .map_err(|_| Error::Validation(format!("invalid HTTP method: '{method}'")))?;
+        let resp = self.send_raw(http_method, path, &[], body, None).await?;
+        let text = resp.text().await?;
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: e.to_string(),
+        })
     }
 
     /// Paginate a JSON array endpoint using RFC 5988 `Link: <...>; rel="next"` headers
@@ -519,6 +702,56 @@ pub fn header_map(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
     map
 }
 
+/// Probe an unknown self-hosted origin (`scheme://host[:port]`) to identify whether it runs
+/// Forgejo/Gitea, GitLab, or GitHub Enterprise.
+pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind> {
+    let base = origin.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .user_agent(opts.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT))
+        .timeout(opts.timeout.min(Duration::from_secs(10)))
+        .build()?;
+
+    // 1. Forgejo / Gitea (`/api/forgejo/v1/version` or `/api/v1/version` returning `{"version": ...}`)
+    for ep in ["/api/forgejo/v1/version", "/api/v1/version"] {
+        if let Ok(resp) = client.get(format!("{base}{ep}")).send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && val.get("version").is_some()
+        {
+            return Ok(ForgeKind::Gitea);
+        }
+    }
+
+    // 2. GitLab (`/api/v4/version` returns 200 with `version` or 401 JSON on private instances)
+    if let Ok(resp) = client.get(format!("{base}/api/v4/version")).send().await {
+        let status = resp.status();
+        let is_gitlab_hdr = resp.headers().contains_key("x-gitlab-meta")
+            || resp.headers().contains_key("gitlab-lb");
+        if is_gitlab_hdr {
+            return Ok(ForgeKind::GitLab);
+        }
+        if (status.is_success() || status == StatusCode::UNAUTHORIZED)
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && (val.get("version").is_some() || val.get("message").is_some())
+        {
+            return Ok(ForgeKind::GitLab);
+        }
+    }
+
+    // 3. GitHub Enterprise (`/api/v3/meta`)
+    if let Ok(resp) = client.get(format!("{base}/api/v3/meta")).send().await {
+        let has_gh_hdr = resp.headers().contains_key("x-github-request-id")
+            || resp.headers().contains_key("x-github-enterprise-version");
+        if has_gh_hdr || resp.status().is_success() {
+            return Ok(ForgeKind::GitHub);
+        }
+    }
+
+    Err(Error::InvalidUrl(format!(
+        "could not auto-detect forge at '{base}'; pass ClientOptions::with_forge(...)"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,6 +955,79 @@ mod tests {
 
         let all: Vec<Item> = http.paginate_next_page("/gl", &[], None).await.unwrap();
         assert_eq!(all, vec![Item { id: 10 }, Item { id: 20 }]);
+    }
+
+    #[tokio::test]
+    async fn etag_cache_serves_304_from_memory() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/cached"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_json(serde_json::json!({"id": 99})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/cached"))
+            .and(header("if-none-match", "\"v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let first: Item = http.get_json("/cached", &[]).await.unwrap();
+        let second: Item = http.get_json("/cached", &[]).await.unwrap();
+        assert_eq!(first, Item { id: 99 });
+        assert_eq!(second, Item { id: 99 });
+    }
+
+    #[tokio::test]
+    async fn probes_self_hosted_forgejo_and_gitlab() {
+        let gitea_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/forgejo/v1/version"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"version": "10.0.0+gitea-1.22.0"})),
+            )
+            .mount(&gitea_server)
+            .await;
+
+        assert_eq!(
+            probe_forge(&gitea_server.uri(), &ClientOptions::default())
+                .await
+                .unwrap(),
+            ForgeKind::Gitea
+        );
+
+        let gl_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"version": "17.5.0"})),
+            )
+            .mount(&gl_server)
+            .await;
+
+        assert_eq!(
+            probe_forge(&gl_server.uri(), &ClientOptions::default())
+                .await
+                .unwrap(),
+            ForgeKind::GitLab
+        );
     }
 
     #[test]

@@ -31,6 +31,35 @@ pub fn open(target: &str, opts: ClientOptions) -> Result<Repository> {
     open_url(target, opts)
 }
 
+/// Detect the forge kind of a URL, falling back to an async version-endpoint probe for unknown
+/// self-hosted hosts.
+pub async fn detect_forge(raw_url: &str, opts: &ClientOptions) -> Result<ForgeKind> {
+    if let Ok(repo_ref) = parse_repo_url(raw_url, opts) {
+        return Ok(repo_ref.forge);
+    }
+    let (scheme, hwp) = url::extract_origin(raw_url)?;
+    let origin = opts
+        .base_url
+        .clone()
+        .unwrap_or_else(|| format!("{scheme}://{hwp}"));
+    http::probe_forge(&origin, opts).await
+}
+
+/// Like [`open`], but probes unknown self-hosted hosts asynchronously to auto-detect whether they
+/// run GitHub Enterprise, GitLab, or Gitea/Forgejo.
+pub async fn open_auto(target: &str, opts: ClientOptions) -> Result<Repository> {
+    let url = if local::looks_like_local_path(target) {
+        resolve_local_remote(target, None)?
+    } else {
+        target.to_string()
+    };
+    if let Ok(repo) = open_url(&url, opts.clone()) {
+        return Ok(repo);
+    }
+    let forge = detect_forge(&url, &opts).await?;
+    open_url(&url, opts.with_forge(forge))
+}
+
 /// Open a remote repository from an HTTPS or SSH URL.
 pub fn open_url(raw_url: &str, opts: ClientOptions) -> Result<Repository> {
     let repo_ref = parse_repo_url(raw_url, &opts)?;

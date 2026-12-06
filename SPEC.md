@@ -186,14 +186,24 @@ methods) instead of long positional argument lists.
 
 | Group | Methods |
 |---|---|
-| **Metadata & inspection** | `forge()`, `owner()`, `name()`, `capabilities()`, `get_info()`, `get_owner_user()`, `get_languages()`, `get_contributors(opts)`, `get_rate_limit()` |
+| **Metadata & inspection** | `forge()`, `owner()`, `name()`, `capabilities()`, `get_info()`, `get_owner_user()`, `get_languages()`, `get_contributors(opts)`, `get_rate_limit()`, `get_commit_status(git_ref)` |
 | **Branches & tags** | `get_branch(name)`, `list_branches()`, `create_branch(name, base_commit)`, `compare_branches(base, head)`, `get_tag(name)`, `list_tags()` |
 | **Commits** | `get_commit(sha)`, `list_commits(opts)`, `search_commits(query, opts)` |
 | **Files & downloads** | `get_file(path, git_ref)`, `list_tree(path, git_ref, recursive)`, `download(path, dest, opts)` |
-| **Issues** | `get_issue(number)`, `list_issues(opts)`, `create_issue(req)`, `add_issue_comment(number, body)` |
-| **Pull / Merge Requests** | `get_pull_request(number)`, `list_pull_requests(opts)`, `create_pull_request(req)`, `create_pull_request_from_diff(req)`, `add_pr_comment(number, body)`, `add_pr_review_comment(req)` |
-| **Releases** | `get_release(tag)`, `get_latest_release(opts)`, `list_releases(opts)` |
+| **Issues** | `get_issue(number)`, `list_issues(opts)`, `create_issue(req)`, `update_issue(number, req)`, `list_issue_comments(number)`, `add_issue_comment(number, body)` |
+| **Pull / Merge Requests** | `get_pull_request(number)`, `list_pull_requests(opts)`, `create_pull_request(req)`, `update_pull_request(number, req)`, `create_pull_request_from_diff(req)`, `list_pr_files(number)`, `get_pr_diff(number)`, `list_pr_comments(number)`, `add_pr_comment(number, body)`, `add_pr_review_comment(req)`, `submit_pr_review(number, req)`, `merge_pull_request(number, req)` |
+| **Releases** | `get_release(tag)`, `get_latest_release(opts)`, `list_releases(opts)`, `create_release(req)` |
 | **CI / Workflows** | `list_workflows()`, `get_workflow(id)`, `get_workflow_run(id)` |
+| **Escape hatch** | `request_json(method, path, body)` — authenticated raw forge REST call reusing retries & base URL |
+
+### Self-Hosted Auto-Detection & ETag Caching
+
+- `open_auto(target, opts)` probes unknown self-hosted hosts (`/api/forgejo/v1/version`,
+  `/api/v1/version`, `/api/v4/version`, `/api/v3/meta`) to detect the forge automatically.
+- Known major public OSS instances (`salsa.debian.org`, `invent.kde.org`, `projects.blender.org`,
+  `git.lix.systems`) resolve offline without probing.
+- Optional bounded in-memory ETag cache (`If-None-Match` → `304 Not Modified`) in `HttpClient`
+  reuses cached `GET` JSON payloads without consuming GitHub rate-limit quota.
 
 ### `Owner` (user / org / group handle)
 

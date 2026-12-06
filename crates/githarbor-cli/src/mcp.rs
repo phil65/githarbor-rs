@@ -1,7 +1,8 @@
 use githarbor::{
-    ClientOptions, CreateIssue, CreatePullRequest, ForgeKind, GetLatestReleaseOpts,
-    IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListPullRequestsOpts,
-    ListReleasesOpts, PullRequestStateFilter, Repository, open,
+    ClientOptions, CreateIssue, CreatePullRequest, CreateRelease, ForgeKind, GetLatestReleaseOpts,
+    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest, PullRequestStateFilter,
+    Repository, ReviewEvent, SubmitReview, UpdateIssue, open_auto,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
@@ -23,9 +24,10 @@ impl GitHarborMcp {
         }
     }
 
-    fn resolve_repo(&self, repo_arg: Option<&str>) -> Result<Repository, McpError> {
+    async fn resolve_repo(&self, repo_arg: Option<&str>) -> Result<Repository, McpError> {
         let target = repo_arg.or(self.default_repo.as_deref()).unwrap_or(".");
-        open(target, self.base_opts.clone())
+        open_auto(target, self.base_opts.clone())
+            .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))
     }
 }
@@ -133,6 +135,66 @@ pub struct ListTreeParam {
     pub recursive: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StatusParam {
+    pub repo: Option<String>,
+    pub git_ref: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateIssueParam {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub title: Option<String>,
+    pub body: Option<String>,
+    /// "open" or "closed"
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SubmitReviewParam {
+    pub repo: Option<String>,
+    pub number: u64,
+    /// "approve", "request_changes", or "comment"
+    pub event: String,
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MergePrParam {
+    pub repo: Option<String>,
+    pub number: u64,
+    /// "merge", "squash", or "rebase"
+    pub method: Option<String>,
+    pub commit_title: Option<String>,
+    pub commit_message: Option<String>,
+    pub delete_branch: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateReleaseParam {
+    pub repo: Option<String>,
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub body: Option<String>,
+    pub target_commitish: Option<String>,
+    pub draft: Option<bool>,
+    pub prerelease: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RawRequestParam {
+    pub repo: Option<String>,
+    /// HTTP method (GET, POST, PUT, PATCH, DELETE).
+    pub method: String,
+    /// Relative REST API path (e.g. "/repos/owner/repo/topics").
+    pub path: String,
+    /// Optional JSON body.
+    pub body: Option<serde_json::Value>,
+}
+
 #[tool_router(server_handler)]
 impl GitHarborMcp {
     /// Get repository metadata (stars, default branch, description, topics, license, etc.).
@@ -141,7 +203,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let info = repo.get_info().await.map_err(map_err)?;
         to_json_text(&info)
     }
@@ -152,7 +214,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let branches = repo.list_branches().await.map_err(map_err)?;
         to_json_text(&branches)
     }
@@ -163,7 +225,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let tags = repo.list_tags().await.map_err(map_err)?;
         to_json_text(&tags)
     }
@@ -174,7 +236,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListCommitsParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let commits = repo
             .list_commits(&ListCommitsOpts {
                 branch: p.branch,
@@ -194,7 +256,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CompareParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let cmp = repo
             .compare_branches(&p.base, &p.head)
             .await
@@ -208,7 +270,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListIssuesParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => s
                 .parse::<IssueStateFilter>()
@@ -232,7 +294,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<NumberParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let issue = repo.get_issue(p.number).await.map_err(map_err)?;
         to_json_text(&issue)
     }
@@ -243,7 +305,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CreateIssueParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let issue = repo
             .create_issue(&CreateIssue {
                 title: p.title,
@@ -262,7 +324,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListPrsParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => s
                 .parse::<PullRequestStateFilter>()
@@ -285,7 +347,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<NumberParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo.get_pull_request(p.number).await.map_err(map_err)?;
         to_json_text(&pr)
     }
@@ -296,7 +358,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CreatePrParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo
             .create_pull_request(&CreatePullRequest {
                 title: p.title,
@@ -316,7 +378,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CommentParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .add_pr_comment(p.number, &p.body)
             .await
@@ -330,7 +392,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListReleasesParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let releases = repo
             .list_releases(&ListReleasesOpts {
                 include_drafts: p.include_drafts.unwrap_or(false),
@@ -348,7 +410,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let release = repo
             .get_latest_release(&GetLatestReleaseOpts::default())
             .await
@@ -362,7 +424,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<GetFileParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let file = repo
             .get_file(&p.path, p.git_ref.as_deref())
             .await
@@ -379,7 +441,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListTreeParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let entries = repo
             .list_tree(
                 p.path.as_deref().unwrap_or(""),
@@ -397,7 +459,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let langs = repo.get_languages().await.map_err(map_err)?;
         to_json_text(&langs)
     }
@@ -408,7 +470,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<RepoParam>,
     ) -> Result<String, McpError> {
-        let repo = self.resolve_repo(p.repo.as_deref())?;
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let users = repo
             .get_contributors(&ListContributorsOpts {
                 limit: Some(30),
@@ -417,6 +479,180 @@ impl GitHarborMcp {
             .await
             .map_err(map_err)?;
         to_json_text(&users)
+    }
+
+    /// Get combined CI / commit status checks for a git ref or SHA.
+    #[tool]
+    pub async fn get_commit_status(
+        &self,
+        Parameters(p): Parameters<StatusParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let status = repo.get_commit_status(&p.git_ref).await.map_err(map_err)?;
+        to_json_text(&status)
+    }
+
+    /// Fetch the raw unified diff of a pull / merge request.
+    #[tool]
+    pub async fn get_pr_diff(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.get_pr_diff(p.number).await.map_err(map_err)
+    }
+
+    /// List files changed by a pull / merge request.
+    #[tool]
+    pub async fn list_pr_files(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let files = repo.list_pr_files(p.number).await.map_err(map_err)?;
+        to_json_text(&files)
+    }
+
+    /// List comments on an issue.
+    #[tool]
+    pub async fn list_issue_comments(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comments = repo.list_issue_comments(p.number).await.map_err(map_err)?;
+        to_json_text(&comments)
+    }
+
+    /// List comments on a pull / merge request.
+    #[tool]
+    pub async fn list_pr_comments(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comments = repo.list_pr_comments(p.number).await.map_err(map_err)?;
+        to_json_text(&comments)
+    }
+
+    /// Update an issue's title, body, state, labels, or assignees.
+    #[tool]
+    pub async fn update_issue(
+        &self,
+        Parameters(p): Parameters<UpdateIssueParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let state = match p.state.as_deref() {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(McpError::invalid_params(
+                    format!("invalid state '{other}' (expected 'open' or 'closed')"),
+                    None,
+                ));
+            }
+            None => None,
+        };
+        let issue = repo
+            .update_issue(
+                p.number,
+                &UpdateIssue {
+                    title: p.title,
+                    body: p.body,
+                    state,
+                    labels: p.labels,
+                    assignees: p.assignees,
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&issue)
+    }
+
+    /// Submit a review (approve, request_changes, or comment) on a pull / merge request.
+    #[tool]
+    pub async fn submit_pr_review(
+        &self,
+        Parameters(p): Parameters<SubmitReviewParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let event: ReviewEvent = p
+            .event
+            .parse()
+            .map_err(|e: githarbor::Error| McpError::invalid_params(e.to_string(), None))?;
+        let comment = repo
+            .submit_pr_review(
+                p.number,
+                &SubmitReview {
+                    event,
+                    body: p.body,
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Merge a pull / merge request.
+    #[tool]
+    pub async fn merge_pull_request(
+        &self,
+        Parameters(p): Parameters<MergePrParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let method = match p.method.as_deref() {
+            Some(m) => m
+                .parse::<MergeMethod>()
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+            None => MergeMethod::Merge,
+        };
+        repo.merge_pull_request(
+            p.number,
+            &MergePullRequest {
+                method,
+                commit_title: p.commit_title,
+                commit_message: p.commit_message,
+                delete_branch: p.delete_branch.unwrap_or(false),
+            },
+        )
+        .await
+        .map_err(map_err)?;
+        to_json_text(&serde_json::json!({"merged": true, "number": p.number}))
+    }
+
+    /// Create a new repository release.
+    #[tool]
+    pub async fn create_release(
+        &self,
+        Parameters(p): Parameters<CreateReleaseParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let rel = repo
+            .create_release(&CreateRelease {
+                tag_name: p.tag_name,
+                name: p.name,
+                body: p.body.unwrap_or_default(),
+                target_commitish: p.target_commitish,
+                draft: p.draft.unwrap_or(false),
+                prerelease: p.prerelease.unwrap_or(false),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&rel)
+    }
+
+    /// Raw authenticated REST API escape hatch against the forge base URL.
+    #[tool]
+    pub async fn request_json(
+        &self,
+        Parameters(p): Parameters<RawRequestParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let val = repo
+            .request_json(&p.method, &p.path, p.body.as_ref())
+            .await
+            .map_err(map_err)?;
+        to_json_text(&val)
     }
 }
 

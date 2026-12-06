@@ -2,14 +2,16 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use githarbor::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CompareResult,
-    ContributorSort, CreateIssue, CreatePullRequest, CreatePullRequestFromDiff,
-    CreatePullRequestReviewComment, CreateRepoRequest, DiffFile, DownloadOpts, FileContent,
-    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, Owner, PullRequest,
-    PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo, Repository,
-    SearchCommitsOpts, Tag, User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
+    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
+    CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
+    DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
+    Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
+    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
+    ListReleasesOpts, MergeMethod, MergePullRequest, Owner, PullRequest, PullRequestState,
+    PullRequestStateFilter, RateLimit, Release, RepoInfo, Repository, ReviewEvent,
+    SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, User,
+    Workflow, WorkflowRun,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
 use napi_derive::napi;
@@ -742,6 +744,95 @@ pub struct JsDownloadOptions {
     pub recursive: Option<bool>,
 }
 
+fn status_state_str(s: CommitStatusState) -> String {
+    match s {
+        CommitStatusState::Success => "success",
+        CommitStatusState::Pending => "pending",
+        CommitStatusState::Failure => "failure",
+        CommitStatusState::Error => "error",
+        CommitStatusState::Unknown => "unknown",
+    }
+    .to_string()
+}
+
+#[napi(object)]
+pub struct JsStatusCheck {
+    pub context: String,
+    pub state: String,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<StatusCheck> for JsStatusCheck {
+    fn from(c: StatusCheck) -> Self {
+        Self {
+            context: c.context,
+            state: status_state_str(c.state),
+            description: c.description,
+            target_url: c.target_url,
+            created_at: dt_opt(c.created_at),
+            updated_at: dt_opt(c.updated_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCommitStatus {
+    pub sha: String,
+    pub state: String,
+    pub checks: Vec<JsStatusCheck>,
+}
+
+impl From<CommitStatus> for JsCommitStatus {
+    fn from(s: CommitStatus) -> Self {
+        Self {
+            sha: s.sha,
+            state: status_state_str(s.state),
+            checks: s.checks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsUpdateIssueInput {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsUpdatePullRequestInput {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<String>,
+    pub base_branch: Option<String>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsMergePullRequestInput {
+    pub method: Option<String>,
+    pub commit_title: Option<String>,
+    pub commit_message: Option<String>,
+    pub delete_branch: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCreateReleaseInput {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub body: Option<String>,
+    pub target_commitish: Option<String>,
+    pub draft: Option<bool>,
+    pub prerelease: Option<bool>,
+}
+
 #[napi(js_name = "Repository")]
 pub struct JsRepository {
     inner: Repository,
@@ -1198,6 +1289,193 @@ impl JsRepository {
             .map(Into::into)
             .map_err(to_napi_err)
     }
+
+    #[napi]
+    pub async fn get_commit_status(&self, git_ref: String) -> NapiResult<JsCommitStatus> {
+        self.inner
+            .get_commit_status(&git_ref)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn update_issue(
+        &self,
+        number: u32,
+        input: JsUpdateIssueInput,
+    ) -> NapiResult<JsIssue> {
+        let state = match input.state.as_deref() {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!("invalid issue state: '{other}'"),
+                ));
+            }
+            None => None,
+        };
+        self.inner
+            .update_issue(
+                u64::from(number),
+                &UpdateIssue {
+                    title: input.title,
+                    body: input.body,
+                    state,
+                    labels: input.labels,
+                    assignees: input.assignees,
+                },
+            )
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_issue_comments(&self, number: u32) -> NapiResult<Vec<JsComment>> {
+        let items = self
+            .inner
+            .list_issue_comments(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn update_pull_request(
+        &self,
+        number: u32,
+        input: JsUpdatePullRequestInput,
+    ) -> NapiResult<JsPullRequest> {
+        let state = match input.state.as_deref() {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    format!("invalid PR state: '{other}'"),
+                ));
+            }
+            None => None,
+        };
+        self.inner
+            .update_pull_request(
+                u64::from(number),
+                &UpdatePullRequest {
+                    title: input.title,
+                    body: input.body,
+                    state,
+                    base_branch: input.base_branch,
+                },
+            )
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_pr_files(&self, number: u32) -> NapiResult<Vec<JsDiffFile>> {
+        let items = self
+            .inner
+            .list_pr_files(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn get_pr_diff(&self, number: u32) -> NapiResult<String> {
+        self.inner
+            .get_pr_diff(u64::from(number))
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_pr_comments(&self, number: u32) -> NapiResult<Vec<JsComment>> {
+        let items = self
+            .inner
+            .list_pr_comments(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn submit_pr_review(
+        &self,
+        number: u32,
+        event: String,
+        body: Option<String>,
+    ) -> NapiResult<JsComment> {
+        let event: ReviewEvent = event.parse().map_err(to_napi_err)?;
+        self.inner
+            .submit_pr_review(
+                u64::from(number),
+                &SubmitReview {
+                    event,
+                    body: body.unwrap_or_default(),
+                },
+            )
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn merge_pull_request(
+        &self,
+        number: u32,
+        options: Option<JsMergePullRequestInput>,
+    ) -> NapiResult<()> {
+        let o = options.unwrap_or_default();
+        let method = match o.method.as_deref() {
+            Some(m) => m.parse::<MergeMethod>().map_err(to_napi_err)?,
+            None => MergeMethod::Merge,
+        };
+        self.inner
+            .merge_pull_request(
+                u64::from(number),
+                &MergePullRequest {
+                    method,
+                    commit_title: o.commit_title,
+                    commit_message: o.commit_message,
+                    delete_branch: o.delete_branch.unwrap_or(false),
+                },
+            )
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn create_release(&self, input: JsCreateReleaseInput) -> NapiResult<JsRelease> {
+        self.inner
+            .create_release(&CreateRelease {
+                tag_name: input.tag_name,
+                name: input.name,
+                body: input.body.unwrap_or_default(),
+                target_commitish: input.target_commitish,
+                draft: input.draft.unwrap_or(false),
+                prerelease: input.prerelease.unwrap_or(false),
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn request_json(
+        &self,
+        method: String,
+        path: String,
+        body: Option<serde_json::Value>,
+    ) -> NapiResult<serde_json::Value> {
+        self.inner
+            .request_json(&method, &path, body.as_ref())
+            .await
+            .map_err(to_napi_err)
+    }
 }
 
 #[napi(js_name = "Owner")]
@@ -1269,6 +1547,18 @@ impl JsOwner {
 pub fn open(target: String, options: Option<JsClientOptions>) -> NapiResult<JsRepository> {
     let opts = build_opts(options)?;
     let inner = githarbor::open(&target, opts).map_err(to_napi_err)?;
+    Ok(JsRepository { inner })
+}
+
+#[napi]
+pub async fn open_auto(
+    target: String,
+    options: Option<JsClientOptions>,
+) -> NapiResult<JsRepository> {
+    let opts = build_opts(options)?;
+    let inner = githarbor::open_auto(&target, opts)
+        .await
+        .map_err(to_napi_err)?;
     Ok(JsRepository { inner })
 }
 

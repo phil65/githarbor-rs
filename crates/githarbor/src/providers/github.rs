@@ -11,13 +11,15 @@ use crate::http::{
     AuthScheme, HttpClient, encode_file_path, encode_segment, header_map, resolve_token,
 };
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CompareResult,
-    ContributorSort, CreateIssue, CreatePullRequest, CreatePullRequestReviewComment,
-    CreateRepoRequest, DiffFile, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
-    Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, SearchCommitsOpts, Tag, User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
+    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, FileContent,
+    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
+    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
+    PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
+    ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    User, Workflow, WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -138,6 +140,27 @@ impl ForgeRepository for GitHubRepository {
             remaining: raw.resources.core.remaining,
             reset_at: DateTime::from_timestamp(raw.resources.core.reset, 0),
         }))
+    }
+
+    async fn get_commit_status(&self, git_ref: &str) -> Result<CommitStatus> {
+        let path = self.repo_path(&format!("/commits/{}/status", encode_segment(git_ref)));
+        let raw: GhCombinedStatus = self.http.get_json(&path, &[]).await?;
+        Ok(CommitStatus {
+            sha: raw.sha,
+            state: CommitStatusState::parse_loose(&raw.state),
+            checks: raw
+                .statuses
+                .into_iter()
+                .map(|s| StatusCheck {
+                    context: s.context,
+                    state: CommitStatusState::parse_loose(&s.state),
+                    description: s.description,
+                    target_url: s.target_url,
+                    created_at: s.created_at,
+                    updated_at: s.updated_at,
+                })
+                .collect(),
+        })
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
@@ -485,6 +508,42 @@ impl ForgeRepository for GitHubRepository {
         Ok(raw.into_model())
     }
 
+    async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            labels: Option<&'a Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            assignees: Option<&'a Vec<String>>,
+        }
+        let body = Body {
+            title: req.title.as_deref(),
+            body: req.body.as_deref(),
+            state: req.state.map(|s| match s {
+                IssueState::Open => "open",
+                IssueState::Closed => "closed",
+            }),
+            labels: req.labels.as_ref(),
+            assignees: req.assignees.as_ref(),
+        };
+        let path = self.repo_path(&format!("/issues/{number}"));
+        let raw: GhIssue = self.http.patch_json(&path, &body).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        let path = self.repo_path(&format!("/issues/{number}/comments"));
+        let query = vec![("per_page", "100".to_string())];
+        let raw: Vec<GhComment> = self.http.paginate_link(&path, &query, None).await?;
+        Ok(raw.into_iter().map(GhComment::into_model).collect())
+    }
+
     async fn add_issue_comment(&self, number: u64, body_text: &str) -> Result<Comment> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -544,6 +603,63 @@ impl ForgeRepository for GitHubRepository {
         Ok(raw.into_model())
     }
 
+    async fn update_pull_request(
+        &self,
+        number: u64,
+        req: &UpdatePullRequest,
+    ) -> Result<PullRequest> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base: Option<&'a str>,
+        }
+        let body = Body {
+            title: req.title.as_deref(),
+            body: req.body.as_deref(),
+            state: req.state.map(|s| match s {
+                IssueState::Open => "open",
+                IssueState::Closed => "closed",
+            }),
+            base: req.base_branch.as_deref(),
+        };
+        let path = self.repo_path(&format!("/pulls/{number}"));
+        let raw: GhPullRequest = self.http.patch_json(&path, &body).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
+        let path = self.repo_path(&format!("/pulls/{number}/files"));
+        let query = vec![("per_page", "100".to_string())];
+        let raw: Vec<GhCompareFile> = self.http.paginate_link(&path, &query, None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|f| DiffFile {
+                path: f.filename,
+                status: f.status,
+                additions: f.additions,
+                deletions: f.deletions,
+                patch: f.patch,
+            })
+            .collect())
+    }
+
+    async fn get_pr_diff(&self, number: u64) -> Result<String> {
+        let path = self.repo_path(&format!("/pulls/{number}"));
+        self.http
+            .get_text_with_accept(&path, Some("application/vnd.github.v3.diff"))
+            .await
+    }
+
+    async fn list_pr_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        self.list_issue_comments(number).await
+    }
+
     async fn add_pr_comment(&self, number: u64, body: &str) -> Result<Comment> {
         self.add_issue_comment(number, body).await
     }
@@ -567,6 +683,74 @@ impl ForgeRepository for GitHubRepository {
         };
         let raw: GhComment = self.http.post_json(&path, &body).await?;
         Ok(raw.into_model())
+    }
+
+    async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            event: &'static str,
+            body: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct ReviewResp {
+            id: u64,
+            body: Option<String>,
+            user: GhUserLite,
+            submitted_at: Option<DateTime<Utc>>,
+            html_url: Option<String>,
+        }
+        let event = match req.event {
+            ReviewEvent::Approve => "APPROVE",
+            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+            ReviewEvent::Comment => "COMMENT",
+        };
+        let path = self.repo_path(&format!("/pulls/{number}/reviews"));
+        let resp: ReviewResp = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    event,
+                    body: &req.body,
+                },
+            )
+            .await?;
+        Ok(Comment {
+            id: resp.id.to_string(),
+            body: resp.body.unwrap_or_else(|| req.body.clone()),
+            author: resp.user.into_model(),
+            created_at: resp.submitted_at.unwrap_or_else(Utc::now),
+            updated_at: None,
+            reply_to: None,
+            url: resp.html_url,
+        })
+    }
+
+    async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            merge_method: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            commit_title: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            commit_message: Option<&'a str>,
+        }
+        let merge_method = match req.method {
+            MergeMethod::Merge => "merge",
+            MergeMethod::Squash => "squash",
+            MergeMethod::Rebase => "rebase",
+        };
+        let path = self.repo_path(&format!("/pulls/{number}/merge"));
+        self.http
+            .put_empty(
+                &path,
+                &Body {
+                    merge_method,
+                    commit_title: req.commit_title.as_deref(),
+                    commit_message: req.commit_message.as_deref(),
+                },
+            )
+            .await
     }
 
     async fn get_release(&self, tag: &str) -> Result<Release> {
@@ -616,6 +800,33 @@ impl ForgeRepository for GitHubRepository {
         Ok(releases)
     }
 
+    async fn create_release(&self, req: &CreateRelease) -> Result<Release> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            tag_name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            body: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_commitish: Option<&'a str>,
+            draft: bool,
+            prerelease: bool,
+        }
+        let body = Body {
+            tag_name: &req.tag_name,
+            name: req.name.as_deref(),
+            body: &req.body,
+            target_commitish: req.target_commitish.as_deref(),
+            draft: req.draft,
+            prerelease: req.prerelease,
+        };
+        let raw: GhRelease = self
+            .http
+            .post_json(&self.repo_path("/releases"), &body)
+            .await?;
+        Ok(raw.into_model())
+    }
+
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         let resp: GhWorkflowsResp = self
             .http
@@ -641,6 +852,15 @@ impl ForgeRepository for GitHubRepository {
         let path = self.repo_path(&format!("/actions/runs/{}", encode_segment(run_id)));
         let raw: GhWorkflowRun = self.http.get_json(&path, &[]).await?;
         Ok(raw.into_model())
+    }
+
+    async fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.http.request_json(method, path, body).await
     }
 
     async fn upsert_file(
@@ -943,6 +1163,23 @@ impl GhContributor {
 }
 
 #[derive(Deserialize)]
+struct GhCombinedStatus {
+    sha: String,
+    state: String,
+    statuses: Vec<GhStatusEntry>,
+}
+
+#[derive(Deserialize)]
+struct GhStatusEntry {
+    context: String,
+    state: String,
+    description: Option<String>,
+    target_url: Option<String>,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
 struct GhRateLimitResponse {
     resources: GhRateLimitResources,
 }
@@ -1024,6 +1261,7 @@ struct GhCommitInner {
 struct GhGitActor {
     name: Option<String>,
     email: Option<String>,
+    #[serde(default, deserialize_with = "crate::http::deserialize_opt_datetime")]
     date: Option<DateTime<Utc>>,
 }
 

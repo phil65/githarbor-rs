@@ -38,6 +38,16 @@ beforeAll(() => {
           content: "aGVsbG8=",
         });
       }
+      if (url.pathname === "/repos/phil65/githarbor/commits/main/status") {
+        return Response.json({
+          sha: "abc123",
+          state: "success",
+          statuses: [{ context: "ci/bun", state: "success", description: "green" }],
+        });
+      }
+      if (url.pathname === "/repos/phil65/githarbor/pulls/7") {
+        return new Response("--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n");
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -73,6 +83,18 @@ describe("githarbor-napi", () => {
 
     const file = await repo.getFile("README.md");
     expect(file.text).toBe("hello");
+
+    const status = await repo.getCommitStatus("main");
+    expect(status.state).toBe("success");
+    expect(status.checks[0]!.context).toBe("ci/bun");
+
+    const diff = await repo.getPrDiff(7);
+    expect(diff).toContain("+b");
+
+    const raw = (await repo.requestJson("GET", "/repos/phil65/githarbor")) as {
+      stargazers_count: number;
+    };
+    expect(raw.stargazers_count).toBe(77);
   });
 
   test("resolves local .git/config remote", () => {

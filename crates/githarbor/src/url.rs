@@ -74,6 +74,13 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         return Ok((forge, true));
     }
 
+    // Well-known public self-hosted OSS instances (non-default hosts for token safety)
+    match lower.as_str() {
+        "salsa.debian.org" | "invent.kde.org" => return Ok((ForgeKind::GitLab, false)),
+        "projects.blender.org" | "git.lix.systems" => return Ok((ForgeKind::Gitea, false)),
+        _ => {}
+    }
+
     // Best-effort heuristic for self-hosted subdomains when no explicit forge is supplied
     if lower.starts_with("gitlab.") {
         return Ok((ForgeKind::GitLab, false));
@@ -83,7 +90,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
     }
 
     Err(Error::InvalidUrl(format!(
-        "cannot infer forge for host '{host}'; pass ClientOptions::with_forge(...)"
+        "cannot infer forge for host '{host}'; pass ClientOptions::with_forge(...) or use open_auto()"
     )))
 }
 
@@ -222,6 +229,14 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
         name,
         is_default_host: is_default_host && opts.base_url.is_none(),
     })
+}
+
+/// Extract `(scheme, host_with_port)` from a repository or owner URL for forge probing.
+pub(crate) fn extract_origin(raw: &str) -> Result<(String, String)> {
+    let url = parse_git_url(raw)?;
+    let (_, hwp) = host_with_port(&url)?;
+    let scheme = web_scheme(&url).to_string();
+    Ok((scheme, hwp))
 }
 
 #[cfg(test)]

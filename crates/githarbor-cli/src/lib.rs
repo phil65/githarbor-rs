@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use githarbor::{
     ClientOptions, DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueStateFilter,
-    ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
-    PullRequestStateFilter, Repository, open,
+    ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, PullRequestStateFilter, Repository, open_auto,
 };
 
 #[derive(Debug, Parser)]
@@ -146,6 +146,50 @@ pub enum Command {
         #[arg(default_value = ".")]
         repo: String,
     },
+    /// Show combined CI / commit status for a git ref or SHA.
+    Status {
+        git_ref: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Print the raw unified diff of a pull / merge request.
+    PrDiff {
+        number: u64,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// List changed files in a pull / merge request.
+    PrFiles {
+        number: u64,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// List comments on an issue or pull request.
+    Comments {
+        number: u64,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Merge a pull / merge request.
+    MergePr {
+        number: u64,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "merge")]
+        method: MergeMethod,
+        #[arg(long)]
+        delete_branch: bool,
+    },
+    /// Raw authenticated REST escape hatch against the forge API base URL.
+    Api {
+        path: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long)]
+        body: Option<String>,
+    },
     /// Run the stdio MCP server.
     Mcp {
         /// Optional default repository URL or local checkout path.
@@ -168,8 +212,8 @@ fn build_opts(cli: &Cli) -> ClientOptions {
     opts
 }
 
-fn open_repo(target: &str, cli: &Cli) -> githarbor::Result<Repository> {
-    open(target, build_opts(cli))
+async fn open_repo(target: &str, cli: &Cli) -> githarbor::Result<Repository> {
+    open_auto(target, build_opts(cli)).await
 }
 
 fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Box<dyn std::error::Error>> {
@@ -181,7 +225,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = cli.json;
     match &cli.command {
         Command::Info { repo } => {
-            let info = open_repo(repo, &cli)?.get_info().await?;
+            let info = open_repo(repo, &cli).await?.get_info().await?;
             if as_json {
                 print_json(&info)?;
             } else {
@@ -196,7 +240,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Branches { repo } => {
-            let branches = open_repo(repo, &cli)?.list_branches().await?;
+            let branches = open_repo(repo, &cli).await?.list_branches().await?;
             if as_json {
                 print_json(&branches)?;
             } else {
@@ -207,7 +251,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Tags { repo } => {
-            let tags = open_repo(repo, &cli)?.list_tags().await?;
+            let tags = open_repo(repo, &cli).await?.list_tags().await?;
             if as_json {
                 print_json(&tags)?;
             } else {
@@ -223,7 +267,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             path,
             limit,
         } => {
-            let commits = open_repo(repo, &cli)?
+            let commits = open_repo(repo, &cli)
+                .await?
                 .list_commits(&ListCommitsOpts {
                     branch: branch.clone(),
                     author: author.clone(),
@@ -243,7 +288,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Compare { base, head, repo } => {
-            let cmp = open_repo(repo, &cli)?.compare_branches(base, head).await?;
+            let cmp = open_repo(repo, &cli)
+                .await?
+                .compare_branches(base, head)
+                .await?;
             if as_json {
                 print_json(&cmp)?;
             } else {
@@ -264,7 +312,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             labels,
             limit,
         } => {
-            let issues = open_repo(repo, &cli)?
+            let issues = open_repo(repo, &cli)
+                .await?
                 .list_issues(&ListIssuesOpts {
                     state: *state,
                     labels: labels.clone(),
@@ -285,7 +334,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Prs { repo, state, limit } => {
-            let prs = open_repo(repo, &cli)?
+            let prs = open_repo(repo, &cli)
+                .await?
                 .list_pull_requests(&ListPullRequestsOpts {
                     state: *state,
                     limit: Some(*limit),
@@ -313,7 +363,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             prereleases,
             limit,
         } => {
-            let r = open_repo(repo, &cli)?;
+            let r = open_repo(repo, &cli).await?;
             if *latest {
                 let rel = r
                     .get_latest_release(&GetLatestReleaseOpts {
@@ -344,7 +394,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::Languages { repo } => {
-            let stats = open_repo(repo, &cli)?.get_languages().await?;
+            let stats = open_repo(repo, &cli).await?.get_languages().await?;
             if as_json {
                 print_json(&stats)?;
             } else {
@@ -358,7 +408,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             repo,
             git_ref,
         } => {
-            let content = open_repo(repo, &cli)?
+            let content = open_repo(repo, &cli)
+                .await?
                 .get_file(path, git_ref.as_deref())
                 .await?;
             if as_json {
@@ -373,7 +424,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             git_ref,
             recursive,
         } => {
-            let entries = open_repo(repo, &cli)?
+            let entries = open_repo(repo, &cli)
+                .await?
                 .list_tree(path, git_ref.as_deref(), *recursive)
                 .await?;
             if as_json {
@@ -391,7 +443,8 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             git_ref,
             recursive,
         } => {
-            let written = open_repo(repo, &cli)?
+            let written = open_repo(repo, &cli)
+                .await?
                 .download(
                     path,
                     dest,
@@ -408,7 +461,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Command::RateLimit { repo } => {
-            let rl = open_repo(repo, &cli)?.get_rate_limit().await?;
+            let rl = open_repo(repo, &cli).await?.get_rate_limit().await?;
             if as_json {
                 print_json(&rl)?;
             } else if let Some(rl) = rl {
@@ -419,6 +472,103 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 println!("no rate limit reported");
             }
+        }
+        Command::Status { git_ref, repo } => {
+            let status = open_repo(repo, &cli)
+                .await?
+                .get_commit_status(git_ref)
+                .await?;
+            if as_json {
+                print_json(&status)?;
+            } else {
+                println!(
+                    "{} [{:?}] ({} checks)",
+                    status.sha,
+                    status.state,
+                    status.checks.len()
+                );
+                for c in status.checks {
+                    println!(
+                        "  [{:?}] {} {}",
+                        c.state,
+                        c.context,
+                        c.description.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Command::PrDiff { number, repo } => {
+            let diff = open_repo(repo, &cli).await?.get_pr_diff(*number).await?;
+            if as_json {
+                print_json(&diff)?;
+            } else {
+                print!("{diff}");
+            }
+        }
+        Command::PrFiles { number, repo } => {
+            let files = open_repo(repo, &cli).await?.list_pr_files(*number).await?;
+            if as_json {
+                print_json(&files)?;
+            } else {
+                for f in files {
+                    println!(
+                        "{} {} (+{} / -{})",
+                        f.status, f.path, f.additions, f.deletions
+                    );
+                }
+            }
+        }
+        Command::Comments { number, repo } => {
+            let comments = open_repo(repo, &cli)
+                .await?
+                .list_issue_comments(*number)
+                .await?;
+            if as_json {
+                print_json(&comments)?;
+            } else {
+                for c in comments {
+                    println!("@{} ({}): {}", c.author.username, c.created_at, c.body);
+                }
+            }
+        }
+        Command::MergePr {
+            number,
+            repo,
+            method,
+            delete_branch,
+        } => {
+            open_repo(repo, &cli)
+                .await?
+                .merge_pull_request(
+                    *number,
+                    &MergePullRequest {
+                        method: *method,
+                        delete_branch: *delete_branch,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            if as_json {
+                print_json(&serde_json::json!({"merged": true, "number": number}))?;
+            } else {
+                println!("merged #{number}");
+            }
+        }
+        Command::Api {
+            path,
+            repo,
+            method,
+            body,
+        } => {
+            let parsed_body = match body {
+                Some(raw) => Some(serde_json::from_str::<serde_json::Value>(raw)?),
+                None => None,
+            };
+            let resp = open_repo(repo, &cli)
+                .await?
+                .request_json(method, path, parsed_body.as_ref())
+                .await?;
+            print_json(&resp)?;
         }
         Command::Mcp { repo } => {
             mcp::serve_stdio(

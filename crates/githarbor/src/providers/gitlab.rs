@@ -10,13 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::http::{AuthScheme, HttpClient, encode_segment as encode_id, resolve_token};
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CompareResult,
-    ContributorSort, CreateIssue, CreatePullRequest, CreatePullRequestReviewComment,
-    CreateRepoRequest, DiffFile, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
-    Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, SearchCommitsOpts, Tag, User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
+    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, FileContent,
+    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
+    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
+    PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
+    ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    User, Workflow, WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -142,6 +144,41 @@ impl ForgeRepository for GitLabRepository {
 
     async fn get_rate_limit(&self) -> Result<Option<RateLimit>> {
         Ok(self.http.last_rate_limit())
+    }
+
+    async fn get_commit_status(&self, git_ref: &str) -> Result<CommitStatus> {
+        #[derive(Deserialize)]
+        struct GlStatus {
+            name: String,
+            status: String,
+            description: Option<String>,
+            target_url: Option<String>,
+            created_at: Option<DateTime<Utc>>,
+            finished_at: Option<DateTime<Utc>>,
+            sha: Option<String>,
+        }
+        let path = self.project_path(&format!(
+            "/repository/commits/{}/statuses",
+            encode_id(git_ref)
+        ));
+        let raw: Vec<GlStatus> = self.http.paginate_next_page(&path, &[], None).await?;
+        let sha = raw
+            .first()
+            .and_then(|s| s.sha.clone())
+            .unwrap_or_else(|| git_ref.to_string());
+        let checks: Vec<StatusCheck> = raw
+            .into_iter()
+            .map(|s| StatusCheck {
+                context: s.name,
+                state: CommitStatusState::parse_loose(&s.status),
+                description: s.description,
+                target_url: s.target_url,
+                created_at: s.created_at,
+                updated_at: s.finished_at,
+            })
+            .collect();
+        let state = aggregate_status(&checks);
+        Ok(CommitStatus { sha, state, checks })
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
@@ -406,6 +443,38 @@ impl ForgeRepository for GitLabRepository {
         Ok(raw.into_model())
     }
 
+    async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state_event: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            labels: Option<String>,
+        }
+        let body = Body {
+            title: req.title.as_deref(),
+            description: req.body.as_deref(),
+            state_event: req.state.map(|s| match s {
+                IssueState::Open => "reopen",
+                IssueState::Closed => "close",
+            }),
+            labels: req.labels.as_ref().map(|l| l.join(",")),
+        };
+        let path = self.project_path(&format!("/issues/{number}"));
+        let raw: GlIssue = self.http.put_json(&path, &body).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        let path = self.project_path(&format!("/issues/{number}/notes"));
+        let raw: Vec<GlNote> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw.into_iter().map(GlNote::into_model).collect())
+    }
+
     async fn add_issue_comment(&self, number: u64, body_text: &str) -> Result<Comment> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -463,6 +532,84 @@ impl ForgeRepository for GitLabRepository {
             .post_json(&self.project_path("/merge_requests"), &body)
             .await?;
         Ok(raw.into_model())
+    }
+
+    async fn update_pull_request(
+        &self,
+        number: u64,
+        req: &UpdatePullRequest,
+    ) -> Result<PullRequest> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            title: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            state_event: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_branch: Option<&'a str>,
+        }
+        let body = Body {
+            title: req.title.as_deref(),
+            description: req.body.as_deref(),
+            state_event: req.state.map(|s| match s {
+                IssueState::Open => "reopen",
+                IssueState::Closed => "close",
+            }),
+            target_branch: req.base_branch.as_deref(),
+        };
+        let path = self.project_path(&format!("/merge_requests/{number}"));
+        let raw: GlMergeRequest = self.http.put_json(&path, &body).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
+        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
+        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|d| {
+                let (adds, dels) = count_diff_lines(d.diff.as_deref().unwrap_or(""));
+                let status = if d.new_file.unwrap_or(false) {
+                    "added"
+                } else if d.deleted_file.unwrap_or(false) {
+                    "removed"
+                } else if d.renamed_file.unwrap_or(false) {
+                    "renamed"
+                } else {
+                    "modified"
+                };
+                DiffFile {
+                    path: d.new_path,
+                    status: status.to_string(),
+                    additions: adds,
+                    deletions: dels,
+                    patch: d.diff,
+                }
+            })
+            .collect())
+    }
+
+    async fn get_pr_diff(&self, number: u64) -> Result<String> {
+        let files = self.list_pr_files(number).await?;
+        let mut out = String::new();
+        for f in files {
+            out.push_str(&format!("--- a/{0}\n+++ b/{0}\n", f.path));
+            if let Some(patch) = f.patch {
+                out.push_str(&patch);
+                if !patch.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_pr_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        let path = self.project_path(&format!("/merge_requests/{number}/notes"));
+        let raw: Vec<GlNote> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw.into_iter().map(GlNote::into_model).collect())
     }
 
     async fn add_pr_comment(&self, number: u64, body_text: &str) -> Result<Comment> {
@@ -526,6 +673,71 @@ impl ForgeRepository for GitLabRepository {
             })
     }
 
+    async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        if matches!(req.event, ReviewEvent::Approve) {
+            let approve_path = self.project_path(&format!("/merge_requests/{number}/approve"));
+            self.http.post_empty(&approve_path, None).await?;
+            if req.body.trim().is_empty() {
+                return Ok(Comment {
+                    id: format!("approve-{number}"),
+                    body: "Approved".to_string(),
+                    author: User {
+                        username: String::new(),
+                        name: None,
+                        email: None,
+                        avatar_url: None,
+                        bio: None,
+                        location: None,
+                        company: None,
+                        blog: None,
+                        url: None,
+                        is_admin: None,
+                        followers: None,
+                        following: None,
+                        public_repos: None,
+                        created_at: None,
+                    },
+                    created_at: Utc::now(),
+                    updated_at: None,
+                    reply_to: None,
+                    url: None,
+                });
+            }
+        }
+        let body_text = if matches!(req.event, ReviewEvent::RequestChanges)
+            && !req.body.starts_with("Changes requested:")
+        {
+            format!("Changes requested: {}", req.body)
+        } else {
+            req.body.clone()
+        };
+        self.add_pr_comment(number, &body_text).await
+    }
+
+    async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            squash: bool,
+            should_remove_source_branch: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            merge_commit_message: Option<&'a str>,
+        }
+        let path = self.project_path(&format!("/merge_requests/{number}/merge"));
+        self.http
+            .put_empty(
+                &path,
+                &Body {
+                    squash: matches!(req.method, MergeMethod::Squash),
+                    should_remove_source_branch: req.delete_branch,
+                    merge_commit_message: req
+                        .commit_message
+                        .as_deref()
+                        .or(req.commit_title.as_deref()),
+                },
+            )
+            .await
+    }
+
     async fn get_release(&self, tag: &str) -> Result<Release> {
         let path = self.project_path(&format!("/releases/{}", encode_id(tag)));
         let raw: GlRelease = self.http.get_json(&path, &[]).await?;
@@ -565,6 +777,29 @@ impl ForgeRepository for GitLabRepository {
         Ok(releases)
     }
 
+    async fn create_release(&self, req: &CreateRelease) -> Result<Release> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            tag_name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            description: &'a str,
+            #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+            git_ref: Option<&'a str>,
+        }
+        let body = Body {
+            tag_name: &req.tag_name,
+            name: req.name.as_deref(),
+            description: &req.body,
+            git_ref: req.target_commitish.as_deref(),
+        };
+        let raw: GlRelease = self
+            .http
+            .post_json(&self.project_path("/releases"), &body)
+            .await?;
+        Ok(raw.into_model())
+    }
+
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         let raw: Vec<GlPipelineSummary> = self
             .http
@@ -602,6 +837,15 @@ impl ForgeRepository for GitLabRepository {
         let path = self.project_path(&format!("/pipelines/{}", encode_id(run_id)));
         let raw: GlPipeline = self.http.get_json(&path, &[]).await?;
         Ok(raw.into_workflow_run())
+    }
+
+    async fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.http.request_json(method, path, body).await
     }
 
     async fn upsert_file(
@@ -751,6 +995,33 @@ impl ForgeOwner for GitLabOwner {
         let path = format!("/projects/{}", encode_id(&full));
         self.http.delete(&path).await
     }
+}
+
+fn aggregate_status(checks: &[StatusCheck]) -> CommitStatusState {
+    if checks.is_empty() {
+        return CommitStatusState::Unknown;
+    }
+    if checks.iter().any(|c| {
+        matches!(
+            c.state,
+            CommitStatusState::Failure | CommitStatusState::Error
+        )
+    }) {
+        return CommitStatusState::Failure;
+    }
+    if checks
+        .iter()
+        .any(|c| matches!(c.state, CommitStatusState::Pending))
+    {
+        return CommitStatusState::Pending;
+    }
+    if checks
+        .iter()
+        .all(|c| matches!(c.state, CommitStatusState::Success))
+    {
+        return CommitStatusState::Success;
+    }
+    CommitStatusState::Unknown
 }
 
 fn count_diff_lines(patch: &str) -> (u64, u64) {
@@ -940,9 +1211,11 @@ struct GlCommit {
     title: Option<String>,
     author_name: Option<String>,
     author_email: Option<String>,
+    #[serde(default, deserialize_with = "crate::http::deserialize_opt_datetime")]
     authored_date: Option<DateTime<Utc>>,
     committer_name: Option<String>,
     committer_email: Option<String>,
+    #[serde(default, deserialize_with = "crate::http::deserialize_opt_datetime")]
     created_at: Option<DateTime<Utc>>,
     parent_ids: Option<Vec<String>>,
     web_url: Option<String>,

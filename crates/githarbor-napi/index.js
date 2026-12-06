@@ -840,6 +840,7 @@ module.exports.JsOwner = nativeBinding.JsOwner
 module.exports.Repository = nativeBinding.Repository
 module.exports.JsRepository = nativeBinding.JsRepository
 module.exports.open = nativeBinding.open
+module.exports.openAuto = nativeBinding.openAuto
 module.exports.openLocal = nativeBinding.openLocal
 module.exports.openOwner = nativeBinding.openOwner
 module.exports.resolveLocalRemote = nativeBinding.resolveLocalRemote

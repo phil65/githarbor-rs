@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::model::{
-    Branch, Capabilities, Comment, Commit, CompareResult, CreateIssue, CreatePullRequest,
-    CreatePullRequestFromDiff, CreatePullRequestReviewComment, DownloadOpts, FileContent,
-    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, LanguageStats, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, PullRequest,
-    RateLimit, Release, RepoInfo, SearchCommitsOpts, Tag, User, Workflow, WorkflowRun,
+    Branch, Capabilities, Comment, Commit, CommitStatus, CompareResult, CreateIssue,
+    CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease,
+    DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
+    Issue, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest, RateLimit, Release,
+    RepoInfo, SearchCommitsOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, User, Workflow,
+    WorkflowRun,
 };
 use crate::traits::ForgeRepository;
 
@@ -68,6 +70,10 @@ impl Repository {
 
     pub async fn get_rate_limit(&self) -> Result<Option<RateLimit>> {
         self.inner.get_rate_limit().await
+    }
+
+    pub async fn get_commit_status(&self, git_ref: &str) -> Result<CommitStatus> {
+        self.inner.get_commit_status(git_ref).await
     }
 
     pub async fn get_branch(&self, name: &str) -> Result<Branch> {
@@ -189,6 +195,14 @@ impl Repository {
         self.inner.create_issue(req).await
     }
 
+    pub async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
+        self.inner.update_issue(number, req).await
+    }
+
+    pub async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        self.inner.list_issue_comments(number).await
+    }
+
     pub async fn add_issue_comment(&self, number: u64, body: &str) -> Result<Comment> {
         self.inner.add_issue_comment(number, body).await
     }
@@ -208,6 +222,26 @@ impl Repository {
         self.inner.create_pull_request(req).await
     }
 
+    pub async fn update_pull_request(
+        &self,
+        number: u64,
+        req: &UpdatePullRequest,
+    ) -> Result<PullRequest> {
+        self.inner.update_pull_request(number, req).await
+    }
+
+    pub async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
+        self.inner.list_pr_files(number).await
+    }
+
+    pub async fn get_pr_diff(&self, number: u64) -> Result<String> {
+        self.inner.get_pr_diff(number).await
+    }
+
+    pub async fn list_pr_comments(&self, number: u64) -> Result<Vec<Comment>> {
+        self.inner.list_pr_comments(number).await
+    }
+
     pub async fn add_pr_comment(&self, number: u64, body: &str) -> Result<Comment> {
         self.inner.add_pr_comment(number, body).await
     }
@@ -217,6 +251,14 @@ impl Repository {
         req: &CreatePullRequestReviewComment,
     ) -> Result<Comment> {
         self.inner.add_pr_review_comment(req).await
+    }
+
+    pub async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        self.inner.submit_pr_review(number, req).await
+    }
+
+    pub async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
+        self.inner.merge_pull_request(number, req).await
     }
 
     /// Create a pull / merge request from a unified diff string across any supported forge.
@@ -251,6 +293,10 @@ impl Repository {
         self.inner.list_releases(opts).await
     }
 
+    pub async fn create_release(&self, req: &CreateRelease) -> Result<Release> {
+        self.inner.create_release(req).await
+    }
+
     pub async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         self.inner.list_workflows().await
     }
@@ -261,5 +307,15 @@ impl Repository {
 
     pub async fn get_workflow_run(&self, run_id: &str) -> Result<WorkflowRun> {
         self.inner.get_workflow_run(run_id).await
+    }
+
+    /// Raw escape hatch: send an authenticated request against this forge's REST API base URL.
+    pub async fn request_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        self.inner.request_json(method, path, body).await
     }
 }

@@ -63,6 +63,7 @@ pub struct ClientOptions {
     pub timeout: Duration,
     pub max_retries: u32,
     pub user_agent: Option<String>,
+    pub etag_cache: bool,
 }
 
 impl Default for ClientOptions {
@@ -74,6 +75,7 @@ impl Default for ClientOptions {
             timeout: Duration::from_secs(30),
             max_retries: 3,
             user_agent: None,
+            etag_cache: true,
         }
     }
 }
@@ -87,6 +89,7 @@ impl fmt::Debug for ClientOptions {
             .field("timeout", &self.timeout)
             .field("max_retries", &self.max_retries)
             .field("user_agent", &self.user_agent)
+            .field("etag_cache", &self.etag_cache)
             .finish()
     }
 }
@@ -136,6 +139,12 @@ impl ClientOptions {
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_etag_cache(mut self, enabled: bool) -> Self {
+        self.etag_cache = enabled;
         self
     }
 }
@@ -678,4 +687,153 @@ pub struct CreateRepoRequest {
     pub name: String,
     pub description: String,
     pub private: bool,
+}
+
+/// Aggregated commit / CI check status state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum CommitStatusState {
+    Success,
+    Pending,
+    Failure,
+    Error,
+    Unknown,
+}
+
+impl CommitStatusState {
+    pub fn parse_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "success" | "passed" => Self::Success,
+            "pending" | "running" | "created" | "waiting_for_resource" | "preparing" | "queued" => {
+                Self::Pending
+            }
+            "failure" | "failed" => Self::Failure,
+            "error" | "canceled" | "cancelled" => Self::Error,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Single commit status check entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct StatusCheck {
+    pub context: String,
+    pub state: CommitStatusState,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Combined CI / commit status for a git ref or SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CommitStatus {
+    pub sha: String,
+    pub state: CommitStatusState,
+    pub checks: Vec<StatusCheck>,
+}
+
+/// Merge strategy for merging a pull / merge request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMethod {
+    #[default]
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl FromStr for MergeMethod {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "merge" => Ok(Self::Merge),
+            "squash" => Ok(Self::Squash),
+            "rebase" => Ok(Self::Rebase),
+            other => Err(Error::Validation(format!(
+                "invalid merge method: '{other}' (expected merge, squash, or rebase)"
+            ))),
+        }
+    }
+}
+
+/// Request to merge a pull / merge request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MergePullRequest {
+    pub method: MergeMethod,
+    pub commit_title: Option<String>,
+    pub commit_message: Option<String>,
+    pub delete_branch: bool,
+}
+
+/// Review decision for a pull / merge request review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+impl FromStr for ReviewEvent {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approved" => Ok(Self::Approve),
+            "request_changes" | "request-changes" => Ok(Self::RequestChanges),
+            "comment" => Ok(Self::Comment),
+            other => Err(Error::Validation(format!(
+                "invalid review event: '{other}' (expected approve, request_changes, or comment)"
+            ))),
+        }
+    }
+}
+
+/// Request to submit a review on a pull / merge request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubmitReview {
+    pub event: ReviewEvent,
+    pub body: String,
+}
+
+/// Partial update for an existing issue.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdateIssue {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<IssueState>,
+    pub labels: Option<Vec<String>>,
+    pub assignees: Option<Vec<String>>,
+}
+
+/// Partial update for an existing pull / merge request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdatePullRequest {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub state: Option<IssueState>,
+    pub base_branch: Option<String>,
+}
+
+/// Request to create a new repository release.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateRelease {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub body: String,
+    pub target_commitish: Option<String>,
+    pub draft: bool,
+    pub prerelease: bool,
 }

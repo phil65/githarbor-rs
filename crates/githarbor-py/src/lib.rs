@@ -5,18 +5,19 @@ use std::path::PathBuf;
 
 use githarbor::{
     ClientOptions, ContributorSort, CreateIssue, CreatePullRequest, CreatePullRequestFromDiff,
-    CreatePullRequestReviewComment, CreateRepoRequest, DownloadOpts, ForgeKind,
-    GetLatestReleaseOpts, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, Owner, PullRequestStateFilter,
-    Repository, SearchCommitsOpts,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DownloadOpts, ForgeKind,
+    GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, Owner, PullRequestStateFilter, Repository, ReviewEvent, SearchCommitsOpts,
+    SubmitReview, UpdateIssue, UpdatePullRequest,
 };
 use pyo3::prelude::*;
 
 use crate::error::{err_to_py, register_exceptions};
 use crate::model::{
-    PyBranch, PyCapabilities, PyComment, PyCommit, PyCompareResult, PyFileContent, PyFileEntry,
-    PyIssue, PyLanguageStats, PyPullRequest, PyRateLimit, PyRelease, PyRepoInfo, PyTag, PyUser,
-    PyWorkflow, PyWorkflowRun, register_models,
+    PyBranch, PyCapabilities, PyComment, PyCommit, PyCommitStatus, PyCompareResult, PyDiffFile,
+    PyFileContent, PyFileEntry, PyIssue, PyLanguageStats, PyPullRequest, PyRateLimit, PyRelease,
+    PyRepoInfo, PyTag, PyUser, PyWorkflow, PyWorkflowRun, json_to_py, register_models,
 };
 
 fn build_opts(
@@ -131,6 +132,20 @@ impl PyRepository {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let rl = repo.get_rate_limit().await.map_err(err_to_py)?;
             Ok(rl.map(PyRateLimit::from))
+        })
+    }
+
+    fn get_commit_status<'py>(
+        &self,
+        py: Python<'py>,
+        git_ref: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.get_commit_status(&git_ref)
+                .await
+                .map(PyCommitStatus::from)
+                .map_err(err_to_py)
         })
     }
 
@@ -390,6 +405,56 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (number, *, title = None, body = None, state = None, labels = None, assignees = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn update_issue<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        state: Option<&str>,
+        labels: Option<Vec<String>>,
+        assignees: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = match state {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(err_to_py(githarbor::Error::Validation(format!(
+                    "invalid issue state: '{other}'"
+                ))));
+            }
+            None => None,
+        };
+        let repo = self.inner.clone();
+        let req = UpdateIssue {
+            title,
+            body,
+            state,
+            labels,
+            assignees,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.update_issue(number, &req)
+                .await
+                .map(PyIssue::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn list_issue_comments<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_issue_comments(number).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyComment::from).collect::<Vec<_>>())
+        })
+    }
+
     fn get_pull_request<'py>(&self, py: Python<'py>, number: u64) -> PyResult<Bound<'py, PyAny>> {
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -603,6 +668,166 @@ impl PyRepository {
                 .map_err(err_to_py)
         })
     }
+
+    #[pyo3(signature = (number, *, title = None, body = None, state = None, base_branch = None))]
+    fn update_pull_request<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        title: Option<String>,
+        body: Option<String>,
+        state: Option<&str>,
+        base_branch: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = match state {
+            Some("open") => Some(IssueState::Open),
+            Some("closed") => Some(IssueState::Closed),
+            Some(other) => {
+                return Err(err_to_py(githarbor::Error::Validation(format!(
+                    "invalid PR state: '{other}'"
+                ))));
+            }
+            None => None,
+        };
+        let repo = self.inner.clone();
+        let req = UpdatePullRequest {
+            title,
+            body,
+            state,
+            base_branch,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.update_pull_request(number, &req)
+                .await
+                .map(PyPullRequest::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn list_pr_files<'py>(&self, py: Python<'py>, number: u64) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_pr_files(number).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyDiffFile::from).collect::<Vec<_>>())
+        })
+    }
+
+    fn get_pr_diff<'py>(&self, py: Python<'py>, number: u64) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.get_pr_diff(number).await.map_err(err_to_py)
+        })
+    }
+
+    fn list_pr_comments<'py>(&self, py: Python<'py>, number: u64) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_pr_comments(number).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyComment::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (number, event, body = ""))]
+    fn submit_pr_review<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        event: &str,
+        body: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let event: ReviewEvent = event.parse().map_err(err_to_py)?;
+        let repo = self.inner.clone();
+        let req = SubmitReview {
+            event,
+            body: body.to_string(),
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.submit_pr_review(number, &req)
+                .await
+                .map(PyComment::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (number, *, method = "merge", commit_title = None, commit_message = None, delete_branch = false))]
+    fn merge_pull_request<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        method: &str,
+        commit_title: Option<String>,
+        commit_message: Option<String>,
+        delete_branch: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let method: MergeMethod = method.parse().map_err(err_to_py)?;
+        let repo = self.inner.clone();
+        let req = MergePullRequest {
+            method,
+            commit_title,
+            commit_message,
+            delete_branch,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.merge_pull_request(number, &req)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (tag_name, *, name = None, body = "", target_commitish = None, draft = false, prerelease = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_release<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: String,
+        name: Option<String>,
+        body: &str,
+        target_commitish: Option<String>,
+        draft: bool,
+        prerelease: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let req = CreateRelease {
+            tag_name,
+            name,
+            body: body.to_string(),
+            target_commitish,
+            draft,
+            prerelease,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.create_release(&req)
+                .await
+                .map(PyRelease::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (method, path, *, body_json = None))]
+    fn request_json<'py>(
+        &self,
+        py: Python<'py>,
+        method: String,
+        path: String,
+        body_json: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let parsed_body = match body_json {
+            Some(s) => Some(serde_json::from_str::<serde_json::Value>(&s).map_err(|e| {
+                err_to_py(githarbor::Error::Validation(format!(
+                    "invalid body_json: {e}"
+                )))
+            })?),
+            None => None,
+        };
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let val = repo
+                .request_json(&method, &path, parsed_body.as_ref())
+                .await
+                .map_err(err_to_py)?;
+            Python::attach(|py| Ok(json_to_py(py, &val)?.unbind()))
+        })
+    }
 }
 
 #[pyclass(name = "Owner")]
@@ -718,6 +943,24 @@ fn open_owner(
 }
 
 #[pyfunction]
+#[pyo3(signature = (target, *, token = None, forge = None, base_url = None))]
+fn open_auto<'py>(
+    py: Python<'py>,
+    target: String,
+    token: Option<String>,
+    forge: Option<String>,
+    base_url: Option<String>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let opts = build_opts(token, forge, base_url)?;
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let repo = githarbor::open_auto(&target, opts)
+            .await
+            .map_err(err_to_py)?;
+        Ok(PyRepository { inner: repo })
+    })
+}
+
+#[pyfunction]
 #[pyo3(signature = (path = ".", *, remote = None))]
 fn resolve_local_remote(path: &str, remote: Option<&str>) -> PyResult<String> {
     githarbor::resolve_local_remote(path, remote).map_err(err_to_py)
@@ -730,6 +973,7 @@ fn _githarbor_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRepository>()?;
     m.add_class::<PyOwner>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(open_auto, m)?)?;
     m.add_function(wrap_pyfunction!(open_local, m)?)?;
     m.add_function(wrap_pyfunction!(open_owner, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_local_remote, m)?)?;

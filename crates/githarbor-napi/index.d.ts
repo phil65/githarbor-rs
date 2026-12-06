@@ -57,6 +57,17 @@ export declare class Repository {
   listWorkflows(): Promise<NapiResult<Array<JsWorkflow>>>
   getWorkflow(workflowId: string): Promise<NapiResult<JsWorkflow>>
   getWorkflowRun(runId: string): Promise<NapiResult<JsWorkflowRun>>
+  getCommitStatus(gitRef: string): Promise<NapiResult<JsCommitStatus>>
+  updateIssue(number: number, input: JsUpdateIssueInput): Promise<NapiResult<JsIssue>>
+  listIssueComments(number: number): Promise<NapiResult<Array<JsComment>>>
+  updatePullRequest(number: number, input: JsUpdatePullRequestInput): Promise<NapiResult<JsPullRequest>>
+  listPrFiles(number: number): Promise<NapiResult<Array<JsDiffFile>>>
+  getPrDiff(number: number): Promise<NapiResult<string>>
+  listPrComments(number: number): Promise<NapiResult<Array<JsComment>>>
+  submitPrReview(number: number, event: string, body?: string | undefined | null): Promise<NapiResult<JsComment>>
+  mergePullRequest(number: number, options?: JsMergePullRequestInput | undefined | null): Promise<NapiResult<undefined>>
+  createRelease(input: JsCreateReleaseInput): Promise<NapiResult<JsRelease>>
+  requestJson(method: string, path: string, body?: any | undefined | null): Promise<NapiResult<any>>
 }
 export type JsRepository = Repository
 
@@ -124,6 +135,12 @@ export interface JsCommitStats {
   total: number
 }
 
+export interface JsCommitStatus {
+  sha: string
+  state: string
+  checks: Array<JsStatusCheck>
+}
+
 export interface JsCompareResult {
   base: string
   head: string
@@ -157,6 +174,15 @@ export interface JsCreatePullRequestInput {
   headBranch: string
   baseBranch: string
   draft?: boolean
+}
+
+export interface JsCreateReleaseInput {
+  tagName: string
+  name?: string
+  body?: string
+  targetCommitish?: string
+  draft?: boolean
+  prerelease?: boolean
 }
 
 export interface JsCreateReviewCommentInput {
@@ -254,6 +280,13 @@ export interface JsListReleasesOptions {
   limit?: number
 }
 
+export interface JsMergePullRequestInput {
+  method?: string
+  commitTitle?: string
+  commitMessage?: string
+  deleteBranch?: boolean
+}
+
 export interface JsPullRequest {
   number: number
   title: string
@@ -322,6 +355,15 @@ export interface JsRepoInfo {
   pushedAt?: string
 }
 
+export interface JsStatusCheck {
+  context: string
+  state: string
+  description?: string
+  targetUrl?: string
+  createdAt?: string
+  updatedAt?: string
+}
+
 export interface JsTag {
   name: string
   sha: string
@@ -330,6 +372,21 @@ export interface JsTag {
   author?: JsUser
   url?: string
   verified: boolean
+}
+
+export interface JsUpdateIssueInput {
+  title?: string
+  body?: string
+  state?: string
+  labels?: Array<string>
+  assignees?: Array<string>
+}
+
+export interface JsUpdatePullRequestInput {
+  title?: string
+  body?: string
+  state?: string
+  baseBranch?: string
 }
 
 export interface JsUser {
@@ -377,6 +434,8 @@ export interface JsWorkflowRun {
 }
 
 export declare function open(target: string, options?: JsClientOptions | undefined | null): NapiResult<Repository>
+
+export declare function openAuto(target: string, options?: JsClientOptions | undefined | null): Promise<NapiResult<Repository>>
 
 export declare function openLocal(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): NapiResult<Repository>
 

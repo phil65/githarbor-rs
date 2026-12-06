@@ -137,11 +137,36 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
 
 ---
 
+## Phase 9: Review Loop, Mutations, Statuses, Auto-Detection & ETag Cache
+
+- [x] Core models & trait extensions: `CommitStatus` / `StatusCheck`, `UpdateIssue`,
+      `UpdatePullRequest`, `MergePullRequest` (`MergeMethod`), `SubmitReview` (`ReviewEvent`),
+      `CreateRelease`, plus raw `request_json` escape hatch.
+- [x] Read/write operations across GitHub, GitLab, and Gitea/Forgejo:
+      `list_issue_comments`, `list_pr_comments`, `list_pr_files`, `get_pr_diff`, `update_issue`,
+      `update_pull_request`, `merge_pull_request`, `submit_pr_review`, `get_commit_status`,
+      `create_release`, `request_json`.
+- [x] Zero-config ergonomics: known OSS hosts (`salsa.debian.org`, `invent.kde.org`,
+      `projects.blender.org`, `git.lix.systems`), `FORGEJO_TOKEN` fallback, async `detect_forge` /
+      `open_auto` self-hosted probe, and bounded in-memory ETag (`304 Not Modified`) cache in
+      `HttpClient`.
+- [x] Wire into `githarbor-cli` + MCP server, `githarbor-py` (+ `.pyi`), and `githarbor-napi` (+
+      `index.d.ts`).
+- [x] Add `#[ignore]` live smoke tests (`crates/githarbor/tests/live_forges.rs`) against public
+      repos on GitHub, GitLab, Codeberg, and Blender and verify real API responses.
+
+**Exit:** all unit, wiremock, pytest, bun, and live smoke tests green.
+
+---
+
 ## Later (v0.2+)
 
-- [ ] Optional `feature = "local"` (`gix` / gitoxide) local checkout augmentation: read current
-      branch, generate unified diff from working tree / commit range directly into
-      `repo.create_pull_request_from_local_diff(...)`, offline commit/tag helpers.
-- [ ] Optional CLI credential discovery fallback (`gh` / `glab` / `tea` auth configs).
+- [ ] Optional `feature = "local"` (`gix` / gitoxide) workspace augmentation: `open_workspace(".")`
+      pairing local branch / working-tree diff with remote `Repository` (`current_pr()`,
+      `create_pr_from_local_diff(...)`).
+- [ ] Host-scoped CLI credential discovery (`gh` / `glab` / `tea` auth configs, strictly keyed by
+      hostname).
+- [ ] Release asset upload (`upload_release_asset`) and code/issue search (`search_code`,
+      `search_issues`).
 - [ ] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
       binaries (GitHub Releases).

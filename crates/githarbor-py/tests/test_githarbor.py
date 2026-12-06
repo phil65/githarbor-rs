@@ -35,6 +35,20 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "content": "aGVsbG8=",
             }
             self._send_json(200, payload)
+        elif self.path == "/repos/phil65/githarbor/commits/main/status":
+            payload = {
+                "sha": "deadbeef",
+                "state": "success",
+                "statuses": [{"context": "ci/test", "state": "success", "description": "ok"}],
+            }
+            self._send_json(200, payload)
+        elif self.path == "/repos/phil65/githarbor/pulls/5":
+            body = b"--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -83,6 +97,16 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     file = await repo.get_file("README.md")
     assert file.text() == "hello"
     assert file.content == b"hello"
+
+    status = await repo.get_commit_status("main")
+    assert status.state == "success"
+    assert status.checks[0].context == "ci/test"
+
+    diff = await repo.get_pr_diff(5)
+    assert "+new" in diff
+
+    raw = await repo.request_json("GET", "/repos/phil65/githarbor")
+    assert raw["stargazers_count"] == 123
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

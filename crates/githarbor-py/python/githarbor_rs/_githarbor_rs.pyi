@@ -242,6 +242,19 @@ class RateLimit:
     remaining: int
     reset_at: str | None
 
+class StatusCheck:
+    context: str
+    state: Literal["success", "pending", "failure", "error", "unknown"]
+    description: str | None
+    target_url: str | None
+    created_at: str | None
+    updated_at: str | None
+
+class CommitStatus:
+    sha: str
+    state: Literal["success", "pending", "failure", "error", "unknown"]
+    checks: list[StatusCheck]
+
 class Repository:
     @property
     def forge(self) -> ForgeKind: ...
@@ -351,6 +364,58 @@ class Repository:
     async def list_workflows(self) -> list[Workflow]: ...
     async def get_workflow(self, workflow_id: str) -> Workflow: ...
     async def get_workflow_run(self, run_id: str) -> WorkflowRun: ...
+    async def get_commit_status(self, git_ref: str) -> CommitStatus: ...
+    async def update_issue(
+        self,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: Literal["open", "closed"] | None = None,
+        labels: list[str] | None = None,
+        assignees: list[str] | None = None,
+    ) -> Issue: ...
+    async def list_issue_comments(self, number: int) -> list[Comment]: ...
+    async def update_pull_request(
+        self,
+        number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: Literal["open", "closed"] | None = None,
+        base_branch: str | None = None,
+    ) -> PullRequest: ...
+    async def list_pr_files(self, number: int) -> list[DiffFile]: ...
+    async def get_pr_diff(self, number: int) -> str: ...
+    async def list_pr_comments(self, number: int) -> list[Comment]: ...
+    async def submit_pr_review(
+        self,
+        number: int,
+        event: Literal["approve", "request_changes", "comment"],
+        body: str = "",
+    ) -> Comment: ...
+    async def merge_pull_request(
+        self,
+        number: int,
+        *,
+        method: Literal["merge", "squash", "rebase"] = "merge",
+        commit_title: str | None = None,
+        commit_message: str | None = None,
+        delete_branch: bool = False,
+    ) -> None: ...
+    async def create_release(
+        self,
+        tag_name: str,
+        *,
+        name: str | None = None,
+        body: str = "",
+        target_commitish: str | None = None,
+        draft: bool = False,
+        prerelease: bool = False,
+    ) -> Release: ...
+    async def request_json(
+        self, method: str, path: str, *, body_json: str | None = None
+    ) -> Any: ...
 
 class Owner:
     @property
@@ -365,6 +430,14 @@ class Owner:
     async def delete_repository(self, name: str) -> None: ...
 
 def open(
+    target: str,
+    *,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Repository: ...
+
+async def open_auto(
     target: str,
     *,
     token: str | None = None,

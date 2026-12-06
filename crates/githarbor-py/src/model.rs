@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use githarbor::{
-    Asset, Branch, Capabilities, Comment, Commit, CommitStats, CompareResult, DiffFile,
-    FileContent, FileEntry, FileKind, Issue, IssueState, Label, LanguageStats, LanguageUnit,
-    PullRequest, PullRequestState, RateLimit, Release, RepoInfo, Tag, User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, Comment, Commit, CommitStats, CommitStatus, CommitStatusState,
+    CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue, IssueState, Label,
+    LanguageStats, LanguageUnit, PullRequest, PullRequestState, RateLimit, Release, RepoInfo,
+    StatusCheck, Tag, User, Workflow, WorkflowRun,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -12,7 +13,10 @@ fn dt_opt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
     dt.map(|d| d.to_rfc3339())
 }
 
-fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn json_to_py<'py>(
+    py: Python<'py>,
+    value: &serde_json::Value,
+) -> PyResult<Bound<'py, PyAny>> {
     match value {
         serde_json::Value::Null => Ok(py.None().into_bound(py)),
         serde_json::Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any()),
@@ -757,6 +761,59 @@ impl From<RateLimit> for PyRateLimit {
     }
 }
 
+fn status_state_str(s: CommitStatusState) -> String {
+    match s {
+        CommitStatusState::Success => "success",
+        CommitStatusState::Pending => "pending",
+        CommitStatusState::Failure => "failure",
+        CommitStatusState::Error => "error",
+        CommitStatusState::Unknown => "unknown",
+    }
+    .to_string()
+}
+
+#[pyclass(name = "StatusCheck", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyStatusCheck {
+    pub context: String,
+    pub state: String,
+    pub description: Option<String>,
+    pub target_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<StatusCheck> for PyStatusCheck {
+    fn from(c: StatusCheck) -> Self {
+        Self {
+            context: c.context,
+            state: status_state_str(c.state),
+            description: c.description,
+            target_url: c.target_url,
+            created_at: dt_opt(c.created_at),
+            updated_at: dt_opt(c.updated_at),
+        }
+    }
+}
+
+#[pyclass(name = "CommitStatus", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyCommitStatus {
+    pub sha: String,
+    pub state: String,
+    pub checks: Vec<PyStatusCheck>,
+}
+
+impl From<CommitStatus> for PyCommitStatus {
+    fn from(s: CommitStatus) -> Self {
+        Self {
+            sha: s.sha,
+            state: status_state_str(s.state),
+            checks: s.checks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyRepoInfo>()?;
@@ -779,5 +836,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWorkflowRun>()?;
     m.add_class::<PyLanguageStats>()?;
     m.add_class::<PyRateLimit>()?;
+    m.add_class::<PyStatusCheck>()?;
+    m.add_class::<PyCommitStatus>()?;
     Ok(())
 }
