@@ -90,6 +90,7 @@ pub fn resolve_token(
             ForgeKind::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
             ForgeKind::GitLab => &["GITLAB_TOKEN"],
             ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
+            ForgeKind::Gitly => &["GITLY_TOKEN"],
         };
 
         for var in env_vars {
@@ -588,6 +589,46 @@ impl HttpClient {
             build_multipart_file_body(field_name, file_name, content_type, bytes);
         let ct = format!("multipart/form-data; boundary={boundary}");
         self.post_bytes(path_or_url, query, &ct, body).await
+    }
+
+    /// Execute a `POST` request with an `application/x-www-form-urlencoded` body.
+    pub async fn post_form<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: &[(&str, &str)],
+    ) -> Result<T> {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        self.post_bytes(
+            path,
+            &[],
+            "application/x-www-form-urlencoded",
+            encoded.into_bytes(),
+        )
+        .await
+    }
+
+    /// Execute a `POST` request with an `application/x-www-form-urlencoded` body, ignoring the response body.
+    pub async fn post_form_empty(&self, path: &str, form: &[(&str, &str)]) -> Result<()> {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let url = self.build_url(path);
+        let mut req = self.client.request(Method::POST, &url);
+        req = self.apply_headers(req, None);
+        req = req.header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        );
+        req = req.body(encoded.into_bytes());
+
+        let resp = req.send().await.map_err(Error::Http)?;
+        self.record_rate_limit(resp.headers());
+        if !resp.status().is_success() {
+            return Err(map_error_response(resp).await);
+        }
+        Ok(())
     }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -1091,6 +1132,22 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         }
     }
 
+    // 4. Gitly (`/api/v1/me` returns 401 `{"success":false,"message":...}` or 200 user view)
+    if let Ok(resp) = client.get(format!("{base}/api/v1/me")).send().await {
+        let status = resp.status();
+        if let Ok(val) = resp.json::<serde_json::Value>().await {
+            let is_gitly_err = status == StatusCode::UNAUTHORIZED
+                && val.get("success") == Some(&serde_json::Value::Bool(false))
+                && val.get("message").is_some();
+            let is_gitly_user = status.is_success()
+                && val.get("username").is_some()
+                && val.get("full_name").is_some();
+            if is_gitly_err || is_gitly_user {
+                return Ok(ForgeKind::Gitly);
+            }
+        }
+    }
+
     Err(Error::InvalidUrl(format!(
         "could not auto-detect forge at '{base}'; pass ClientOptions::with_forge(...)"
     )))
@@ -1371,6 +1428,23 @@ mod tests {
                 .await
                 .unwrap(),
             ForgeKind::GitLab
+        );
+
+        let gitly_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/me"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "success": false,
+                "message": "authentication required"
+            })))
+            .mount(&gitly_server)
+            .await;
+
+        assert_eq!(
+            probe_forge(&gitly_server.uri(), &ClientOptions::default())
+                .await
+                .unwrap(),
+            ForgeKind::Gitly
         );
     }
 

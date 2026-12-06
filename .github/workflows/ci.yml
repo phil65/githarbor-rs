@@ -36,6 +36,7 @@ jobs:
           - "--no-default-features --features github"
           - "--no-default-features --features gitlab"
           - "--no-default-features --features gitea"
+          - "--no-default-features --features gitly"
           - "--no-default-features --features diff"
           - "--no-default-features --features local"
           - "--no-default-features --features schema"

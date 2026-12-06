@@ -16,10 +16,11 @@ default = ["github", "gitlab", "gitea", "diff"]
 github = ["dep:base64"]
 gitlab = ["dep:base64"]
 gitea = ["dep:base64"]
+gitly = []
 diff = []
 local = ["dep:gix"]
 schema = ["dep:schemars"]
-all = ["github", "gitlab", "gitea", "diff", "local", "schema"]
+all = ["github", "gitlab", "gitea", "gitly", "diff", "local", "schema"]
 
 [dependencies]
 async-trait.workspace = true

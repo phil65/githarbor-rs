@@ -88,6 +88,9 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
     if lower.starts_with("gitea.") || lower.starts_with("forgejo.") {
         return Ok((ForgeKind::Gitea, false));
     }
+    if lower == "gitly.org" || lower == "www.gitly.org" || lower.starts_with("gitly.") {
+        return Ok((ForgeKind::Gitly, false));
+    }
 
     Err(Error::InvalidUrl(format!(
         "cannot infer forge for host '{host}'; pass ClientOptions::with_forge(...) or use open_auto()"
@@ -109,7 +112,7 @@ fn default_api_base(
             }
         }
         ForgeKind::GitLab => format!("{scheme}://{host_with_port}/api/v4"),
-        ForgeKind::Gitea => format!("{scheme}://{host_with_port}/api/v1"),
+        ForgeKind::Gitea | ForgeKind::Gitly => format!("{scheme}://{host_with_port}/api/v1"),
     }
 }
 
@@ -163,7 +166,9 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
             let owner = clean[..clean.len() - 1].join("/");
             (owner, name)
         }
-        ForgeKind::GitHub | ForgeKind::Gitea => (segments[0].to_string(), segments[1]),
+        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly => {
+            (segments[0].to_string(), segments[1])
+        }
     };
 
     let name = name_raw
@@ -211,7 +216,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
 
     let name = match forge {
         ForgeKind::GitLab => segments.join("/"),
-        ForgeKind::GitHub | ForgeKind::Gitea => segments[0].to_string(),
+        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly => segments[0].to_string(),
     };
 
     let web_base_url = format!("{scheme}://{hwp}");
@@ -304,6 +309,15 @@ mod tests {
         assert_eq!(r.forge, ForgeKind::Gitea);
         assert_eq!(r.api_base_url, "https://git.corp.internal/api/v1");
         assert!(!r.is_default_host);
+
+        let gitly = parse_repo_url(
+            "https://gitly.example.org/alice/demo",
+            &ClientOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(gitly.forge, ForgeKind::Gitly);
+        assert_eq!(gitly.api_base_url, "https://gitly.example.org/api/v1");
+        assert!(!gitly.is_default_host);
 
         let mock_opts = ClientOptions::default().with_base_url("http://127.0.0.1:9999");
         let r2 = parse_repo_url("https://github.com/a/b", &mock_opts).unwrap();

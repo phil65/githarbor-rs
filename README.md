@@ -1,8 +1,8 @@
 # `githarbor-rs`
 
-Unified async Rust client for **GitHub**, **GitLab**, and **Gitea / Forgejo / Codeberg**, with
-native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node** (`napi-rs`),
-plus a single-binary **CLI & MCP server**.
+Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
+**Gitly**, with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+(`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
 
@@ -49,14 +49,14 @@ plus a single-binary **CLI & MCP server**.
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.6" # optional features: "local", "schema"
+  githarbor = "0.6" # optional features: "gitly", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |

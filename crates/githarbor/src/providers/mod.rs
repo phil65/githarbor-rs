@@ -4,3 +4,5 @@ pub mod gitea;
 pub mod github;
 #[cfg(feature = "gitlab")]
 pub mod gitlab;
+#[cfg(feature = "gitly")]
+pub mod gitly;

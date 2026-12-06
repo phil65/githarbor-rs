@@ -17,7 +17,12 @@ pub mod url;
 pub mod workspace;
 
 use std::path::Path;
-#[cfg(any(feature = "github", feature = "gitlab", feature = "gitea"))]
+#[cfg(any(
+    feature = "github",
+    feature = "gitlab",
+    feature = "gitea",
+    feature = "gitly"
+))]
 use std::sync::Arc;
 
 pub use composite::{
@@ -140,6 +145,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::Gitly => {
+            #[cfg(feature = "gitly")]
+            {
+                let p = providers::gitly::GitlyRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitly"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitly provider (enable `gitly` feature)",
+                    forge: ForgeKind::Gitly,
+                })
+            }
+        }
     }
 }
 
@@ -187,6 +207,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "gitea provider (enable `gitea` feature)",
                     forge: ForgeKind::Gitea,
+                })
+            }
+        }
+        ForgeKind::Gitly => {
+            #[cfg(feature = "gitly")]
+            {
+                let p = providers::gitly::GitlyOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitly"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitly provider (enable `gitly` feature)",
+                    forge: ForgeKind::Gitly,
                 })
             }
         }
