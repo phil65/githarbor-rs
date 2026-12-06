@@ -1,8 +1,13 @@
-use githarbor::{CreatePrFromCurrentBranch, CreatePrFromLocalDiff, Workspace};
+use githarbor::{
+    CiTriageOpts, CreatePrFromCurrentBranch, CreatePrFromLocalDiff, PrContextOpts, Workspace,
+    WorkspaceBriefOpts,
+};
 use pyo3::prelude::*;
 
 use crate::error::err_to_py;
-use crate::model::{PyCommitStatus, PyPullRequest, PyWorkspaceStatus};
+use crate::model::{
+    PyCiTriage, PyCommitStatus, PyPrContext, PyPullRequest, PyWorkspaceBrief, PyWorkspaceStatus,
+};
 use crate::repository::PyRepository;
 
 #[pyclass(name = "Workspace")]
@@ -136,6 +141,96 @@ impl PyWorkspace {
             ws.create_pr_from_local_diff(&req)
                 .await
                 .map(PyPullRequest::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (*, include_diff = true, max_diff_bytes = None, unresolved_threads_only = true))]
+    fn current_pr_context<'py>(
+        &self,
+        py: Python<'py>,
+        include_diff: bool,
+        max_diff_bytes: Option<usize>,
+        unresolved_threads_only: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut opts = PrContextOpts {
+            include_diff,
+            unresolved_threads_only,
+            ..Default::default()
+        };
+        if let Some(max) = max_diff_bytes {
+            opts.max_diff_bytes = max;
+        }
+        let ws = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let ctx = ws.current_pr_context(&opts).await.map_err(err_to_py)?;
+            Ok(ctx.map(PyPrContext::from))
+        })
+    }
+
+    #[pyo3(signature = (*, run_id = None, branch = None, max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn ci_triage<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: Option<String>,
+        branch: Option<String>,
+        max_failed_jobs: Option<usize>,
+        max_log_bytes_per_job: Option<usize>,
+        max_log_lines_per_job: Option<usize>,
+        strip_ansi: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut opts = CiTriageOpts {
+            run_id,
+            branch,
+            strip_ansi,
+            ..Default::default()
+        };
+        if let Some(n) = max_failed_jobs {
+            opts.max_failed_jobs = n;
+        }
+        if let Some(b) = max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b;
+        }
+        if let Some(l) = max_log_lines_per_job {
+            opts.max_log_lines_per_job = l;
+        }
+        let ws = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            ws.ci_triage(&opts)
+                .await
+                .map(PyCiTriage::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (*, include_ci_triage = true, max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None))]
+    fn brief<'py>(
+        &self,
+        py: Python<'py>,
+        include_ci_triage: bool,
+        max_failed_jobs: Option<usize>,
+        max_log_bytes_per_job: Option<usize>,
+        max_log_lines_per_job: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut opts = WorkspaceBriefOpts {
+            include_ci_triage,
+            ..Default::default()
+        };
+        if let Some(n) = max_failed_jobs {
+            opts.max_failed_jobs = n;
+        }
+        if let Some(b) = max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b;
+        }
+        if let Some(l) = max_log_lines_per_job {
+            opts.max_log_lines_per_job = l;
+        }
+        let ws = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            ws.brief(&opts)
+                .await
+                .map(PyWorkspaceBrief::from)
                 .map_err(err_to_py)
         })
     }

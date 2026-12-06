@@ -1,13 +1,16 @@
 use githarbor::{CreateLabel, CreateMilestone};
 
-use crate::{Cli, Command, build_opts, mcp, open_repo, print_json};
+use crate::{Cli, Command, MetaCommand, build_opts, mcp, open_repo, print_json};
 
 pub(crate) async fn run_meta_and_server_commands(
     cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let as_json = cli.json;
-    match &cli.command {
-        Command::Labels { repo } => {
+    let Command::Meta(cmd) = &cli.command else {
+        return Ok(());
+    };
+    match cmd {
+        MetaCommand::Labels { repo } => {
             let r = open_repo(repo, cli).await?;
             let labels = r.list_labels().await?;
             if as_json {
@@ -18,7 +21,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 }
             }
         }
-        Command::CreateLabel {
+        MetaCommand::CreateLabel {
             name,
             color,
             description,
@@ -38,7 +41,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 println!("created label '{}' (#{})", lbl.name, lbl.color);
             }
         }
-        Command::DeleteLabel { name, repo } => {
+        MetaCommand::DeleteLabel { name, repo } => {
             let r = open_repo(repo, cli).await?;
             r.delete_label(name).await?;
             if as_json {
@@ -47,7 +50,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 println!("deleted label '{name}'");
             }
         }
-        Command::Milestones { repo, state } => {
+        MetaCommand::Milestones { repo, state } => {
             let r = open_repo(repo, cli).await?;
             let milestones = r.list_milestones(*state).await?;
             if as_json {
@@ -58,7 +61,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 }
             }
         }
-        Command::CreateMilestone {
+        MetaCommand::CreateMilestone {
             title,
             description,
             repo,
@@ -77,7 +80,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 println!("created milestone #{}: {}", m.number, m.title);
             }
         }
-        Command::Reactions { number, pr, repo } => {
+        MetaCommand::Reactions { number, pr, repo } => {
             let r = open_repo(repo, cli).await?;
             let reactions = if *pr {
                 r.list_pr_reactions(*number).await?
@@ -94,7 +97,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 }
             }
         }
-        Command::React {
+        MetaCommand::React {
             number,
             content,
             pr,
@@ -117,7 +120,7 @@ pub(crate) async fn run_meta_and_server_commands(
                 );
             }
         }
-        Command::Unreact {
+        MetaCommand::Unreact {
             number,
             reaction,
             pr,
@@ -140,10 +143,9 @@ pub(crate) async fn run_meta_and_server_commands(
                 println!("removed reaction '{reaction}' from #{number}");
             }
         }
-        Command::Mcp { repo } => {
+        MetaCommand::Mcp { repo } => {
             mcp::serve_stdio_with_opts(repo.clone(), build_opts(cli)).await?;
         }
-        _ => {}
     }
     Ok(())
 }

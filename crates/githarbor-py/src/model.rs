@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
 use githarbor::{
-    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
-    IssueState, Label, LanguageStats, LanguageUnit, Milestone, PullRequest, PullRequestState,
-    RateLimit, Reaction, Release, RepoInfo, ReviewThread, StatusCheck, Tag, User, Workflow,
-    WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind,
-    WorkspaceStatus,
+    Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitStats,
+    CommitStatus, CommitStatusState, CompareResult, DiffFile, FailedJobSummary, FileContent,
+    FileEntry, FileKind, Issue, IssueState, Label, LanguageStats, LanguageUnit, Milestone,
+    PrContext, PullRequest, PullRequestState, RateLimit, Reaction, Release, RepoInfo, ReviewThread,
+    StatusCheck, Tag, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
+    WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1162,9 +1162,115 @@ impl From<WorkflowArtifact> for PyWorkflowArtifact {
     }
 }
 
+#[pyclass(name = "PrContext", get_all)]
+#[derive(Clone)]
+pub struct PyPrContext {
+    pub pr: PyPullRequest,
+    pub status: Option<PyCommitStatus>,
+    pub files: Vec<PyDiffFile>,
+    pub review_threads: Vec<PyReviewThread>,
+    pub diff: Option<String>,
+    pub diff_truncated: bool,
+    pub diff_total_bytes: usize,
+    pub warnings: Vec<String>,
+}
+
+impl From<PrContext> for PyPrContext {
+    fn from(c: PrContext) -> Self {
+        Self {
+            pr: c.pr.into(),
+            status: c.status.map(Into::into),
+            files: c.files.into_iter().map(Into::into).collect(),
+            review_threads: c.review_threads.into_iter().map(Into::into).collect(),
+            diff: c.diff,
+            diff_truncated: c.diff_truncated,
+            diff_total_bytes: c.diff_total_bytes,
+            warnings: c.warnings,
+        }
+    }
+}
+
+#[pyclass(name = "FailedJobSummary", get_all)]
+#[derive(Clone)]
+pub struct PyFailedJobSummary {
+    pub job: PyWorkflowJob,
+    pub failed_steps: Vec<String>,
+    pub log_tail: Option<String>,
+    pub log_truncated: bool,
+    pub log_total_bytes: usize,
+}
+
+impl From<FailedJobSummary> for PyFailedJobSummary {
+    fn from(f: FailedJobSummary) -> Self {
+        Self {
+            job: f.job.into(),
+            failed_steps: f.failed_steps,
+            log_tail: f.log_tail,
+            log_truncated: f.log_truncated,
+            log_total_bytes: f.log_total_bytes,
+        }
+    }
+}
+
+#[pyclass(name = "CiTriage", get_all)]
+#[derive(Clone)]
+pub struct PyCiTriage {
+    pub run: Option<PyWorkflowRun>,
+    pub total_jobs: usize,
+    pub failed_job_count: usize,
+    pub failed_jobs: Vec<PyFailedJobSummary>,
+    pub skipped_failed_jobs: usize,
+    pub warnings: Vec<String>,
+}
+
+impl From<CiTriage> for PyCiTriage {
+    fn from(t: CiTriage) -> Self {
+        Self {
+            run: t.run.map(Into::into),
+            total_jobs: t.total_jobs,
+            failed_job_count: t.failed_job_count,
+            failed_jobs: t.failed_jobs.into_iter().map(Into::into).collect(),
+            skipped_failed_jobs: t.skipped_failed_jobs,
+            warnings: t.warnings,
+        }
+    }
+}
+
+#[pyclass(name = "WorkspaceBrief", get_all)]
+#[derive(Clone)]
+pub struct PyWorkspaceBrief {
+    pub status: PyWorkspaceStatus,
+    pub pr: Option<PyPullRequest>,
+    pub commit_status: Option<PyCommitStatus>,
+    pub unresolved_review_threads: Vec<PyReviewThread>,
+    pub ci_triage: Option<PyCiTriage>,
+    pub warnings: Vec<String>,
+}
+
+impl From<WorkspaceBrief> for PyWorkspaceBrief {
+    fn from(b: WorkspaceBrief) -> Self {
+        Self {
+            status: b.status.into(),
+            pr: b.pr.map(Into::into),
+            commit_status: b.commit_status.map(Into::into),
+            unresolved_review_threads: b
+                .unresolved_review_threads
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            ci_triage: b.ci_triage.map(Into::into),
+            warnings: b.warnings,
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
+    m.add_class::<PyPrContext>()?;
+    m.add_class::<PyFailedJobSummary>()?;
+    m.add_class::<PyCiTriage>()?;
+    m.add_class::<PyWorkspaceBrief>()?;
     m.add_class::<PyRepoInfo>()?;
     m.add_class::<PyUser>()?;
     m.add_class::<PyLabel>()?;

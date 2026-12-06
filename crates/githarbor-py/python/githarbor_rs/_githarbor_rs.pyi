@@ -610,6 +610,57 @@ class Repository:
     async def request_json(
         self, method: str, path: str, *, body_json: str | None = None
     ) -> Any: ...
+    async def pr_context(
+        self,
+        number: int,
+        *,
+        include_diff: bool = True,
+        max_diff_bytes: int | None = None,
+        unresolved_threads_only: bool = True,
+    ) -> PrContext: ...
+    async def ci_triage(
+        self,
+        *,
+        run_id: str | None = None,
+        branch: str | None = None,
+        max_failed_jobs: int | None = None,
+        max_log_bytes_per_job: int | None = None,
+        max_log_lines_per_job: int | None = None,
+        strip_ansi: bool = True,
+    ) -> CiTriage: ...
+
+class PrContext:
+    pr: PullRequest
+    status: CommitStatus | None
+    files: list[DiffFile]
+    review_threads: list[ReviewThread]
+    diff: str | None
+    diff_truncated: bool
+    diff_total_bytes: int
+    warnings: list[str]
+
+class FailedJobSummary:
+    job: WorkflowJob
+    failed_steps: list[str]
+    log_tail: str | None
+    log_truncated: bool
+    log_total_bytes: int
+
+class CiTriage:
+    run: WorkflowRun | None
+    total_jobs: int
+    failed_job_count: int
+    failed_jobs: list[FailedJobSummary]
+    skipped_failed_jobs: int
+    warnings: list[str]
+
+class WorkspaceBrief:
+    status: WorkspaceStatus
+    pr: PullRequest | None
+    commit_status: CommitStatus | None
+    unresolved_review_threads: list[ReviewThread]
+    ci_triage: CiTriage | None
+    warnings: list[str]
 
 class Owner:
     @property
@@ -706,6 +757,31 @@ class Workspace:
         draft: bool = False,
         include_untracked: bool = False,
     ) -> PullRequest: ...
+    async def current_pr_context(
+        self,
+        *,
+        include_diff: bool = True,
+        max_diff_bytes: int | None = None,
+        unresolved_threads_only: bool = True,
+    ) -> PrContext | None: ...
+    async def ci_triage(
+        self,
+        *,
+        run_id: str | None = None,
+        branch: str | None = None,
+        max_failed_jobs: int | None = None,
+        max_log_bytes_per_job: int | None = None,
+        max_log_lines_per_job: int | None = None,
+        strip_ansi: bool = True,
+    ) -> CiTriage: ...
+    async def brief(
+        self,
+        *,
+        include_ci_triage: bool = True,
+        max_failed_jobs: int | None = None,
+        max_log_bytes_per_job: int | None = None,
+        max_log_lines_per_job: int | None = None,
+    ) -> WorkspaceBrief: ...
 
 def open_workspace(
     path: str = ".",

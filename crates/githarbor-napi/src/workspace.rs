@@ -196,6 +196,79 @@ impl JsWorkspace {
             .map(Into::into)
             .map_err(to_napi_err)
     }
+
+    #[napi]
+    pub async fn current_pr_context(
+        &self,
+        options: Option<JsPrContextOptions>,
+    ) -> napi::Result<Option<JsPrContext>> {
+        let o = options.unwrap_or_default();
+        let mut opts = PrContextOpts {
+            include_diff: o.include_diff.unwrap_or(true),
+            unresolved_threads_only: o.unresolved_threads_only.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(max) = o.max_diff_bytes {
+            opts.max_diff_bytes = max as usize;
+        }
+        let ctx = self
+            .inner
+            .current_pr_context(&opts)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(ctx.map(Into::into))
+    }
+
+    #[napi]
+    pub async fn ci_triage(&self, options: Option<JsCiTriageOptions>) -> napi::Result<JsCiTriage> {
+        let o = options.unwrap_or_default();
+        let mut opts = CiTriageOpts {
+            run_id: o.run_id,
+            branch: o.branch,
+            strip_ansi: o.strip_ansi.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(n) = o.max_failed_jobs {
+            opts.max_failed_jobs = n as usize;
+        }
+        if let Some(b) = o.max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b as usize;
+        }
+        if let Some(l) = o.max_log_lines_per_job {
+            opts.max_log_lines_per_job = l as usize;
+        }
+        self.inner
+            .ci_triage(&opts)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn brief(
+        &self,
+        options: Option<JsWorkspaceBriefOptions>,
+    ) -> napi::Result<JsWorkspaceBrief> {
+        let o = options.unwrap_or_default();
+        let mut opts = WorkspaceBriefOpts {
+            include_ci_triage: o.include_ci_triage.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(n) = o.max_failed_jobs {
+            opts.max_failed_jobs = n as usize;
+        }
+        if let Some(b) = o.max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b as usize;
+        }
+        if let Some(l) = o.max_log_lines_per_job {
+            opts.max_log_lines_per_job = l as usize;
+        }
+        self.inner
+            .brief(&opts)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
 }
 
 impl JsWorkspace {

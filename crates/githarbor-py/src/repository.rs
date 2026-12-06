@@ -2,22 +2,24 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use githarbor::{
-    ContributorSort, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
+    CiTriageOpts, ContributorSort, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
     DispatchWorkflow, DownloadOpts, GetLatestReleaseOpts, IssueState, IssueStateFilter,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Owner, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest, UploadReleaseAsset,
+    Owner, PrContextOpts, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset,
 };
 use pyo3::prelude::*;
 
 use crate::error::err_to_py;
 use crate::model::{
-    PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
-    PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel, PyLanguageStats,
-    PyMilestone, PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyReviewThread,
-    PyTag, PyUser, PyWorkflow, PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
+    PyAsset, PyBranch, PyCapabilities, PyCiTriage, PyCodeSearchResult, PyComment, PyCommit,
+    PyCommitStatus, PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel,
+    PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction, PyRelease,
+    PyRepoInfo, PyReviewThread, PyTag, PyUser, PyWorkflow, PyWorkflowArtifact, PyWorkflowJob,
+    PyWorkflowRun, json_to_py,
 };
 
 #[pyclass(name = "Repository")]
@@ -1379,6 +1381,68 @@ impl PyRepository {
                 .await
                 .map_err(err_to_py)?;
             Python::attach(|py| Ok(json_to_py(py, &val)?.unbind()))
+        })
+    }
+
+    #[pyo3(signature = (number, *, include_diff = true, max_diff_bytes = None, unresolved_threads_only = true))]
+    fn pr_context<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        include_diff: bool,
+        max_diff_bytes: Option<usize>,
+        unresolved_threads_only: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut opts = PrContextOpts {
+            include_diff,
+            unresolved_threads_only,
+            ..Default::default()
+        };
+        if let Some(max) = max_diff_bytes {
+            opts.max_diff_bytes = max;
+        }
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.pr_context(number, &opts)
+                .await
+                .map(PyPrContext::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (*, run_id = None, branch = None, max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
+    #[allow(clippy::too_many_arguments)]
+    fn ci_triage<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: Option<String>,
+        branch: Option<String>,
+        max_failed_jobs: Option<usize>,
+        max_log_bytes_per_job: Option<usize>,
+        max_log_lines_per_job: Option<usize>,
+        strip_ansi: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mut opts = CiTriageOpts {
+            run_id,
+            branch,
+            strip_ansi,
+            ..Default::default()
+        };
+        if let Some(n) = max_failed_jobs {
+            opts.max_failed_jobs = n;
+        }
+        if let Some(b) = max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b;
+        }
+        if let Some(l) = max_log_lines_per_job {
+            opts.max_log_lines_per_job = l;
+        }
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.ci_triage(&opts)
+                .await
+                .map(PyCiTriage::from)
+                .map_err(err_to_py)
         })
     }
 }

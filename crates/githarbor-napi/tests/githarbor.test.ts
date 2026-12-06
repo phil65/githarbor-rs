@@ -45,7 +45,11 @@ beforeAll(() => {
           statuses: [{ context: "ci/bun", state: "success", description: "green" }],
         });
       }
-      if (url.pathname === "/repos/phil65/githarbor/pulls/7") {
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/pulls/7" &&
+        req.headers.get("accept") === "application/vnd.github.v3.diff"
+      ) {
         return new Response("--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n");
       }
       if (url.pathname === "/search/issues") {
@@ -87,6 +91,26 @@ beforeAll(() => {
             { status: 201 },
           ),
         );
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/pulls/7" &&
+        req.headers.get("accept") !== "application/vnd.github.v3.diff"
+      ) {
+        return Response.json({
+          number: 7,
+          title: "Composite PR",
+          body: "Details",
+          state: "open",
+          draft: false,
+          head: { ref: "main" },
+          base: { ref: "main" },
+        });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/pulls/7/files") {
+        return Response.json([
+          { filename: "src/index.ts", status: "modified", additions: 4, deletions: 1 },
+        ]);
       }
       if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/actions/runs") {
         return Response.json({
@@ -596,6 +620,19 @@ describe("githarbor-napi", () => {
     const reply = await repo.replyPrReviewThread(7, "PRRT_1", "Fixed!");
     expect(reply.id).toBe("701");
     await repo.resolvePrReviewThread(7, "PRRT_1", true);
+
+    const triage = await repo.ciTriage({ branch: "main" });
+    expect(triage.totalJobs).toBe(1);
+    expect(triage.failedJobCount).toBe(1);
+    expect(triage.failedJobs[0]!.failedSteps).toEqual(["bun test"]);
+    expect(triage.failedJobs[0]!.logTail).toContain("FAIL test/foo.test.ts");
+
+    const prCtx = await repo.prContext(7, { maxDiffBytes: 4096 });
+    expect(prCtx.pr.number).toBe(7);
+    expect(prCtx.files.length).toBe(1);
+    expect(prCtx.reviewThreads.length).toBe(1);
+    expect(prCtx.reviewThreads[0]!.id).toBe("PRRT_1");
+    expect(prCtx.diff).toContain("+b");
   });
 
   test("resolves local .git/config remote", () => {

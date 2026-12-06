@@ -402,3 +402,47 @@ pub struct DownloadArtifactParam {
     /// Local file path where the downloaded archive will be saved.
     pub destination: String,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetPrContextParam {
+    pub repo: Option<String>,
+    /// Pull / merge request number.
+    pub number: u64,
+    /// Include unified diff (default: true).
+    pub include_diff: Option<bool>,
+    /// Maximum UTF-8 bytes of unified diff to return (default: 65536).
+    pub max_diff_bytes: Option<usize>,
+    /// Return only unresolved review threads (default: true).
+    pub unresolved_threads_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TriageCiParam {
+    pub repo: Option<String>,
+    /// Workflow / pipeline run ID; omit to triage the latest run.
+    pub run_id: Option<String>,
+    /// Optional branch filter when `run_id` is omitted.
+    pub branch: Option<String>,
+    /// Maximum failing jobs whose logs are fetched (default: 5).
+    pub max_failed_jobs: Option<usize>,
+    /// Maximum trailing bytes kept per failing job log (default: 16384).
+    pub max_log_bytes_per_job: Option<usize>,
+    /// Maximum trailing lines kept per failing job log (default: 200).
+    pub max_log_lines_per_job: Option<usize>,
+    /// Strip ANSI escape codes from log tails (default: true).
+    pub strip_ansi: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WorkspaceBriefParam {
+    /// Local checkout path (defaults to ".").
+    pub path: Option<String>,
+    /// Optional Git remote name (defaults to "origin").
+    pub remote: Option<String>,
+    /// Automatically include failing CI job triage when CI is red (default: true).
+    pub include_ci_triage: Option<bool>,
+    /// Maximum failing jobs to fetch logs for (default: 3).
+    pub max_failed_jobs: Option<usize>,
+    /// Maximum trailing bytes kept per failing job log (default: 8192).
+    pub max_log_bytes_per_job: Option<usize>,
+}

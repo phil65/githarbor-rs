@@ -1104,6 +1104,53 @@ impl JsRepository {
             .await
             .map_err(to_napi_err)
     }
+
+    #[napi]
+    pub async fn pr_context(
+        &self,
+        number: u32,
+        options: Option<JsPrContextOptions>,
+    ) -> napi::Result<JsPrContext> {
+        let o = options.unwrap_or_default();
+        let mut opts = PrContextOpts {
+            include_diff: o.include_diff.unwrap_or(true),
+            unresolved_threads_only: o.unresolved_threads_only.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(max) = o.max_diff_bytes {
+            opts.max_diff_bytes = max as usize;
+        }
+        self.inner
+            .pr_context(u64::from(number), &opts)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn ci_triage(&self, options: Option<JsCiTriageOptions>) -> napi::Result<JsCiTriage> {
+        let o = options.unwrap_or_default();
+        let mut opts = CiTriageOpts {
+            run_id: o.run_id,
+            branch: o.branch,
+            strip_ansi: o.strip_ansi.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(n) = o.max_failed_jobs {
+            opts.max_failed_jobs = n as usize;
+        }
+        if let Some(b) = o.max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b as usize;
+        }
+        if let Some(l) = o.max_log_lines_per_job {
+            opts.max_log_lines_per_job = l as usize;
+        }
+        self.inner
+            .ci_triage(&opts)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
 }
 
 #[napi(js_name = "Owner")]

@@ -1,5 +1,6 @@
 //! Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories.
 
+pub mod composite;
 pub mod credentials;
 #[cfg(feature = "diff")]
 pub mod diff;
@@ -19,6 +20,10 @@ use std::path::Path;
 #[cfg(any(feature = "github", feature = "gitlab", feature = "gitea"))]
 use std::sync::Arc;
 
+pub use composite::{
+    CiTriage, CiTriageOpts, FailedJobSummary, PrContext, PrContextOpts, WorkspaceBrief,
+    WorkspaceBriefOpts, strip_ansi_codes, tail_log, truncate_utf8_prefix,
+};
 pub use credentials::discover_cli_token;
 pub use error::{Error, Result};
 pub use local::resolve_local_remote;

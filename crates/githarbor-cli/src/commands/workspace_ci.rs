@@ -7,15 +7,19 @@ use githarbor::{
 };
 
 use crate::{
-    Cli, Command, build_opts, is_failed_run, is_terminal_run_status, open_repo, print_json,
+    Cli, Command, WorkspaceCiCommand, build_opts, is_failed_run, is_terminal_run_status, open_repo,
+    print_json,
 };
 
 pub(crate) async fn run_workspace_and_ci_commands(
     cli: &Cli,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let as_json = cli.json;
-    match &cli.command {
-        Command::WatchRun {
+    let Command::WorkspaceCi(cmd) = &cli.command else {
+        return Ok(false);
+    };
+    match cmd {
+        WorkspaceCiCommand::WatchRun {
             run_id,
             interval,
             timeout,
@@ -93,7 +97,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 .into());
             }
         }
-        Command::MergePr {
+        WorkspaceCiCommand::MergePr {
             number,
             repo,
             method,
@@ -116,7 +120,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 println!("merged #{number}");
             }
         }
-        Command::Api {
+        WorkspaceCiCommand::Api {
             path,
             repo,
             method,
@@ -132,7 +136,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 .await?;
             print_json(&resp)?;
         }
-        Command::WsStatus { path, remote } => {
+        WorkspaceCiCommand::WsStatus { path, remote } => {
             let ws = open_workspace_auto(path, remote.as_deref(), build_opts(cli)).await?;
             let st = ws.status()?;
             if as_json {
@@ -152,7 +156,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 }
             }
         }
-        Command::WsDiff {
+        WorkspaceCiCommand::WsDiff {
             path,
             base,
             untracked,
@@ -166,7 +170,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 print!("{diff}");
             }
         }
-        Command::CurrentPr { path, remote } => {
+        WorkspaceCiCommand::CurrentPr { path, remote } => {
             let ws = open_workspace_auto(path, remote.as_deref(), build_opts(cli)).await?;
             let pr = ws.current_pr().await?;
             if as_json {
@@ -184,7 +188,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 println!("no open pull request for current branch");
             }
         }
-        Command::PrFromLocal {
+        WorkspaceCiCommand::PrFromLocal {
             title,
             body,
             path,
@@ -216,7 +220,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 );
             }
         }
-        Command::WorkflowRuns {
+        WorkspaceCiCommand::WorkflowRuns {
             repo,
             workflow,
             branch,
@@ -247,7 +251,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 }
             }
         }
-        Command::WorkflowJobs { run_id, repo } => {
+        WorkspaceCiCommand::WorkflowJobs { run_id, repo } => {
             let r = open_repo(repo, cli).await?;
             let jobs = r.list_workflow_jobs(run_id).await?;
             if as_json {
@@ -264,7 +268,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 }
             }
         }
-        Command::JobLogs { job_id, repo } => {
+        WorkspaceCiCommand::JobLogs { job_id, repo } => {
             let r = open_repo(repo, cli).await?;
             let logs = r.get_job_logs(job_id).await?;
             if as_json {
@@ -273,7 +277,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 print!("{logs}");
             }
         }
-        Command::DispatchWorkflow {
+        WorkspaceCiCommand::DispatchWorkflow {
             workflow_id,
             git_ref,
             repo,
@@ -303,7 +307,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 println!("dispatched workflow '{workflow_id}' on '{git_ref}'");
             }
         }
-        Command::RerunWorkflow {
+        WorkspaceCiCommand::RerunWorkflow {
             run_id,
             repo,
             failed_only,
@@ -320,7 +324,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 println!("triggered rerun for run {run_id}");
             }
         }
-        Command::CancelWorkflow { run_id, repo } => {
+        WorkspaceCiCommand::CancelWorkflow { run_id, repo } => {
             let r = open_repo(repo, cli).await?;
             r.cancel_workflow_run(run_id).await?;
             if as_json {
@@ -329,7 +333,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 println!("canceled run {run_id}");
             }
         }
-        Command::WorkflowArtifacts { run_id, repo } => {
+        WorkspaceCiCommand::WorkflowArtifacts { run_id, repo } => {
             let r = open_repo(repo, cli).await?;
             let artifacts = r.list_workflow_artifacts(run_id).await?;
             if as_json {
@@ -345,7 +349,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 }
             }
         }
-        Command::DownloadArtifact {
+        WorkspaceCiCommand::DownloadArtifact {
             artifact_id,
             dest,
             repo,

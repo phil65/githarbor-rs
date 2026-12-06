@@ -4,7 +4,7 @@ use githarbor::*;
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
-use crate::dt_opt;
+use crate::{JsWorkspaceStatus, dt_opt};
 
 #[napi(object)]
 pub struct JsCapabilities {
@@ -1023,6 +1023,132 @@ impl From<WorkflowArtifact> for JsWorkflowArtifact {
             download_url: a.download_url,
             created_at: dt_opt(a.created_at),
             expires_at: dt_opt(a.expires_at),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsPrContextOptions {
+    pub include_diff: Option<bool>,
+    pub max_diff_bytes: Option<u32>,
+    pub unresolved_threads_only: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsPrContext {
+    pub pr: JsPullRequest,
+    pub status: Option<JsCommitStatus>,
+    pub files: Vec<JsDiffFile>,
+    pub review_threads: Vec<JsReviewThread>,
+    pub diff: Option<String>,
+    pub diff_truncated: bool,
+    pub diff_total_bytes: f64,
+    pub warnings: Vec<String>,
+}
+
+impl From<PrContext> for JsPrContext {
+    fn from(c: PrContext) -> Self {
+        Self {
+            pr: c.pr.into(),
+            status: c.status.map(Into::into),
+            files: c.files.into_iter().map(Into::into).collect(),
+            review_threads: c.review_threads.into_iter().map(Into::into).collect(),
+            diff: c.diff,
+            diff_truncated: c.diff_truncated,
+            diff_total_bytes: c.diff_total_bytes as f64,
+            warnings: c.warnings,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsCiTriageOptions {
+    pub run_id: Option<String>,
+    pub branch: Option<String>,
+    pub max_failed_jobs: Option<u32>,
+    pub max_log_bytes_per_job: Option<u32>,
+    pub max_log_lines_per_job: Option<u32>,
+    pub strip_ansi: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsFailedJobSummary {
+    pub job: JsWorkflowJob,
+    pub failed_steps: Vec<String>,
+    pub log_tail: Option<String>,
+    pub log_truncated: bool,
+    pub log_total_bytes: f64,
+}
+
+impl From<FailedJobSummary> for JsFailedJobSummary {
+    fn from(f: FailedJobSummary) -> Self {
+        Self {
+            job: f.job.into(),
+            failed_steps: f.failed_steps,
+            log_tail: f.log_tail,
+            log_truncated: f.log_truncated,
+            log_total_bytes: f.log_total_bytes as f64,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCiTriage {
+    pub run: Option<JsWorkflowRun>,
+    pub total_jobs: u32,
+    pub failed_job_count: u32,
+    pub failed_jobs: Vec<JsFailedJobSummary>,
+    pub skipped_failed_jobs: u32,
+    pub warnings: Vec<String>,
+}
+
+impl From<CiTriage> for JsCiTriage {
+    fn from(t: CiTriage) -> Self {
+        Self {
+            run: t.run.map(Into::into),
+            total_jobs: t.total_jobs as u32,
+            failed_job_count: t.failed_job_count as u32,
+            failed_jobs: t.failed_jobs.into_iter().map(Into::into).collect(),
+            skipped_failed_jobs: t.skipped_failed_jobs as u32,
+            warnings: t.warnings,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsWorkspaceBriefOptions {
+    pub include_ci_triage: Option<bool>,
+    pub max_failed_jobs: Option<u32>,
+    pub max_log_bytes_per_job: Option<u32>,
+    pub max_log_lines_per_job: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsWorkspaceBrief {
+    pub status: JsWorkspaceStatus,
+    pub pr: Option<JsPullRequest>,
+    pub commit_status: Option<JsCommitStatus>,
+    pub unresolved_review_threads: Vec<JsReviewThread>,
+    pub ci_triage: Option<JsCiTriage>,
+    pub warnings: Vec<String>,
+}
+
+impl From<WorkspaceBrief> for JsWorkspaceBrief {
+    fn from(b: WorkspaceBrief) -> Self {
+        Self {
+            status: b.status.into(),
+            pr: b.pr.map(Into::into),
+            commit_status: b.commit_status.map(Into::into),
+            unresolved_review_threads: b
+                .unresolved_review_threads
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            ci_triage: b.ci_triage.map(Into::into),
+            warnings: b.warnings,
         }
     }
 }

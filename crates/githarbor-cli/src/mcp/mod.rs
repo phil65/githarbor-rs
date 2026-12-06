@@ -8,12 +8,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use githarbor::{
-    ClientOptions, CreateIssue, CreateLabel, CreateMilestone, CreatePrFromLocalDiff,
+    CiTriageOpts, ClientOptions, CreateIssue, CreateLabel, CreateMilestone, CreatePrFromLocalDiff,
     CreatePullRequest, CreateRelease, DispatchWorkflow, ForgeKind, GetLatestReleaseOpts,
     IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchIssuesOpts,
-    SubmitReview, UpdateIssue, Workspace, open_auto, open_workspace_auto,
+    PrContextOpts, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts,
+    SearchIssuesOpts, SubmitReview, UpdateIssue, Workspace, WorkspaceBriefOpts, open_auto,
+    open_workspace_auto,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
@@ -1170,6 +1171,77 @@ impl GitHarborMcp {
             .await
             .map_err(map_err)?;
         to_json_text(&pr)
+    }
+
+    /// Gather complete, token-budgeted PR context in one call: metadata, combined CI/Check Runs
+    /// status, changed files, unresolved review threads, and size-capped unified diff.
+    #[tool]
+    pub async fn get_pr_context(
+        &self,
+        Parameters(p): Parameters<GetPrContextParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let mut opts = PrContextOpts {
+            include_diff: p.include_diff.unwrap_or(true),
+            unresolved_threads_only: p.unresolved_threads_only.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(max) = p.max_diff_bytes {
+            opts.max_diff_bytes = max;
+        }
+        let ctx = repo.pr_context(p.number, &opts).await.map_err(map_err)?;
+        to_json_text(&ctx)
+    }
+
+    /// Triage a CI workflow / pipeline run in one call: finds failing jobs, extracts failed step
+    /// names, and fetches ANSI-stripped, tail-truncated failure logs concurrently.
+    #[tool]
+    pub async fn triage_ci(
+        &self,
+        Parameters(p): Parameters<TriageCiParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let mut opts = CiTriageOpts {
+            run_id: p.run_id,
+            branch: p.branch,
+            strip_ansi: p.strip_ansi.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(n) = p.max_failed_jobs {
+            opts.max_failed_jobs = n;
+        }
+        if let Some(b) = p.max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b;
+        }
+        if let Some(l) = p.max_log_lines_per_job {
+            opts.max_log_lines_per_job = l;
+        }
+        let triage = repo.ci_triage(&opts).await.map_err(map_err)?;
+        to_json_text(&triage)
+    }
+
+    /// Single-call workspace orientation: local git status, open PR for the current branch,
+    /// combined CI status, unresolved review threads, and failing CI triage when CI is red.
+    #[tool]
+    pub async fn get_workspace_brief(
+        &self,
+        Parameters(p): Parameters<WorkspaceBriefParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let mut opts = WorkspaceBriefOpts {
+            include_ci_triage: p.include_ci_triage.unwrap_or(true),
+            ..Default::default()
+        };
+        if let Some(n) = p.max_failed_jobs {
+            opts.max_failed_jobs = n;
+        }
+        if let Some(b) = p.max_log_bytes_per_job {
+            opts.max_log_bytes_per_job = b;
+        }
+        let brief = ws.brief(&opts).await.map_err(map_err)?;
+        to_json_text(&brief)
     }
 }
 

@@ -1,0 +1,1042 @@
+//! High-level, token-budgeted composite views built on top of core forge primitives.
+//!
+//! Designed for coding agents and terminal workflows that otherwise pay an N+1 round-trip tax
+//! calling 5–7 individual endpoints just to orient on a PR, triage a failing CI run, or inspect a
+//! local workspace. All sub-requests execute concurrently over the shared HTTP connection pool and
+//! ETag cache, and optional forge capabilities degrade gracefully into `warnings`.
+
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+#[cfg(feature = "local")]
+use crate::error::Error;
+use crate::error::Result;
+#[cfg(any(feature = "local", test))]
+use crate::model::CommitStatusState;
+use crate::model::{
+    CommitStatus, DiffFile, ListWorkflowRunsOpts, PullRequest, ReviewThread, WorkflowJob,
+    WorkflowRun, WorkspaceStatus,
+};
+use crate::repository::Repository;
+#[cfg(feature = "local")]
+use crate::workspace::Workspace;
+
+/// Default unified-diff byte budget for [`PrContext`] (64 KiB).
+pub const DEFAULT_PR_DIFF_BYTES: usize = 64 * 1024;
+/// Default maximum failing jobs whose logs are fetched during [`CiTriage`].
+pub const DEFAULT_MAX_FAILED_JOBS: usize = 5;
+/// Default per-job log tail byte budget for [`CiTriage`] (16 KiB).
+pub const DEFAULT_LOG_BYTES_PER_JOB: usize = 16 * 1024;
+/// Default per-job log tail line budget for [`CiTriage`].
+pub const DEFAULT_LOG_LINES_PER_JOB: usize = 200;
+
+/// Options for [`Repository::pr_context`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrContextOpts {
+    /// Include the unified PR diff (default: `true`).
+    pub include_diff: bool,
+    /// Maximum UTF-8 bytes of unified diff to return (default: 64 KiB).
+    pub max_diff_bytes: usize,
+    /// Filter review threads to unresolved threads only (default: `true`).
+    pub unresolved_threads_only: bool,
+}
+
+impl Default for PrContextOpts {
+    fn default() -> Self {
+        Self {
+            include_diff: true,
+            max_diff_bytes: DEFAULT_PR_DIFF_BYTES,
+            unresolved_threads_only: true,
+        }
+    }
+}
+
+/// Complete, token-budgeted context snapshot for a pull / merge request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrContext {
+    pub pr: PullRequest,
+    pub status: Option<CommitStatus>,
+    pub files: Vec<DiffFile>,
+    pub review_threads: Vec<ReviewThread>,
+    pub diff: Option<String>,
+    pub diff_truncated: bool,
+    pub diff_total_bytes: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Options for [`Repository::ci_triage`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CiTriageOpts {
+    /// Explicit workflow / pipeline run ID; if `None`, picks the latest run (optionally filtered by `branch`).
+    pub run_id: Option<String>,
+    /// Branch filter used when `run_id` is `None`.
+    pub branch: Option<String>,
+    /// Maximum number of failing jobs whose logs are fetched concurrently (default: `5`).
+    pub max_failed_jobs: usize,
+    /// Maximum bytes kept from the tail of each failing job's log (default: 16 KiB).
+    pub max_log_bytes_per_job: usize,
+    /// Maximum lines kept from the tail of each failing job's log (default: `200`).
+    pub max_log_lines_per_job: usize,
+    /// Strip ANSI escape codes from log tails (default: `true`).
+    pub strip_ansi: bool,
+}
+
+impl Default for CiTriageOpts {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            branch: None,
+            max_failed_jobs: DEFAULT_MAX_FAILED_JOBS,
+            max_log_bytes_per_job: DEFAULT_LOG_BYTES_PER_JOB,
+            max_log_lines_per_job: DEFAULT_LOG_LINES_PER_JOB,
+            strip_ansi: true,
+        }
+    }
+}
+
+/// Failing CI job paired with its failed step names and trimmed log tail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FailedJobSummary {
+    pub job: WorkflowJob,
+    pub failed_steps: Vec<String>,
+    pub log_tail: Option<String>,
+    pub log_truncated: bool,
+    pub log_total_bytes: usize,
+}
+
+/// Compact CI failure triage report for a workflow / pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CiTriage {
+    pub run: Option<WorkflowRun>,
+    pub total_jobs: usize,
+    pub failed_job_count: usize,
+    pub failed_jobs: Vec<FailedJobSummary>,
+    pub skipped_failed_jobs: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Options for [`Workspace::brief`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkspaceBriefOpts {
+    /// Automatically run compact CI triage when CI is failing on the current branch/PR (default: `true`).
+    pub include_ci_triage: bool,
+    /// Maximum failing jobs to fetch logs for if CI is failing (default: `3`).
+    pub max_failed_jobs: usize,
+    /// Maximum bytes kept per failing job log (default: 8 KiB).
+    pub max_log_bytes_per_job: usize,
+    /// Maximum lines kept per failing job log (default: `120`).
+    pub max_log_lines_per_job: usize,
+}
+
+impl Default for WorkspaceBriefOpts {
+    fn default() -> Self {
+        Self {
+            include_ci_triage: true,
+            max_failed_jobs: 3,
+            max_log_bytes_per_job: 8 * 1024,
+            max_log_lines_per_job: 120,
+        }
+    }
+}
+
+/// Single-call orientation snapshot joining local `gix` workspace state with remote PR, CI, and
+/// review feedback.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkspaceBrief {
+    pub status: WorkspaceStatus,
+    pub pr: Option<PullRequest>,
+    pub commit_status: Option<CommitStatus>,
+    pub unresolved_review_threads: Vec<ReviewThread>,
+    pub ci_triage: Option<CiTriage>,
+    pub warnings: Vec<String>,
+}
+
+/// Strip ANSI CSI (`\x1b[...`), OSC (`\x1b]...`), and two-byte escape sequences, and normalize
+/// CRLF line endings to LF.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                // CSI sequence: ESC [ ... <0x40..=0x7E>
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // OSC sequence: ESC ] ... (BEL | ESC \)
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                // Other 2-byte ESC sequence (e.g. ESC ( B)
+                b'(' | b')' | b'*' | b'+' if i + 2 < bytes.len() => {
+                    i += 3;
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // Decode next UTF-8 character safely and normalize \r\n -> \n.
+        let ch = input[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+        if ch == '\r' && bytes.get(i) == Some(&b'\n') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Keep the trailing lines/bytes of a log (where build and test errors live), snapped to valid
+/// UTF-8 and line boundaries.
+pub fn tail_log(
+    raw: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    strip_ansi: bool,
+) -> (String, bool, usize) {
+    let total_bytes = raw.len();
+    let cleaned_owned;
+    let text: &str = if strip_ansi {
+        cleaned_owned = strip_ansi_codes(raw);
+        &cleaned_owned
+    } else {
+        raw
+    };
+
+    if max_lines == 0 || max_bytes == 0 {
+        return (String::new(), !text.is_empty(), total_bytes);
+    }
+
+    let mut truncated = false;
+
+    // 1. Line cap from the end.
+    let mut start = 0usize;
+    let line_count = text.lines().count();
+    if line_count > max_lines {
+        truncated = true;
+        let skip = line_count - max_lines;
+        let mut seen = 0usize;
+        for (idx, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                seen += 1;
+                if seen == skip {
+                    start = idx + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut slice = &text[start..];
+
+    // 2. Byte cap from the end, snapped to UTF-8 char boundary + next line start when possible.
+    if slice.len() > max_bytes {
+        truncated = true;
+        let mut byte_start = slice.len() - max_bytes;
+        while byte_start < slice.len() && !slice.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        let candidate = &slice[byte_start..];
+        if let Some(nl) = candidate.find('\n')
+            && nl + 1 < candidate.len()
+        {
+            slice = &candidate[nl + 1..];
+        } else {
+            slice = candidate;
+        }
+    }
+
+    (slice.to_string(), truncated, total_bytes)
+}
+
+/// Truncate a UTF-8 string prefix to at most `max_bytes`, preferring a clean newline boundary.
+pub fn truncate_utf8_prefix(raw: &str, max_bytes: usize) -> (String, bool, usize) {
+    let total_bytes = raw.len();
+    if total_bytes <= max_bytes {
+        return (raw.to_string(), false, total_bytes);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &raw[..end];
+    let snapped = match prefix.rfind('\n') {
+        Some(nl) if nl > 0 => &prefix[..=nl],
+        _ => prefix,
+    };
+    (snapped.to_string(), true, total_bytes)
+}
+
+fn is_failed_outcome(status: &str, conclusion: Option<&str>) -> bool {
+    let failed_word = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "failure" | "failed" | "timed_out" | "cancelled" | "canceled" | "action_required"
+        )
+    };
+    failed_word(status) || conclusion.is_some_and(failed_word)
+}
+
+impl Repository {
+    /// Gather PR metadata, combined commit/check status, changed files, review threads, and a
+    /// size-bounded unified diff in a single concurrent fan-out.
+    ///
+    /// Optional sub-queries that are unsupported by the forge or fail transiently degrade into
+    /// entries in [`PrContext::warnings`] instead of aborting the call.
+    pub async fn pr_context(&self, number: u64, opts: &PrContextOpts) -> Result<PrContext> {
+        let pr = self.get_pull_request(number).await?;
+        let status_ref = pr.source_branch.clone();
+
+        let status_fut = async {
+            if status_ref.is_empty() {
+                Ok(None)
+            } else {
+                self.get_commit_status(&status_ref).await.map(Some)
+            }
+        };
+        let files_fut = self.list_pr_files(number);
+        let threads_fut = self.list_pr_review_threads(number);
+        let diff_fut = async {
+            if opts.include_diff {
+                self.get_pr_diff(number).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+
+        let (status_res, files_res, threads_res, diff_res) =
+            tokio::join!(status_fut, files_fut, threads_fut, diff_fut);
+
+        let mut warnings = Vec::new();
+
+        let status = match status_res {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("commit status unavailable: {e}"));
+                None
+            }
+        };
+
+        let files = match files_res {
+            Ok(f) => f,
+            Err(e) => {
+                warnings.push(format!("PR files unavailable: {e}"));
+                Vec::new()
+            }
+        };
+
+        let mut review_threads = match threads_res {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("PR review threads unavailable: {e}"));
+                Vec::new()
+            }
+        };
+        if opts.unresolved_threads_only {
+            review_threads.retain(|t| !t.is_resolved);
+        }
+
+        let (diff, diff_truncated, diff_total_bytes) = match diff_res {
+            Ok(Some(raw)) => {
+                let (text, trunc, total) = truncate_utf8_prefix(&raw, opts.max_diff_bytes);
+                (Some(text), trunc, total)
+            }
+            Ok(None) => (None, false, 0),
+            Err(e) => {
+                warnings.push(format!("PR diff unavailable: {e}"));
+                (None, false, 0)
+            }
+        };
+
+        Ok(PrContext {
+            pr,
+            status,
+            files,
+            review_threads,
+            diff,
+            diff_truncated,
+            diff_total_bytes,
+            warnings,
+        })
+    }
+
+    /// Triage a workflow / pipeline run by finding failing jobs, extracting their failed step
+    /// names, and fetching ANSI-stripped, tail-truncated logs for failing jobs in parallel.
+    pub async fn ci_triage(&self, opts: &CiTriageOpts) -> Result<CiTriage> {
+        let run = match opts.run_id.as_deref() {
+            Some(id) => Some(self.get_workflow_run(id).await?),
+            None => self
+                .list_workflow_runs(&ListWorkflowRunsOpts {
+                    branch: opts.branch.clone(),
+                    limit: Some(1),
+                    ..Default::default()
+                })
+                .await?
+                .into_iter()
+                .next(),
+        };
+
+        let Some(run) = run else {
+            return Ok(CiTriage {
+                run: None,
+                total_jobs: 0,
+                failed_job_count: 0,
+                failed_jobs: Vec::new(),
+                skipped_failed_jobs: 0,
+                warnings: Vec::new(),
+            });
+        };
+
+        let jobs = self.list_workflow_jobs(&run.id).await?;
+        let total_jobs = jobs.len();
+        let all_failed: Vec<WorkflowJob> = jobs
+            .into_iter()
+            .filter(|j| is_failed_outcome(&j.status, j.conclusion.as_deref()))
+            .collect();
+        let failed_job_count = all_failed.len();
+
+        let cap = opts.max_failed_jobs;
+        let selected: Vec<WorkflowJob> = all_failed.into_iter().take(cap).collect();
+        let skipped_failed_jobs = failed_job_count.saturating_sub(selected.len());
+
+        let mut join_set = JoinSet::new();
+        for (idx, job) in selected.into_iter().enumerate() {
+            let repo = self.clone();
+            let max_lines = opts.max_log_lines_per_job;
+            let max_bytes = opts.max_log_bytes_per_job;
+            let strip_ansi = opts.strip_ansi;
+            join_set.spawn(async move {
+                let failed_steps: Vec<String> = job
+                    .steps
+                    .iter()
+                    .filter(|s| is_failed_outcome(&s.status, s.conclusion.as_deref()))
+                    .map(|s| s.name.clone())
+                    .collect();
+                let log_res = repo.get_job_logs(&job.id).await;
+                let (log_tail, log_truncated, log_total_bytes, warn) = match log_res {
+                    Ok(raw) => {
+                        let (tail, trunc, total) = tail_log(&raw, max_lines, max_bytes, strip_ansi);
+                        (Some(tail), trunc, total, None)
+                    }
+                    Err(e) => (
+                        None,
+                        false,
+                        0,
+                        Some(format!(
+                            "logs unavailable for job '{}' ({}): {e}",
+                            job.name, job.id
+                        )),
+                    ),
+                };
+                (
+                    idx,
+                    FailedJobSummary {
+                        job,
+                        failed_steps,
+                        log_tail,
+                        log_truncated,
+                        log_total_bytes,
+                    },
+                    warn,
+                )
+            });
+        }
+
+        let mut indexed = Vec::with_capacity(failed_job_count.min(cap));
+        let mut warnings = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok((idx, summary, warn)) => {
+                    if let Some(w) = warn {
+                        warnings.push(w);
+                    }
+                    indexed.push((idx, summary));
+                }
+                Err(e) => warnings.push(format!("job log fetch task failed: {e}")),
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let failed_jobs = indexed.into_iter().map(|(_, s)| s).collect();
+
+        Ok(CiTriage {
+            run: Some(run),
+            total_jobs,
+            failed_job_count,
+            failed_jobs,
+            skipped_failed_jobs,
+            warnings,
+        })
+    }
+}
+
+#[cfg(feature = "local")]
+impl Workspace {
+    /// Gather [`PrContext`] for the current branch's open PR, or `Ok(None)` if no open PR exists.
+    pub async fn current_pr_context(&self, opts: &PrContextOpts) -> Result<Option<PrContext>> {
+        let Some(pr) = self.current_pr().await? else {
+            return Ok(None);
+        };
+        self.remote().pr_context(pr.number, opts).await.map(Some)
+    }
+
+    /// Triage the latest CI workflow run on the current local branch (or explicit `opts.run_id`).
+    pub async fn ci_triage(&self, opts: &CiTriageOpts) -> Result<CiTriage> {
+        let mut resolved = opts.clone();
+        if resolved.run_id.is_none() && resolved.branch.is_none() {
+            resolved.branch = self.current_branch()?;
+        }
+        self.remote().ci_triage(&resolved).await
+    }
+
+    /// Single-call orientation snapshot joining local `gix` status, current branch's open PR,
+    /// combined CI status, unresolved review threads, and (when CI is failing) compact CI triage.
+    pub async fn brief(&self, opts: &WorkspaceBriefOpts) -> Result<WorkspaceBrief> {
+        let status = self.status()?;
+        let status_ref = status
+            .head_sha
+            .clone()
+            .or_else(|| status.branch.clone())
+            .unwrap_or_default();
+
+        let pr_fut = self.current_pr();
+        let cs_fut = async {
+            if status_ref.is_empty() {
+                Ok(None)
+            } else {
+                self.remote().get_commit_status(&status_ref).await.map(Some)
+            }
+        };
+
+        let (pr_res, cs_res) = tokio::join!(pr_fut, cs_fut);
+
+        let mut warnings = Vec::new();
+        let pr = match pr_res {
+            Ok(p) => p,
+            Err(e) => {
+                warnings.push(format!("current PR lookup unavailable: {e}"));
+                None
+            }
+        };
+        let commit_status = match cs_res {
+            Ok(cs) => cs,
+            Err(e) => {
+                warnings.push(format!("commit status unavailable: {e}"));
+                None
+            }
+        };
+
+        let ci_failing = commit_status.as_ref().is_some_and(|cs| {
+            matches!(
+                cs.state,
+                CommitStatusState::Failure | CommitStatusState::Error
+            )
+        });
+        let triage_branch = pr
+            .as_ref()
+            .map(|p| p.source_branch.clone())
+            .or_else(|| status.branch.clone());
+
+        let threads_fut = async {
+            let Some(ref p) = pr else {
+                return Ok(Vec::new());
+            };
+            self.remote().list_pr_review_threads(p.number).await
+        };
+
+        let triage_fut = async {
+            if !(opts.include_ci_triage && ci_failing && self.remote().capabilities().workflows) {
+                return Ok(None);
+            }
+            self.remote()
+                .ci_triage(&CiTriageOpts {
+                    branch: triage_branch.clone(),
+                    max_failed_jobs: opts.max_failed_jobs,
+                    max_log_bytes_per_job: opts.max_log_bytes_per_job,
+                    max_log_lines_per_job: opts.max_log_lines_per_job,
+                    ..Default::default()
+                })
+                .await
+                .map(Some)
+        };
+
+        let (threads_res, triage_res) = tokio::join!(threads_fut, triage_fut);
+
+        let mut unresolved_review_threads = match threads_res {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("PR review threads unavailable: {e}"));
+                Vec::new()
+            }
+        };
+        unresolved_review_threads.retain(|t| !t.is_resolved);
+
+        let ci_triage = match triage_res {
+            Ok(t) => t,
+            Err(Error::NotSupported { .. }) => None,
+            Err(e) => {
+                warnings.push(format!("CI triage unavailable: {e}"));
+                None
+            }
+        };
+
+        Ok(WorkspaceBrief {
+            status,
+            pr,
+            commit_status,
+            unresolved_review_threads,
+            ci_triage,
+            warnings,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_and_tail_log_keep_bottom_lines_safely() {
+        let raw = "\x1b[32mPASS\x1b[0m line 1\r\nline 2\r\n\x1b]0;title\x07line 3\r\n\x1b[31;1mFAIL: café assertion\x1b[0m\r\n";
+        let cleaned = strip_ansi_codes(raw);
+        assert_eq!(
+            cleaned,
+            "PASS line 1\nline 2\nline 3\nFAIL: café assertion\n"
+        );
+
+        let (tail, trunc, total) = tail_log(raw, 2, 1024, true);
+        assert!(trunc);
+        assert_eq!(total, raw.len());
+        assert_eq!(tail, "line 3\nFAIL: café assertion\n");
+
+        // Tight byte budget forces snapping safely on UTF-8 boundary.
+        let (tight, trunc2, _) = tail_log(raw, 10, 22, true);
+        assert!(trunc2);
+        assert!(tight.contains("assertion"));
+        assert!(tight.len() <= 22);
+    }
+
+    #[test]
+    fn truncate_utf8_prefix_snaps_to_newline_and_char_boundary() {
+        let diff = "--- a/f\n+++ b/f\n+héllo\n+world\n";
+        let (out, trunc, total) = truncate_utf8_prefix(diff, 20);
+        assert!(trunc);
+        assert_eq!(total, diff.len());
+        assert_eq!(out, "--- a/f\n+++ b/f\n");
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn pr_context_and_ci_triage_fan_out_and_degrade_gracefully() {
+        use crate::{ClientOptions, open};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": 7,
+                "title": "Fix bug",
+                "body": "Body",
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feat/fix" },
+                "base": { "ref": "main" },
+                "user": { "login": "phil65" },
+                "html_url": "https://github.com/phil65/githarbor/pull/7"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/commits/feat%2Ffix/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "abc123",
+                "state": "failure",
+                "statuses": [{ "context": "ci/test", "state": "failure", "description": "1 failed" }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/phil65/githarbor/commits/feat%2Ffix/check-runs",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 0,
+                "check_runs": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls/7/files"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "filename": "src/lib.rs",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 1
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "reviewThreads": {
+                                "nodes": [
+                                    {
+                                        "id": "PRRT_open",
+                                        "isResolved": false,
+                                        "isOutdated": false,
+                                        "path": "src/lib.rs",
+                                        "line": 42,
+                                        "comments": { "nodes": [{
+                                            "databaseId": 100,
+                                            "body": "Please handle None",
+                                            "author": { "login": "reviewer" },
+                                            "createdAt": "2026-01-01T00:00:00Z",
+                                            "url": "https://github.com/phil65/githarbor/pull/7#discussion_r100"
+                                        }]}
+                                    },
+                                    {
+                                        "id": "PRRT_done",
+                                        "isResolved": true,
+                                        "isOutdated": false,
+                                        "path": "src/lib.rs",
+                                        "line": 10,
+                                        "comments": { "nodes": [] }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls/7"))
+            .and(header("accept", "application/vnd.github.v3.diff"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    "--- a/src/lib.rs\n+++ b/src/lib.rs\n+line1\n+line2\n+line3\n",
+                ),
+            )
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        // Workflow run + 3 jobs (1 passed, 2 failed; second failed job's logs expired with 410)
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [{
+                    "id": 900,
+                    "workflow_id": 10,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "feat/fix",
+                    "head_sha": "abc123"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs/900/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [
+                    { "id": 1, "run_id": 900, "name": "fmt", "status": "completed", "conclusion": "success", "steps": [] },
+                    {
+                        "id": 2, "run_id": 900, "name": "test-linux", "status": "completed", "conclusion": "failure",
+                        "steps": [
+                            { "name": "Checkout", "status": "completed", "conclusion": "success", "number": 1 },
+                            { "name": "cargo test", "status": "completed", "conclusion": "failure", "number": 2 }
+                        ]
+                    },
+                    {
+                        "id": 3, "run_id": 900, "name": "test-macos", "status": "completed", "conclusion": "failure",
+                        "steps": [{ "name": "cargo test", "status": "completed", "conclusion": "failure", "number": 1 }]
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/jobs/2/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "line1\nline2\nline3\n\x1b[31merror[E0308]: mismatched types\x1b[0m\n",
+            ))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/jobs/3/logs"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "message": "Not Found"
+            })))
+            .mount(&server)
+            .await;
+
+        let repo = open(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("ghp_test")
+                .with_cli_credentials(false),
+        )
+        .unwrap();
+
+        let ctx = repo
+            .pr_context(
+                7,
+                &PrContextOpts {
+                    include_diff: true,
+                    max_diff_bytes: 40,
+                    unresolved_threads_only: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctx.pr.number, 7);
+        assert_eq!(
+            ctx.status.as_ref().unwrap().state,
+            CommitStatusState::Failure
+        );
+        assert_eq!(ctx.files.len(), 1);
+        assert_eq!(ctx.review_threads.len(), 1);
+        assert_eq!(ctx.review_threads[0].id, "PRRT_open");
+        assert!(ctx.diff_truncated);
+        assert!(ctx.diff.as_deref().unwrap().starts_with("--- a/src/lib.rs"));
+        assert!(ctx.warnings.is_empty());
+
+        let triage = repo
+            .ci_triage(&CiTriageOpts {
+                branch: Some("feat/fix".into()),
+                max_failed_jobs: 5,
+                max_log_lines_per_job: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(triage.total_jobs, 3);
+        assert_eq!(triage.failed_job_count, 2);
+        assert_eq!(triage.skipped_failed_jobs, 0);
+        assert_eq!(triage.failed_jobs.len(), 2);
+        assert_eq!(triage.failed_jobs[0].job.name, "test-linux");
+        assert_eq!(triage.failed_jobs[0].failed_steps, vec!["cargo test"]);
+        assert_eq!(
+            triage.failed_jobs[0].log_tail.as_deref(),
+            Some("line3\nerror[E0308]: mismatched types\n")
+        );
+        assert!(triage.failed_jobs[0].log_truncated);
+        // Second failing job had 404 logs -> degraded cleanly into warnings
+        assert!(triage.failed_jobs[1].log_tail.is_none());
+        assert_eq!(triage.warnings.len(), 1);
+    }
+
+    #[cfg(all(feature = "github", feature = "local"))]
+    #[tokio::test]
+    async fn workspace_brief_joins_local_status_pr_threads_and_ci_triage() {
+        use std::process::Command;
+
+        use crate::{ClientOptions, open_workspace};
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "feat/triage"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/phil65/githarbor.git",
+        ]);
+        std::fs::write(tmp.path().join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls"))
+            .and(query_param("head", "phil65:feat/triage"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "number": 12,
+                    "title": "Add triage",
+                    "body": "",
+                    "state": "open",
+                    "draft": false,
+                    "head": { "ref": "feat/triage" },
+                    "base": { "ref": "main" }
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/phil65/githarbor/commits/{head_sha}/status"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": head_sha,
+                "state": "failure",
+                "statuses": [{ "context": "ci", "state": "failure" }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/phil65/githarbor/commits/{head_sha}/check-runs"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 0,
+                "check_runs": []
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "repository": { "pullRequest": { "reviewThreads": { "nodes": [{
+                    "id": "PRRT_99",
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "path": "README.md",
+                    "line": 1,
+                    "comments": { "nodes": [] }
+                }]}}}}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [{
+                    "id": 404,
+                    "workflow_id": 1,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "feat/triage"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs/404/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{
+                    "id": 55,
+                    "run_id": 404,
+                    "name": "lint",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "steps": [{ "name": "clippy", "status": "completed", "conclusion": "failure", "number": 1 }]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/jobs/55/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("warning: unused variable\n"))
+            .mount(&server)
+            .await;
+
+        let ws = open_workspace(
+            tmp.path(),
+            None,
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("ghp_test")
+                .with_cli_credentials(false),
+        )
+        .unwrap();
+
+        let brief = ws.brief(&WorkspaceBriefOpts::default()).await.unwrap();
+        assert_eq!(brief.status.branch.as_deref(), Some("feat/triage"));
+        assert_eq!(brief.pr.as_ref().unwrap().number, 12);
+        assert_eq!(
+            brief.commit_status.as_ref().unwrap().state,
+            CommitStatusState::Failure
+        );
+        assert_eq!(brief.unresolved_review_threads.len(), 1);
+        let triage = brief.ci_triage.as_ref().unwrap();
+        assert_eq!(triage.failed_jobs.len(), 1);
+        assert_eq!(triage.failed_jobs[0].failed_steps, vec!["clippy"]);
+        assert_eq!(
+            triage.failed_jobs[0].log_tail.as_deref(),
+            Some("warning: unused variable\n")
+        );
+    }
+}

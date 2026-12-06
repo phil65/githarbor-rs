@@ -42,7 +42,10 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "statuses": [{"context": "ci/test", "state": "success", "description": "ok"}],
             }
             self._send_json(200, payload)
-        elif self.path == "/repos/phil65/githarbor/pulls/5":
+        elif (
+            self.path == "/repos/phil65/githarbor/pulls/5"
+            and self.headers.get("Accept") == "application/vnd.github.v3.diff"
+        ):
             body = b"--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -126,6 +129,26 @@ class _MockHandler(BaseHTTPRequestHandler):
                         }
                     ]
                 },
+            )
+        elif self.path == "/repos/phil65/githarbor/pulls/5" and (
+            self.headers.get("Accept") != "application/vnd.github.v3.diff"
+        ):
+            self._send_json(
+                200,
+                {
+                    "number": 5,
+                    "title": "Composite PR",
+                    "body": "Body",
+                    "state": "open",
+                    "draft": False,
+                    "head": {"ref": "main"},
+                    "base": {"ref": "main"},
+                },
+            )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/pulls/5/files":
+            self._send_json(
+                200,
+                [{"filename": "src/lib.rs", "status": "modified", "additions": 2, "deletions": 1}],
             )
         elif self.path == "/repos/phil65/githarbor/actions/jobs/9001/logs":
             body = b"error[E0425]: cannot find value `x`\n"
@@ -587,6 +610,19 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert artifacts[0].id == "777"
     assert artifacts[0].name == "wheels-linux"
     assert await repo.download_workflow_artifact("777") == b"zipbin"
+
+    triage = await repo.ci_triage(branch="main")
+    assert triage.total_jobs == 1
+    assert triage.failed_job_count == 1
+    assert triage.failed_jobs[0].failed_steps == ["cargo test"]
+    assert "E0425" in (triage.failed_jobs[0].log_tail or "")
+
+    pr_ctx = await repo.pr_context(5, max_diff_bytes=4096)
+    assert pr_ctx.pr.number == 5
+    assert len(pr_ctx.files) == 1
+    assert len(pr_ctx.review_threads) == 1
+    assert pr_ctx.review_threads[0].id == "PRRT_1"
+    assert pr_ctx.diff is not None
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

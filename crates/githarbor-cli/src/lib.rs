@@ -401,6 +401,16 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         repo: String,
     },
+    #[command(flatten)]
+    WorkspaceCi(WorkspaceCiCommand),
+    #[command(flatten)]
+    Composite(CompositeCommand),
+    #[command(flatten)]
+    Meta(MetaCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCiCommand {
     /// Poll a CI/CD workflow run until it reaches a terminal state (defaults to the latest run).
     WatchRun {
         /// Workflow/pipeline run ID (omit to watch the latest run).
@@ -543,6 +553,64 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         repo: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CompositeCommand {
+    /// Gather full PR context (metadata, CI status, changed files, review threads, trimmed diff) in one call.
+    PrContext {
+        /// Pull / merge request number.
+        number: u64,
+        /// Omit the unified diff payload.
+        #[arg(long)]
+        no_diff: bool,
+        /// Maximum diff size in bytes (default: 65536).
+        #[arg(long)]
+        max_diff_bytes: Option<usize>,
+        /// Include resolved review threads as well as unresolved ones.
+        #[arg(long)]
+        all_threads: bool,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Triage a workflow / pipeline run: find failing jobs, failed steps, and trimmed log tails.
+    CiTriage {
+        /// Workflow / pipeline run ID (omit to inspect the latest run).
+        run_id: Option<String>,
+        /// Branch filter when `run_id` is omitted.
+        #[arg(long)]
+        branch: Option<String>,
+        /// Maximum failing jobs whose logs are fetched (default: 5).
+        #[arg(long)]
+        max_jobs: Option<usize>,
+        /// Maximum trailing bytes kept per failing job log (default: 16384).
+        #[arg(long)]
+        max_log_bytes: Option<usize>,
+        /// Maximum trailing lines kept per failing job log (default: 200).
+        #[arg(long)]
+        max_log_lines: Option<usize>,
+        /// Preserve raw ANSI escape sequences in job logs.
+        #[arg(long)]
+        keep_ansi: bool,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Single-call workspace briefing: local git status, open PR, CI status, unresolved threads, and failing CI triage.
+    Brief {
+        /// Local checkout path (defaults to ".").
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Optional remote name (defaults to "origin").
+        #[arg(long)]
+        remote: Option<String>,
+        /// Skip fetching failing job logs even if CI is red.
+        #[arg(long)]
+        no_ci_triage: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MetaCommand {
     /// List repository labels.
     Labels {
         #[arg(default_value = ".")]
@@ -673,7 +741,7 @@ fn print_completions(shell: Shell) {
 }
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    if let Command::Completions { shell } = cli.command {
+    if let Command::WorkspaceCi(WorkspaceCiCommand::Completions { shell }) = cli.command {
         print_completions(shell);
         return Ok(());
     }
@@ -684,6 +752,9 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if Box::pin(commands::workspace_ci::run_workspace_and_ci_commands(&cli)).await? {
+        return Ok(());
+    }
+    if Box::pin(commands::composite::run_composite_commands(&cli)).await? {
         return Ok(());
     }
     Box::pin(commands::meta::run_meta_and_server_commands(&cli)).await

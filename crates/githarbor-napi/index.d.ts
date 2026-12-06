@@ -102,6 +102,8 @@ export declare class Repository {
   searchIssues(query: string, options?: JsSearchIssuesOptions | undefined | null): Promise<Array<JsIssue>>
   searchCode(query: string, options?: JsSearchCodeOptions | undefined | null): Promise<Array<JsCodeSearchResult>>
   requestJson(method: string, path: string, body?: any | undefined | null): Promise<any>
+  prContext(number: number, options?: JsPrContextOptions | undefined | null): Promise<JsPrContext>
+  ciTriage(options?: JsCiTriageOptions | undefined | null): Promise<JsCiTriage>
 }
 export type JsRepository = Repository
 
@@ -121,6 +123,9 @@ export declare class Workspace {
   currentStatus(): Promise<JsCommitStatus>
   createPrFromCurrentBranch(input: JsCreatePrFromCurrentBranchInput): Promise<JsPullRequest>
   createPrFromLocalDiff(input: JsCreatePrFromLocalDiffInput): Promise<JsPullRequest>
+  currentPrContext(options?: JsPrContextOptions | undefined | null): Promise<JsPrContext | null>
+  ciTriage(options?: JsCiTriageOptions | undefined | null): Promise<JsCiTriage>
+  brief(options?: JsWorkspaceBriefOptions | undefined | null): Promise<JsWorkspaceBrief>
 }
 export type JsWorkspace = Workspace
 
@@ -152,6 +157,24 @@ export interface JsCapabilities {
   releases: boolean
   languages: boolean
   diffToPr: boolean
+}
+
+export interface JsCiTriage {
+  run?: JsWorkflowRun
+  totalJobs: number
+  failedJobCount: number
+  failedJobs: Array<JsFailedJobSummary>
+  skippedFailedJobs: number
+  warnings: Array<string>
+}
+
+export interface JsCiTriageOptions {
+  runId?: string
+  branch?: string
+  maxFailedJobs?: number
+  maxLogBytesPerJob?: number
+  maxLogLinesPerJob?: number
+  stripAnsi?: boolean
 }
 
 export interface JsClientOptions {
@@ -307,6 +330,14 @@ export interface JsDownloadOptions {
   recursive?: boolean
 }
 
+export interface JsFailedJobSummary {
+  job: JsWorkflowJob
+  failedSteps: Array<string>
+  logTail?: string
+  logTruncated: boolean
+  logTotalBytes: number
+}
+
 export interface JsFileContent {
   path: string
   sha?: string
@@ -405,6 +436,23 @@ export interface JsMilestone {
   closedIssues?: number
   dueOn?: string
   url?: string
+}
+
+export interface JsPrContext {
+  pr: JsPullRequest
+  status?: JsCommitStatus
+  files: Array<JsDiffFile>
+  reviewThreads: Array<JsReviewThread>
+  diff?: string
+  diffTruncated: boolean
+  diffTotalBytes: number
+  warnings: Array<string>
+}
+
+export interface JsPrContextOptions {
+  includeDiff?: boolean
+  maxDiffBytes?: number
+  unresolvedThreadsOnly?: boolean
 }
 
 export interface JsPullRequest {
@@ -626,6 +674,22 @@ export interface JsWorkflowStep {
   status: string
   conclusion?: string
   number?: number
+}
+
+export interface JsWorkspaceBrief {
+  status: JsWorkspaceStatus
+  pr?: JsPullRequest
+  commitStatus?: JsCommitStatus
+  unresolvedReviewThreads: Array<JsReviewThread>
+  ciTriage?: JsCiTriage
+  warnings: Array<string>
+}
+
+export interface JsWorkspaceBriefOptions {
+  includeCiTriage?: boolean
+  maxFailedJobs?: number
+  maxLogBytesPerJob?: number
+  maxLogLinesPerJob?: number
 }
 
 export interface JsWorkspaceChange {
