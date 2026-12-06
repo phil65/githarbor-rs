@@ -1,6 +1,9 @@
 [package]
 name = "githarbor-cli"
-description = "CLI and MCP server for githarbor"
+description = "CLI and MCP server for githarbor (GitHub, GitLab, Gitea/Forgejo)"
+readme = "../../README.md"
+keywords = ["git", "github", "gitlab", "gitea", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-githarbor = { path = "../githarbor", features = ["all"] }
+githarbor = { version = "0.1.0", path = "../githarbor", features = ["all"] }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

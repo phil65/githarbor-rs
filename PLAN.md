@@ -169,5 +169,5 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
       hostname).
 - [ ] Release asset upload (`upload_release_asset`) and code/issue search (`search_code`,
       `search_issues`).
-- [ ] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
+- [x] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
       binaries (GitHub Releases).

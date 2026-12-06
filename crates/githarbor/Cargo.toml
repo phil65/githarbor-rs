@@ -1,6 +1,9 @@
 [package]
 name = "githarbor"
 description = "Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories"
+readme = "../../README.md"
+keywords = ["git", "github", "gitlab", "gitea", "forgejo"]
+categories = ["api-bindings", "asynchronous", "development-tools"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

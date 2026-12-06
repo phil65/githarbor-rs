@@ -1,0 +1,134 @@
+name: Release npm package
+
+# Builds prebuilt N-API binaries for `githarbor-rs` (crates/githarbor-napi) across Linux, macOS,
+# and Windows, tests native targets under Bun, and publishes platform + root packages to npm on a
+# GitHub release when `NPM_TOKEN` is configured.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACKAGE_DIR: crates/githarbor-napi
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            test: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            test: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            test: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            test: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            test: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: napi-${{ matrix.target }}
+
+      - name: Install JS devDependencies
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: bun install
+
+      - name: Build native addon
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: bunx napi build --platform --release --target ${{ matrix.target }}
+
+      - name: Test native addon
+        if: matrix.test
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: bun test
+
+      - name: Upload native addon
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings-${{ matrix.target }}
+          path: ${{ env.PACKAGE_DIR }}/*.node
+
+  publish:
+    name: Prepare & publish to npm
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bindings-*
+          path: ${{ env.PACKAGE_DIR }}/artifacts
+          merge-multiple: true
+
+      - name: Assemble npm platform packages
+        working-directory: ${{ env.PACKAGE_DIR }}
+        run: |
+          bun install
+          bunx napi create-npm-dirs
+          bunx napi artifacts -d artifacts
+          bun -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const opt = {};
+            for (const entry of fs.readdirSync("npm")) {
+              const p = path.join("npm", entry, "package.json");
+              if (fs.existsSync(p)) {
+                const sub = JSON.parse(fs.readFileSync(p, "utf8"));
+                opt[sub.name] = sub.version;
+              }
+            }
+            root.optionalDependencies = opt;
+            fs.writeFileSync("package.json", JSON.stringify(root, null, 2) + "\n");
+            console.log("optionalDependencies:", opt);
+          '
+
+      - name: Publish to npm
+        if: github.event_name == 'release'
+        working-directory: ${{ env.PACKAGE_DIR }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::notice::NPM_TOKEN secret is not set; skipping npm publish. Add NPM_TOKEN in repo settings and re-run this workflow to publish."
+            exit 0
+          fi
+          for dir in npm/*; do
+            if [ -f "${dir}/package.json" ]; then
+              echo "Publishing ${dir}..."
+              npm publish "${dir}" --access public
+            fi
+          done
+          echo "Publishing root package githarbor-rs..."
+          npm publish --access public --ignore-scripts

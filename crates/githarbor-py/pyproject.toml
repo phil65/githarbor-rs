@@ -5,6 +5,7 @@ build-backend = "maturin"
 [project]
 name = "githarbor-rs"
 description = "Async Python bindings for githarbor (GitHub, GitLab, Gitea/Forgejo)"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"
 dynamic = ["version"]
@@ -16,9 +17,15 @@ classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/phil65/githarbor-rs"
+Repository = "https://github.com/phil65/githarbor-rs"
+Issues = "https://github.com/phil65/githarbor-rs/issues"
 
 [dependency-groups]
 dev = ["pytest>=9.0", "pytest-asyncio>=0.25"]

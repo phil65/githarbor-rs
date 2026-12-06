@@ -87,13 +87,13 @@ function requireNative() {
   } else if (process.platform === 'android') {
     if (process.arch === 'arm64') {
       try {
-        return require('./githarbor.android-arm64.node')
+        return require('./githarbor-rs.android-arm64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-android-arm64')
-        const bindingPackageVersion = require('@githarbor/napi-android-arm64/package.json').version
+        const binding = require('githarbor-rs-android-arm64')
+        const bindingPackageVersion = require('githarbor-rs-android-arm64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -103,13 +103,13 @@ function requireNative() {
       }
     } else if (process.arch === 'arm') {
       try {
-        return require('./githarbor.android-arm-eabi.node')
+        return require('./githarbor-rs.android-arm-eabi.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-android-arm-eabi')
-        const bindingPackageVersion = require('@githarbor/napi-android-arm-eabi/package.json').version
+        const binding = require('githarbor-rs-android-arm-eabi')
+        const bindingPackageVersion = require('githarbor-rs-android-arm-eabi/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -124,13 +124,13 @@ function requireNative() {
     if (process.arch === 'x64') {
       if ((process.config && process.config.variables && process.config.variables.shlib_suffix === 'dll.a') || (process.config && process.config.variables && process.config.variables.node_target_type === 'shared_library')) {
         try {
-          return require('./githarbor.win32-x64-gnu.node')
+          return require('./githarbor-rs.win32-x64-gnu.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-win32-x64-gnu')
-          const bindingPackageVersion = require('@githarbor/napi-win32-x64-gnu/package.json').version
+          const binding = require('githarbor-rs-win32-x64-gnu')
+          const bindingPackageVersion = require('githarbor-rs-win32-x64-gnu/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -140,13 +140,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.win32-x64-msvc.node')
+          return require('./githarbor-rs.win32-x64-msvc.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-win32-x64-msvc')
-          const bindingPackageVersion = require('@githarbor/napi-win32-x64-msvc/package.json').version
+          const binding = require('githarbor-rs-win32-x64-msvc')
+          const bindingPackageVersion = require('githarbor-rs-win32-x64-msvc/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -157,13 +157,13 @@ function requireNative() {
       }
     } else if (process.arch === 'ia32') {
       try {
-        return require('./githarbor.win32-ia32-msvc.node')
+        return require('./githarbor-rs.win32-ia32-msvc.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-win32-ia32-msvc')
-        const bindingPackageVersion = require('@githarbor/napi-win32-ia32-msvc/package.json').version
+        const binding = require('githarbor-rs-win32-ia32-msvc')
+        const bindingPackageVersion = require('githarbor-rs-win32-ia32-msvc/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -173,13 +173,13 @@ function requireNative() {
       }
     } else if (process.arch === 'arm64') {
       try {
-        return require('./githarbor.win32-arm64-msvc.node')
+        return require('./githarbor-rs.win32-arm64-msvc.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-win32-arm64-msvc')
-        const bindingPackageVersion = require('@githarbor/napi-win32-arm64-msvc/package.json').version
+        const binding = require('githarbor-rs-win32-arm64-msvc')
+        const bindingPackageVersion = require('githarbor-rs-win32-arm64-msvc/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -192,13 +192,13 @@ function requireNative() {
     }
   } else if (process.platform === 'darwin') {
     try {
-      return require('./githarbor.darwin-universal.node')
+      return require('./githarbor-rs.darwin-universal.node')
     } catch (e) {
       loadErrors.push(e)
     }
     try {
-      const binding = require('@githarbor/napi-darwin-universal')
-      const bindingPackageVersion = require('@githarbor/napi-darwin-universal/package.json').version
+      const binding = require('githarbor-rs-darwin-universal')
+      const bindingPackageVersion = require('githarbor-rs-darwin-universal/package.json').version
       if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
         throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
       }
@@ -208,13 +208,13 @@ function requireNative() {
     }
     if (process.arch === 'x64') {
       try {
-        return require('./githarbor.darwin-x64.node')
+        return require('./githarbor-rs.darwin-x64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-darwin-x64')
-        const bindingPackageVersion = require('@githarbor/napi-darwin-x64/package.json').version
+        const binding = require('githarbor-rs-darwin-x64')
+        const bindingPackageVersion = require('githarbor-rs-darwin-x64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -224,13 +224,13 @@ function requireNative() {
       }
     } else if (process.arch === 'arm64') {
       try {
-        return require('./githarbor.darwin-arm64.node')
+        return require('./githarbor-rs.darwin-arm64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-darwin-arm64')
-        const bindingPackageVersion = require('@githarbor/napi-darwin-arm64/package.json').version
+        const binding = require('githarbor-rs-darwin-arm64')
+        const bindingPackageVersion = require('githarbor-rs-darwin-arm64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -244,13 +244,13 @@ function requireNative() {
   } else if (process.platform === 'freebsd') {
     if (process.arch === 'x64') {
       try {
-        return require('./githarbor.freebsd-x64.node')
+        return require('./githarbor-rs.freebsd-x64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-freebsd-x64')
-        const bindingPackageVersion = require('@githarbor/napi-freebsd-x64/package.json').version
+        const binding = require('githarbor-rs-freebsd-x64')
+        const bindingPackageVersion = require('githarbor-rs-freebsd-x64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -260,13 +260,13 @@ function requireNative() {
       }
     } else if (process.arch === 'arm64') {
       try {
-        return require('./githarbor.freebsd-arm64.node')
+        return require('./githarbor-rs.freebsd-arm64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-freebsd-arm64')
-        const bindingPackageVersion = require('@githarbor/napi-freebsd-arm64/package.json').version
+        const binding = require('githarbor-rs-freebsd-arm64')
+        const bindingPackageVersion = require('githarbor-rs-freebsd-arm64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -276,13 +276,13 @@ function requireNative() {
       }
     } else if (process.arch === 'ppc64') {
       try {
-        return require('./githarbor.freebsd-ppc64.node')
+        return require('./githarbor-rs.freebsd-ppc64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-freebsd-ppc64')
-        const bindingPackageVersion = require('@githarbor/napi-freebsd-ppc64/package.json').version
+        const binding = require('githarbor-rs-freebsd-ppc64')
+        const bindingPackageVersion = require('githarbor-rs-freebsd-ppc64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -297,13 +297,13 @@ function requireNative() {
     if (process.arch === 'x64') {
       if (isMusl()) {
         try {
-          return require('./githarbor.linux-x64-musl.node')
+          return require('./githarbor-rs.linux-x64-musl.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-x64-musl')
-          const bindingPackageVersion = require('@githarbor/napi-linux-x64-musl/package.json').version
+          const binding = require('githarbor-rs-linux-x64-musl')
+          const bindingPackageVersion = require('githarbor-rs-linux-x64-musl/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -313,13 +313,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.linux-x64-gnu.node')
+          return require('./githarbor-rs.linux-x64-gnu.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-x64-gnu')
-          const bindingPackageVersion = require('@githarbor/napi-linux-x64-gnu/package.json').version
+          const binding = require('githarbor-rs-linux-x64-gnu')
+          const bindingPackageVersion = require('githarbor-rs-linux-x64-gnu/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -331,13 +331,13 @@ function requireNative() {
     } else if (process.arch === 'arm64') {
       if (isMusl()) {
         try {
-          return require('./githarbor.linux-arm64-musl.node')
+          return require('./githarbor-rs.linux-arm64-musl.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-arm64-musl')
-          const bindingPackageVersion = require('@githarbor/napi-linux-arm64-musl/package.json').version
+          const binding = require('githarbor-rs-linux-arm64-musl')
+          const bindingPackageVersion = require('githarbor-rs-linux-arm64-musl/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -347,13 +347,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.linux-arm64-gnu.node')
+          return require('./githarbor-rs.linux-arm64-gnu.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-arm64-gnu')
-          const bindingPackageVersion = require('@githarbor/napi-linux-arm64-gnu/package.json').version
+          const binding = require('githarbor-rs-linux-arm64-gnu')
+          const bindingPackageVersion = require('githarbor-rs-linux-arm64-gnu/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -365,13 +365,13 @@ function requireNative() {
     } else if (process.arch === 'arm') {
       if (isMusl()) {
         try {
-          return require('./githarbor.linux-arm-musleabihf.node')
+          return require('./githarbor-rs.linux-arm-musleabihf.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-arm-musleabihf')
-          const bindingPackageVersion = require('@githarbor/napi-linux-arm-musleabihf/package.json').version
+          const binding = require('githarbor-rs-linux-arm-musleabihf')
+          const bindingPackageVersion = require('githarbor-rs-linux-arm-musleabihf/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -381,13 +381,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.linux-arm-gnueabihf.node')
+          return require('./githarbor-rs.linux-arm-gnueabihf.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-arm-gnueabihf')
-          const bindingPackageVersion = require('@githarbor/napi-linux-arm-gnueabihf/package.json').version
+          const binding = require('githarbor-rs-linux-arm-gnueabihf')
+          const bindingPackageVersion = require('githarbor-rs-linux-arm-gnueabihf/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -399,13 +399,13 @@ function requireNative() {
     } else if (process.arch === 'loong64') {
       if (isMusl()) {
         try {
-          return require('./githarbor.linux-loong64-musl.node')
+          return require('./githarbor-rs.linux-loong64-musl.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-loong64-musl')
-          const bindingPackageVersion = require('@githarbor/napi-linux-loong64-musl/package.json').version
+          const binding = require('githarbor-rs-linux-loong64-musl')
+          const bindingPackageVersion = require('githarbor-rs-linux-loong64-musl/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -415,13 +415,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.linux-loong64-gnu.node')
+          return require('./githarbor-rs.linux-loong64-gnu.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-loong64-gnu')
-          const bindingPackageVersion = require('@githarbor/napi-linux-loong64-gnu/package.json').version
+          const binding = require('githarbor-rs-linux-loong64-gnu')
+          const bindingPackageVersion = require('githarbor-rs-linux-loong64-gnu/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -433,13 +433,13 @@ function requireNative() {
     } else if (process.arch === 'riscv64') {
       if (isMusl()) {
         try {
-          return require('./githarbor.linux-riscv64-musl.node')
+          return require('./githarbor-rs.linux-riscv64-musl.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-riscv64-musl')
-          const bindingPackageVersion = require('@githarbor/napi-linux-riscv64-musl/package.json').version
+          const binding = require('githarbor-rs-linux-riscv64-musl')
+          const bindingPackageVersion = require('githarbor-rs-linux-riscv64-musl/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -449,13 +449,13 @@ function requireNative() {
         }
       } else {
         try {
-          return require('./githarbor.linux-riscv64-gnu.node')
+          return require('./githarbor-rs.linux-riscv64-gnu.node')
         } catch (e) {
           loadErrors.push(e)
         }
         try {
-          const binding = require('@githarbor/napi-linux-riscv64-gnu')
-          const bindingPackageVersion = require('@githarbor/napi-linux-riscv64-gnu/package.json').version
+          const binding = require('githarbor-rs-linux-riscv64-gnu')
+          const bindingPackageVersion = require('githarbor-rs-linux-riscv64-gnu/package.json').version
           if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
             throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
@@ -466,13 +466,13 @@ function requireNative() {
       }
     } else if (process.arch === 'ppc64') {
       try {
-        return require('./githarbor.linux-ppc64-gnu.node')
+        return require('./githarbor-rs.linux-ppc64-gnu.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-linux-ppc64-gnu')
-        const bindingPackageVersion = require('@githarbor/napi-linux-ppc64-gnu/package.json').version
+        const binding = require('githarbor-rs-linux-ppc64-gnu')
+        const bindingPackageVersion = require('githarbor-rs-linux-ppc64-gnu/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -482,13 +482,13 @@ function requireNative() {
       }
     } else if (process.arch === 's390x') {
       try {
-        return require('./githarbor.linux-s390x-gnu.node')
+        return require('./githarbor-rs.linux-s390x-gnu.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-linux-s390x-gnu')
-        const bindingPackageVersion = require('@githarbor/napi-linux-s390x-gnu/package.json').version
+        const binding = require('githarbor-rs-linux-s390x-gnu')
+        const bindingPackageVersion = require('githarbor-rs-linux-s390x-gnu/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -502,13 +502,13 @@ function requireNative() {
   } else if (process.platform === 'openharmony') {
     if (process.arch === 'arm64') {
       try {
-        return require('./githarbor.openharmony-arm64.node')
+        return require('./githarbor-rs.openharmony-arm64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-openharmony-arm64')
-        const bindingPackageVersion = require('@githarbor/napi-openharmony-arm64/package.json').version
+        const binding = require('githarbor-rs-openharmony-arm64')
+        const bindingPackageVersion = require('githarbor-rs-openharmony-arm64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -518,13 +518,13 @@ function requireNative() {
       }
     } else if (process.arch === 'x64') {
       try {
-        return require('./githarbor.openharmony-x64.node')
+        return require('./githarbor-rs.openharmony-x64.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-openharmony-x64')
-        const bindingPackageVersion = require('@githarbor/napi-openharmony-x64/package.json').version
+        const binding = require('githarbor-rs-openharmony-x64')
+        const bindingPackageVersion = require('githarbor-rs-openharmony-x64/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -534,13 +534,13 @@ function requireNative() {
       }
     } else if (process.arch === 'arm') {
       try {
-        return require('./githarbor.openharmony-arm.node')
+        return require('./githarbor-rs.openharmony-arm.node')
       } catch (e) {
         loadErrors.push(e)
       }
       try {
-        const binding = require('@githarbor/napi-openharmony-arm')
-        const bindingPackageVersion = require('@githarbor/napi-openharmony-arm/package.json').version
+        const binding = require('githarbor-rs-openharmony-arm')
+        const bindingPackageVersion = require('githarbor-rs-openharmony-arm/package.json').version
         if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
           throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
         }
@@ -657,10 +657,10 @@ if (!nativeBinding || forceWasi) {
     let candidateError = null
     let candidateFailed = false
     try {
-      candidateError = __napiWasiResolveCandidate('./githarbor.wasi.cjs', false, ['./githarbor.wasm32-wasi.debug.wasm', './githarbor.wasm32-wasi.wasm'])
+      candidateError = __napiWasiResolveCandidate('./githarbor-rs.wasi.cjs', false, ['./githarbor-rs.wasm32-wasi.debug.wasm', './githarbor-rs.wasm32-wasi.wasm'])
       candidateFailed = candidateError !== null
       if (!candidateFailed) {
-        wasiBinding = require('./githarbor.wasi.cjs')
+        wasiBinding = require('./githarbor-rs.wasi.cjs')
         nativeBinding = wasiBinding
         __napiLoadedBindingTarget = 'wasm32-wasi'
         wasiBindingLoaded = true
@@ -678,16 +678,16 @@ if (!nativeBinding || forceWasi) {
     let candidateError = null
     let candidateFailed = false
     try {
-      candidateError = __napiWasiResolveCandidate('@githarbor/napi-wasm32-wasi', true, undefined)
+      candidateError = __napiWasiResolveCandidate('githarbor-rs-wasm32-wasi', true, undefined)
       candidateFailed = candidateError !== null
       if (!candidateFailed) {
         if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          const bindingPackageVersion = require('@githarbor/napi-wasm32-wasi/package.json').version
+          const bindingPackageVersion = require('githarbor-rs-wasm32-wasi/package.json').version
           if (bindingPackageVersion !== '0.1.0') {
             throw new Error(`WASI binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
           }
         }
-        wasiBinding = require('@githarbor/napi-wasm32-wasi')
+        wasiBinding = require('githarbor-rs-wasm32-wasi')
         nativeBinding = wasiBinding
         __napiLoadedBindingTarget = 'wasm32-wasi'
         wasiBindingLoaded = true

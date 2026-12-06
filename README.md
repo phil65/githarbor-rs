@@ -6,8 +6,8 @@ plus a single-binary **CLI & MCP server**.
 
 ## Highlights
 
-- **One shared core** across Rust, Python (`githarbor-rs`), TypeScript/Bun (`@githarbor/napi`),
-  and CLI/MCP (`githarbor`).
+- **One shared core** across Rust (`githarbor`), Python (`githarbor-rs`), TypeScript/Bun
+  (`githarbor-rs`), and CLI/MCP (`githarbor-cli`).
 - **Thin `reqwest` (`rustls`) + `serde` clients** — no heavy vendor SDKs, no Pydantic schema bloat.
   Python `import githarbor_rs` loads in **< 1 ms** (vs. ~600 ms with eager Python forge SDKs).
 - **Local checkout augmentation**: pass `"."` (or `open_local(".")`) to automatically resolve the
@@ -62,7 +62,7 @@ asyncio.run(main())
 ### TypeScript / Bun
 
 ```ts
-import { open } from "@githarbor/napi";
+import { open } from "githarbor-rs";
 
 const repo = open("https://github.com/phil65/githarbor");
 const info = await repo.getInfo();
