@@ -119,12 +119,100 @@ pub fn resolve_token(
 }
 
 const MAX_ETAG_ENTRIES: usize = 256;
+const MAX_ETAG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ETAG_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct CachedEntry {
     etag: String,
     body: String,
     headers: HeaderMap,
+    size_bytes: usize,
+    last_used: u64,
+}
+
+/// Bounded in-memory ETag cache with LRU eviction and a total byte budget.
+struct EtagCache {
+    entries: HashMap<String, CachedEntry>,
+    total_bytes: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl EtagCache {
+    fn new(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+            max_entries,
+            max_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<CachedEntry> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: String, etag: String, body: String, headers: HeaderMap) {
+        let size_bytes = key.len() + etag.len() + body.len();
+        if size_bytes > self.max_entry_bytes || size_bytes > self.max_bytes || self.max_entries == 0
+        {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.size_bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(size_bytes) > self.max_bytes
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.size_bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+        self.entries.insert(
+            key,
+            CachedEntry {
+                etag,
+                body,
+                headers,
+                size_bytes,
+                last_used: self.clock,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
 }
 
 /// Shared HTTP client used by all remote forge providers.
@@ -138,7 +226,7 @@ pub struct HttpClient {
     max_retries: u32,
     base_backoff: Duration,
     last_rate_limit: Arc<RwLock<Option<RateLimit>>>,
-    etag_cache: Option<Arc<RwLock<HashMap<String, CachedEntry>>>>,
+    etag_cache: Option<Arc<RwLock<EtagCache>>>,
 }
 
 impl HttpClient {
@@ -187,15 +275,34 @@ impl HttpClient {
             max_retries: opts.max_retries,
             base_backoff: Duration::from_millis(200),
             last_rate_limit: Arc::new(RwLock::new(None)),
-            etag_cache: opts
-                .etag_cache
-                .then(|| Arc::new(RwLock::new(HashMap::new()))),
+            etag_cache: opts.etag_cache.then(|| {
+                Arc::new(RwLock::new(EtagCache::new(
+                    MAX_ETAG_ENTRIES,
+                    MAX_ETAG_BYTES,
+                    MAX_ETAG_ENTRY_BYTES,
+                )))
+            }),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn with_base_backoff(mut self, d: Duration) -> Self {
         self.base_backoff = d;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_etag_limits(
+        mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+    ) -> Self {
+        self.etag_cache = Some(Arc::new(RwLock::new(EtagCache::new(
+            max_entries,
+            max_bytes,
+            max_entry_bytes,
+        ))));
         self
     }
 
@@ -290,12 +397,20 @@ impl HttpClient {
                 return Ok(resp);
             }
 
-            if idempotent && attempt + 1 < max_attempts && is_retryable_status(status) {
-                let retry_after = parse_retry_after(resp.headers());
-                let wait = self.backoff_for(attempt, retry_after);
-                tracing::debug!(%url, %status, attempt, ?wait, "retrying forge request");
-                tokio::time::sleep(wait).await;
-                continue;
+            if idempotent && attempt + 1 < max_attempts {
+                let is_rate_limit = is_retryable_rate_limit(status, resp.headers());
+                if is_rate_limit || is_retryable_status(status) {
+                    let retry_after = parse_retry_after(resp.headers());
+                    if is_rate_limit && retry_after.is_some_and(|d| d > MAX_RETRY_WAIT) {
+                        // Quota reset is further out than our retry cap; fail fast with RateLimited
+                        // rather than sleeping repeatedly on an exhausted window.
+                        return Err(map_error_response(resp).await);
+                    }
+                    let wait = self.backoff_for(attempt, retry_after);
+                    tracing::debug!(%url, %status, attempt, ?wait, "retrying forge request");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
             }
 
             return Err(map_error_response(resp).await);
@@ -321,12 +436,11 @@ impl HttpClient {
     }
 
     fn backoff_for(&self, attempt: u32, retry_after: Option<Duration>) -> Duration {
-        let cap = Duration::from_secs(10);
         if let Some(d) = retry_after {
-            return d.min(cap);
+            return d.min(MAX_RETRY_WAIT);
         }
         let mult = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-        self.base_backoff.saturating_mul(mult).min(cap)
+        self.base_backoff.saturating_mul(mult).min(MAX_RETRY_WAIT)
     }
 
     pub async fn get_json<T: DeserializeOwned>(
@@ -347,7 +461,7 @@ impl HttpClient {
         let cached = self
             .etag_cache
             .as_ref()
-            .and_then(|c| c.read().ok()?.get(&key).cloned());
+            .and_then(|c| c.write().ok()?.get(&key));
 
         let mut req_headers = HeaderMap::new();
         if let Some(ref entry) = cached
@@ -381,19 +495,9 @@ impl HttpClient {
 
         if let Some(ref cache) = self.etag_cache
             && let Some(etag) = headers.get(ETAG).and_then(|v| v.to_str().ok())
-            && let Ok(mut map) = cache.write()
+            && let Ok(mut cache) = cache.write()
         {
-            if map.len() >= MAX_ETAG_ENTRIES && !map.contains_key(&key) {
-                map.clear();
-            }
-            map.insert(
-                key,
-                CachedEntry {
-                    etag: etag.to_string(),
-                    body: text.clone(),
-                    headers: headers.clone(),
-                },
-            );
+            cache.insert(key, etag.to_string(), text.clone(), headers.clone());
         }
 
         let data = serde_json::from_str(&text).map_err(|e| Error::Decode {
@@ -784,12 +888,21 @@ fn truncate_preview(s: &str, max: usize) -> &str {
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::INTERNAL_SERVER_ERROR
             | StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     )
+}
+
+fn is_retryable_rate_limit(status: StatusCode, headers: &HeaderMap) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    status == StatusCode::FORBIDDEN
+        && (headers.contains_key(RETRY_AFTER)
+            || parse_u64_header(headers, &["x-ratelimit-remaining", "ratelimit-remaining"])
+                == Some(0))
 }
 
 fn is_retryable_err(err: &reqwest::Error) -> bool {
@@ -807,10 +920,16 @@ fn same_origin(base: &str, candidate: &str) -> bool {
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
-    if let Some(val) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok())
-        && let Ok(secs) = val.trim().parse::<u64>()
-    {
-        return Some(Duration::from_secs(secs));
+    if let Some(raw) = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<u64>() {
+            return Some(Duration::from_secs(secs));
+        }
+        // RFC 7231 HTTP-date (IMF-fixdate is a subset of RFC 2822, e.g. "Sun, 06 Dec 2026 18:35:00 GMT")
+        if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+            let delta = dt.signed_duration_since(Utc::now()).num_seconds();
+            return Some(Duration::from_secs(delta.max(0) as u64));
+        }
     }
     if let Some(reset_ts) = parse_u64_header(headers, &["x-ratelimit-reset", "ratelimit-reset"]) {
         let now = Utc::now().timestamp().max(0) as u64;
@@ -880,13 +999,16 @@ async fn map_error_response(resp: Response) -> Error {
 
     if status == StatusCode::TOO_MANY_REQUESTS
         || (status == StatusCode::FORBIDDEN
-            && (rl.is_some_and(|r| r.remaining == 0)
+            && (headers.contains_key(RETRY_AFTER)
+                || rl.is_some_and(|r| r.remaining == 0)
                 || message.to_ascii_lowercase().contains("rate limit")))
     {
-        return Error::RateLimited {
-            reset_at: rl.and_then(|r| r.reset_at),
-            message,
-        };
+        let reset_at = rl.and_then(|r| r.reset_at).or_else(|| {
+            parse_retry_after(&headers)
+                .and_then(|d| chrono::TimeDelta::from_std(d).ok())
+                .map(|delta| Utc::now() + delta)
+        });
+        return Error::RateLimited { reset_at, message };
     }
 
     match status {
@@ -1404,5 +1526,195 @@ mod tests {
 
         let err = http.get_json::<Item>("/secret", &[]).await.unwrap_err();
         assert!(matches!(err, Error::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn etag_cache_lru_evicts_coldest_entry_and_respects_byte_budget() {
+        let server = MockServer::start().await;
+        for id in 1..=3 {
+            Mock::given(method("GET"))
+                .and(path(format!("/item/{id}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("ETag", format!("\"v{id}\""))
+                        .set_body_json(serde_json::json!({"id": id})),
+                )
+                .mount(&server)
+                .await;
+        }
+        // Oversized response (> max_entry_bytes) should bypass cache without evicting existing entries.
+        Mock::given(method("GET"))
+            .and(path("/huge"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"huge\"")
+                    .set_body_string(format!(r#"{{"id": 99, "pad": "{}"}}"#, "x".repeat(400))),
+            )
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap()
+        .with_etag_limits(2, 512, 200);
+
+        let _: Item = http.get_json("/item/1", &[]).await.unwrap();
+        let _: Item = http.get_json("/item/2", &[]).await.unwrap();
+        // Touch /item/1 so /item/2 becomes the coldest entry.
+        let _: Item = http.get_json("/item/1", &[]).await.unwrap();
+        // Inserting /item/3 should evict /item/2 while keeping /item/1 warm.
+        let _: Item = http.get_json("/item/3", &[]).await.unwrap();
+
+        let key1 = http.cache_key("/item/1", &[]);
+        let key2 = http.cache_key("/item/2", &[]);
+        let key3 = http.cache_key("/item/3", &[]);
+        {
+            let guard = http.etag_cache.as_ref().unwrap().read().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains(&key1));
+            assert!(!guard.contains(&key2));
+            assert!(guard.contains(&key3));
+            assert!(guard.total_bytes() <= 512);
+        }
+
+        // Oversized response must NOT be cached or evict /item/1 & /item/3.
+        let huge: Item = http.get_json("/huge", &[]).await.unwrap();
+        assert_eq!(huge.id, 99);
+        {
+            let guard = http.etag_cache.as_ref().unwrap().read().unwrap();
+            assert_eq!(guard.len(), 2);
+            assert!(guard.contains(&key1));
+            assert!(guard.contains(&key3));
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_on_403_secondary_rate_limit_with_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/secondary"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("Retry-After", "0")
+                    .set_body_json(serde_json::json!({
+                        "message": "You have exceeded a secondary rate limit."
+                    })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/secondary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 42})))
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(2),
+        )
+        .unwrap()
+        .with_base_backoff(Duration::from_millis(1));
+
+        let item: Item = http.get_json("/secondary", &[]).await.unwrap();
+        assert_eq!(item, Item { id: 42 });
+    }
+
+    #[tokio::test]
+    async fn rate_limit_fails_fast_when_retry_after_exceeds_cap() {
+        let server = MockServer::start().await;
+        // Must only be hit ONCE (does not sleep/retry when Retry-After is 1 hour).
+        Mock::given(method("GET"))
+            .and(path("/exhausted"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("Retry-After", "3600")
+                    .set_body_json(serde_json::json!({
+                        "message": "secondary rate limit exceeded"
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(3),
+        )
+        .unwrap()
+        .with_base_backoff(Duration::from_millis(1));
+
+        let err = http.get_json::<Item>("/exhausted", &[]).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::RateLimited {
+                reset_at: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_retry_after_supports_seconds_http_date_and_reset_header() {
+        let mut h_sec = HeaderMap::new();
+        h_sec.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(parse_retry_after(&h_sec), Some(Duration::from_secs(5)));
+
+        let future = Utc::now() + chrono::TimeDelta::seconds(30);
+        let mut h_date = HeaderMap::new();
+        h_date.insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&future.to_rfc2822()).unwrap(),
+        );
+        let parsed = parse_retry_after(&h_date).unwrap();
+        assert!(parsed.as_secs() >= 25 && parsed.as_secs() <= 35);
+
+        let mut h_reset = HeaderMap::new();
+        let reset_ts = (Utc::now().timestamp() + 12).to_string();
+        h_reset.insert(
+            HeaderName::from_static("x-ratelimit-reset"),
+            HeaderValue::from_str(&reset_ts).unwrap(),
+        );
+        let reset_dur = parse_retry_after(&h_reset).unwrap();
+        assert!(reset_dur.as_secs() >= 10 && reset_dur.as_secs() <= 13);
+    }
+
+    #[tokio::test]
+    async fn http_timeout_returns_http_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(serde_json::json!({"id": 1})),
+            )
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default()
+                .with_timeout(Duration::from_millis(50))
+                .with_max_retries(0),
+        )
+        .unwrap();
+
+        let err = http.get_json::<Item>("/slow", &[]).await.unwrap_err();
+        assert!(matches!(err, Error::Http(ref e) if e.is_timeout()));
     }
 }

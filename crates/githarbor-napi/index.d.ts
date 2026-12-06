@@ -159,6 +159,8 @@ export interface JsClientOptions {
   forge?: string
   baseUrl?: string
   cliCredentials?: boolean
+  timeoutSecs?: number
+  maxRetries?: number
 }
 
 export interface JsCodeSearchResult {

@@ -630,6 +630,8 @@ def open(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Repository: ...
 
 async def open_auto(
@@ -639,6 +641,8 @@ async def open_auto(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Repository: ...
 
 def open_local(
@@ -649,6 +653,8 @@ def open_local(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Repository: ...
 
 def open_owner(
@@ -658,6 +664,8 @@ def open_owner(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Owner: ...
 
 class Workspace:
@@ -707,6 +715,8 @@ def open_workspace(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Workspace: ...
 
 async def open_workspace_auto(
@@ -717,6 +727,8 @@ async def open_workspace_auto(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
     cli_credentials: bool = True,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> Workspace: ...
 
 def resolve_local_remote(path: str = ".", *, remote: str | None = None) -> str: ...

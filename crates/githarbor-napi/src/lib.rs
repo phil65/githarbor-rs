@@ -26,6 +26,8 @@ pub struct JsClientOptions {
     pub forge: Option<String>,
     pub base_url: Option<String>,
     pub cli_credentials: Option<bool>,
+    pub timeout_secs: Option<f64>,
+    pub max_retries: Option<u32>,
 }
 
 pub(crate) fn build_opts(opts: Option<JsClientOptions>) -> napi::Result<ClientOptions> {
@@ -43,6 +45,18 @@ pub(crate) fn build_opts(opts: Option<JsClientOptions>) -> napi::Result<ClientOp
         }
         if let Some(cc) = o.cli_credentials {
             out = out.with_cli_credentials(cc);
+        }
+        if let Some(secs) = o.timeout_secs {
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(NapiError::new(
+                    Status::InvalidArg,
+                    "timeoutSecs must be a positive finite number",
+                ));
+            }
+            out = out.with_timeout(std::time::Duration::from_secs_f64(secs));
+        }
+        if let Some(retries) = o.max_retries {
+            out = out.with_max_retries(retries);
         }
     }
     Ok(out)

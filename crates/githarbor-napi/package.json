@@ -41,10 +41,12 @@
     "build": "napi build --platform",
     "build:release": "napi build --platform --release",
     "prepublishOnly": "napi pre-publish -t npm",
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.0.0",
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
   }
 }
