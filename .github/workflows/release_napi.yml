@@ -2,7 +2,7 @@ name: Release npm package
 
 # Builds prebuilt N-API binaries for `githarbor-rs` (crates/githarbor-napi) across Linux, macOS,
 # and Windows, tests native targets under Bun, and publishes platform + root packages to npm on a
-# GitHub release when `NPM_TOKEN` is configured.
+# GitHub release using OIDC Trusted Publishing (with provenance, no token secrets).
 
 on:
   release:
@@ -75,13 +75,18 @@ jobs:
     name: Prepare & publish to npm
     needs: [build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm OIDC Trusted Publishing & provenance
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
+
+      - name: Upgrade npm for Trusted Publishing
+        run: npm install -g npm@latest && npm --version
 
       - uses: oven-sh/setup-bun@v2
 
@@ -106,6 +111,10 @@ jobs:
               const p = path.join("npm", entry, "package.json");
               if (fs.existsSync(p)) {
                 const sub = JSON.parse(fs.readFileSync(p, "utf8"));
+                if (!sub.repository && root.repository) {
+                  sub.repository = root.repository;
+                  fs.writeFileSync(p, JSON.stringify(sub, null, 2) + "\n");
+                }
                 opt[sub.name] = sub.version;
               }
             }
@@ -114,21 +123,15 @@ jobs:
             console.log("optionalDependencies:", opt);
           '
 
-      - name: Publish to npm
+      - name: Publish to npm (OIDC)
         if: github.event_name == 'release'
         working-directory: ${{ env.PACKAGE_DIR }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "::notice::NPM_TOKEN secret is not set; skipping npm publish. Add NPM_TOKEN in repo settings and re-run this workflow to publish."
-            exit 0
-          fi
           for dir in npm/*; do
             if [ -f "${dir}/package.json" ]; then
               echo "Publishing ${dir}..."
-              (cd "${dir}" && npm publish --access public)
+              (cd "${dir}" && npm publish --access public --provenance)
             fi
           done
           echo "Publishing root package githarbor-rs..."
-          npm publish --access public --ignore-scripts
+          npm publish --access public --provenance --ignore-scripts

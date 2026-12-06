@@ -6,7 +6,7 @@
   "homepage": "https://github.com/phil65/githarbor-rs",
   "repository": {
     "type": "git",
-    "url": "https://github.com/phil65/githarbor-rs.git",
+    "url": "git+https://github.com/phil65/githarbor-rs.git",
     "directory": "crates/githarbor-napi"
   },
   "keywords": [
