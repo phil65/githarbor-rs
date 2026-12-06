@@ -34,11 +34,14 @@ async def main() -> None:
     # Upload a release asset from disk or raw bytes:
     # await repo.upload_release_asset_file("v0.2.0", "dist/app.tar.gz")
 
+    # Agent-native composite views (parallel fan-out, token-budgeted):
+    # ctx = await repo.pr_context(42)          # PR + CI status + files + unresolved threads + diff
+    # triage = await repo.ci_triage()          # failing jobs + failed steps + ANSI-stripped log tails
+
     # Local checkout paired with its remote forge (via pure-Rust gix):
     ws = githarbor_rs.open_workspace(".")
-    print(ws.status())
-    pr = await ws.current_pr()
-    print(pr)
+    brief = await ws.brief()  # local status + open PR + CI status + unresolved threads + CI triage
+    print(brief.status, brief.pr)
 
 
 asyncio.run(main())

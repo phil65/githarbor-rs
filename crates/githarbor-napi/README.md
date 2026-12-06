@@ -26,9 +26,12 @@ console.log(info.fullName, info.stars, issues.length, hits.length);
 // Upload a release asset from disk or Buffer:
 // await repo.uploadReleaseAssetFile({ tagName: "v0.2.0", filePath: "dist/app.tar.gz" });
 
+// Agent-native composite views (parallel fan-out, token-budgeted):
+// const ctx = await repo.prContext(42);       // PR + CI status + files + unresolved threads + diff
+// const triage = await repo.ciTriage();       // failing jobs + failed steps + ANSI-stripped log tails
+
 // Local checkout paired with its remote forge (via pure-Rust gix):
 const ws = openWorkspace(".");
-console.log(ws.status());
-const pr = await ws.currentPr();
-console.log(pr);
+const brief = await ws.brief(); // local status + open PR + CI status + unresolved threads + CI triage
+console.log(brief.status, brief.pr);
 ```

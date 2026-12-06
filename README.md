@@ -20,12 +20,16 @@ plus a single-binary **CLI & MCP server**.
 - **Pure-Rust (`gix`) local workspace augmentation**: `open_workspace(".")` pairs a local checkout's
   branch, status, and unified diff directly with its remote forge (`current_pr`, `current_status`,
   `create_pr_from_current_branch`, `create_pr_from_local_diff`).
-- **Full repository, CI & release workflow**: issues, PR reviews/diffs/merges, issue/PR reactions,
-  labels & milestones CRUD, CI/workflow debugging loop (`list_workflow_runs`, `list_workflow_jobs`,
-  `get_job_logs`, `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit
-  statuses, repository-scoped `search_issues` / `search_code`, `create_release`,
-  `upload_release_asset`, cross-forge `create_pull_request_from_diff`, and a raw `request_json`
-  escape hatch.
+- **Agent-native composite views**: single-call, concurrently fanned-out, token-budgeted snapshots
+  (`pr_context`, `ci_triage`, `workspace.brief`) that join PR metadata, Check Runs, unresolved
+  review threads, trimmed diffs, and ANSI-stripped failing CI log tails in one round-trip with
+  graceful per-forge degradation.
+- **Full repository, CI & release workflow**: issues, PR reviews/diffs/merges, review threads,
+  comment lifecycle & emoji reactions, labels & milestones CRUD, CI/workflow debugging loop
+  (`list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `watch-run`, workflow artifacts,
+  `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit statuses,
+  repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
+  cross-forge `create_pull_request_from_diff`, and a raw `request_json` escape hatch.
 
 ## Installation
 
@@ -45,7 +49,7 @@ plus a single-binary **CLI & MCP server**.
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.4" # optional features: "local", "schema"
+  githarbor = "0.5" # optional features: "local", "schema"
   ```
 
 ## Workspace layout
@@ -77,7 +81,8 @@ async fn main() -> githarbor::Result<()> {
 
     // Pair the current local checkout with its remote forge (requires `local` feature):
     // let ws = open_workspace(".", None, ClientOptions::default())?;
-    // println!("{:?}", ws.current_pr().await?);
+    // let brief = ws.brief(&githarbor::WorkspaceBriefOpts::default()).await?;
+    // println!("{:?}", brief.pr);
     Ok(())
 }
 ```
@@ -97,7 +102,8 @@ async def main() -> None:
 
     # Local checkout paired with its remote forge (via pure-Rust gix):
     ws = githarbor_rs.open_workspace(".")
-    print(ws.status(), await ws.current_pr())
+    brief = await ws.brief()  # local status + open PR + CI status + unresolved threads + CI triage
+    print(brief.status, brief.pr, brief.ci_triage)
 
 asyncio.run(main())
 ```
@@ -114,7 +120,8 @@ const code = await repo.searchCode("resolve_token", { extension: "rs" });
 console.log(info.fullName, info.stars, issues.length, code.length);
 
 const ws = openWorkspace(".");
-console.log(ws.status(), await ws.currentPr());
+const brief = await ws.brief(); // local status + open PR + CI status + unresolved threads + CI triage
+console.log(brief.status, brief.pr, brief.ciTriage);
 ```
 
 ### CLI & MCP server
@@ -125,6 +132,9 @@ githarbor issues https://github.com/phil65/githarbor-rs --json
 githarbor search-issues "Gitly" --repo .
 githarbor search-code "resolve_token" --ext rs --repo .
 githarbor upload-asset v0.2.0 dist/app.tar.gz --repo .
+githarbor brief                                  # single-call workspace orientation + failing CI triage
+githarbor pr-context 42                          # PR metadata + CI + unresolved threads + trimmed diff
+githarbor ci-triage                              # failing jobs + failed steps + ANSI-stripped log tails
 githarbor workflow-runs --status completed --limit 5
 githarbor watch-run                              # poll latest workflow run until completion
 githarbor workflow-jobs <run-id> && githarbor job-logs <job-id>
@@ -154,7 +164,7 @@ mbx test -p githarbor --test live_forges -- --ignored --nocapture
 cd crates/githarbor-py && uv sync && uv run pytest -q
 
 # TypeScript / Bun bindings
-cd crates/githarbor-napi && bun install && bun run build && bun test
+cd crates/githarbor-napi && bun install && bun run build && bun run typecheck && bun test
 ```
 
 See [CHANGELOG.md](CHANGELOG.md), [SPEC.md](SPEC.md), and [PLAN.md](PLAN.md) for release notes,

@@ -5,6 +5,38 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- **Agent-native composite views** (`githarbor::composite`) built on top of existing forge
+  primitives with concurrent fan-out (`tokio::join!` / `JoinSet`), explicit token budgets, and
+  graceful per-capability degradation into `warnings`:
+  - `Repository::pr_context` (+ `Workspace::current_pr_context`): PR metadata, combined commit /
+    Check Runs status, changed files, unresolved review threads, and newline-snapped unified diff
+    (default 64 KiB cap) in a single call.
+  - `Repository::ci_triage` (+ `Workspace::ci_triage`): finds the target or latest workflow run,
+    filters to failing jobs, extracts failed step names, and fetches failing job logs concurrently
+    with ANSI escape stripping (`strip_ansi_codes`) and tail truncation (`tail_log`, default last
+    200 lines / 16 KiB).
+  - `Workspace::brief`: single-call orientation joining local `gix` branch/dirty/changes status,
+    current branch's open PR, combined CI status, unresolved review threads, and automatic compact
+    CI triage whenever CI is failing.
+- **Uniform surface exposure**:
+  - CLI (`githarbor-cli`): `githarbor pr-context <number>`, `githarbor ci-triage [run-id]`, and
+    `githarbor brief [path]` (human-readable + `--json`).
+  - MCP (`githarbor-cli`): `get_pr_context`, `triage_ci`, and `get_workspace_brief` tools.
+  - Python (`githarbor-py`): `PrContext`, `FailedJobSummary`, `CiTriage`, `WorkspaceBrief` classes
+    + `Repository.{pr_context, ci_triage}` & `Workspace.{current_pr_context, ci_triage, brief}`
+    with full `_githarbor_rs.pyi` stubs.
+  - TypeScript / Bun (`githarbor-napi`): `JsPrContext`, `JsFailedJobSummary`, `JsCiTriage`,
+    `JsWorkspaceBrief` + `Repository.{prContext, ciTriage}` &
+    `Workspace.{currentPrContext, ciTriage, brief}` with regenerated `index.d.ts`.
+
+### Changed
+- Flattened `githarbor-cli`'s `Command` enum into `WorkspaceCiCommand`, `CompositeCommand`, and
+  `MetaCommand` via `#[command(flatten)]` (preserving identical CLI syntax and shell completions
+  while keeping debug-mode `clap_derive` stack frames small).
+
 ## [0.4.1] - 2026-12-06
 
 ### Added
@@ -124,6 +156,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
   (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
 
+[0.5.0]: https://github.com/phil65/githarbor-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/phil65/githarbor-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/phil65/githarbor-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/phil65/githarbor-rs/compare/v0.3.0...v0.3.1
