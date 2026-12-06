@@ -153,6 +153,11 @@ class _MockHandler(BaseHTTPRequestHandler):
                     }
                 ],
             )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/issues/1/reactions":
+            self._send_json(
+                200,
+                [{"id": 77, "content": "+1", "user": {"login": "phil65"}}],
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -202,11 +207,21 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "due_on": data.get("due_on"),
                 },
             )
+        elif self.path == "/repos/phil65/githarbor/issues/1/reactions":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {"id": 88, "content": data["content"], "user": {"login": "phil65"}},
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
     def do_DELETE(self) -> None:
-        if self.path == "/repos/phil65/githarbor/labels/triage":
+        if self.path in (
+            "/repos/phil65/githarbor/labels/triage",
+            "/repos/phil65/githarbor/issues/1/reactions/77",
+            "/repos/phil65/githarbor/issues/1/reactions/88",
+        ):
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -322,6 +337,17 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert created_ms.number == 4
     assert created_ms.title == "v0.4.0"
     assert created_ms.to_dict()["state"] == "open"
+
+    reactions = await repo.list_issue_reactions(1)
+    assert len(reactions) == 1
+    assert reactions[0].content == "+1"
+    assert reactions[0].to_dict()["id"] == "77"
+
+    added_rx = await repo.add_pr_reaction(1, "rocket")
+    assert added_rx.id == "88"
+    assert added_rx.content == "rocket"
+    await repo.remove_issue_reaction(1, "+1")
+    await repo.remove_pr_reaction(1, "88")
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

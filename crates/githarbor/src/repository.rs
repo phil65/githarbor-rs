@@ -9,9 +9,9 @@ use crate::model::{
     FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter,
     Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
-    PullRequest, RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowJob, WorkflowRun,
+    PullRequest, RateLimit, Reaction, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowJob, WorkflowRun,
 };
 use crate::traits::ForgeRepository;
 
@@ -410,6 +410,30 @@ impl Repository {
 
     pub async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
         self.inner.create_milestone(req).await
+    }
+
+    pub async fn list_issue_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.inner.list_issue_reactions(number).await
+    }
+
+    pub async fn add_issue_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.inner.add_issue_reaction(number, content).await
+    }
+
+    pub async fn remove_issue_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.inner.remove_issue_reaction(number, reaction).await
+    }
+
+    pub async fn list_pr_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.inner.list_pr_reactions(number).await
+    }
+
+    pub async fn add_pr_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.inner.add_pr_reaction(number, content).await
+    }
+
+    pub async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.inner.remove_pr_reaction(number, reaction).await
     }
 
     /// Raw escape hatch: send an authenticated request against this forge's REST API base URL.

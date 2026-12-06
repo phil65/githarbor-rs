@@ -17,10 +17,10 @@ use crate::model::{
     GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
-    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
-    WorkflowRun,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -62,6 +62,101 @@ impl GitLabRepository {
 
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
+    }
+
+    fn to_gitlab_emoji(content: &str) -> String {
+        match normalize_reaction_content(content).as_str() {
+            "+1" => "thumbsup".to_string(),
+            "-1" => "thumbsdown".to_string(),
+            "laugh" => "laughing".to_string(),
+            "hooray" => "tada".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    async fn list_award_emoji(&self, kind: &str, number: u64) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GlAward {
+            id: u64,
+            name: String,
+            user: Option<GlUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.project_path(&format!("/{kind}/{number}/award_emoji"));
+        let raw: Vec<GlAward> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|a| Reaction {
+                id: Some(a.id.to_string()),
+                content: normalize_reaction_content(&a.name),
+                user: a.user.map(GlUser::into_model),
+                created_at: a.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_award_emoji(&self, kind: &str, number: u64, content: &str) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct GlAward {
+            id: u64,
+            name: String,
+            user: Option<GlUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.project_path(&format!("/{kind}/{number}/award_emoji"));
+        let raw: GlAward = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    name: Self::to_gitlab_emoji(content),
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: Some(raw.id.to_string()),
+            content: normalize_reaction_content(&raw.name),
+            user: raw.user.map(GlUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_award_emoji(&self, kind: &str, number: u64, reaction: &str) -> Result<()> {
+        let trimmed = reaction.trim();
+        let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            trimmed.to_string()
+        } else {
+            let target = normalize_reaction_content(trimmed);
+            let awards = self.list_award_emoji(kind, number).await?;
+            let matches: Vec<Reaction> =
+                awards.into_iter().filter(|r| r.content == target).collect();
+            let chosen = if matches.len() > 1 {
+                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
+                let my_username = me.map(|u| u.username);
+                matches
+                    .iter()
+                    .find(|r| {
+                        my_username.as_deref().is_some_and(|u_name| {
+                            r.user.as_ref().is_some_and(|u| u.username == u_name)
+                        })
+                    })
+                    .or_else(|| matches.first())
+            } else {
+                matches.first()
+            };
+            chosen
+                .and_then(|r| r.id.clone())
+                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+        };
+        let path = self.project_path(&format!(
+            "/{kind}/{number}/award_emoji/{}",
+            encode_id(&award_id)
+        ));
+        self.http.delete(&path).await
     }
 }
 
@@ -1262,6 +1357,32 @@ impl ForgeRepository for GitLabRepository {
         })
     }
 
+    async fn list_issue_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.list_award_emoji("issues", number).await
+    }
+
+    async fn add_issue_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.add_award_emoji("issues", number, content).await
+    }
+
+    async fn remove_issue_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.remove_award_emoji("issues", number, reaction).await
+    }
+
+    async fn list_pr_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.list_award_emoji("merge_requests", number).await
+    }
+
+    async fn add_pr_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.add_award_emoji("merge_requests", number, content)
+            .await
+    }
+
+    async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.remove_award_emoji("merge_requests", number, reaction)
+            .await
+    }
+
     async fn request_json(
         &self,
         method: &str,
@@ -2401,5 +2522,70 @@ mod tests {
         let milestones = repo.list_milestones(IssueStateFilter::Open).await.unwrap();
         assert_eq!(milestones[0].state, "open");
         assert!(milestones[0].due_on.is_some());
+    }
+
+    #[tokio::test]
+    async fn gitlab_issue_and_mr_reactions() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 101,
+                    "name": "thumbsup",
+                    "user": { "username": "alice" },
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v4/projects/grp%2Fapp/merge_requests/9/award_emoji",
+            ))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 202,
+                "name": "tada",
+                "user": { "username": "alice" },
+                "created_at": "2026-01-02T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji/101"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path(
+                "/api/v4/projects/grp%2Fapp/merge_requests/9/award_emoji/202",
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://gitlab.com/grp/app",
+            ClientOptions::default()
+                .with_base_url(format!("{}/api/v4", server.uri()))
+                .with_token("gltok"),
+        )
+        .unwrap();
+
+        let list = repo.list_issue_reactions(5).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "+1");
+        assert_eq!(list[0].id.as_deref(), Some("101"));
+
+        let added = repo.add_pr_reaction(9, "hooray").await.unwrap();
+        assert_eq!(added.content, "hooray");
+        assert_eq!(added.id.as_deref(), Some("202"));
+
+        repo.remove_issue_reaction(5, "+1").await.unwrap();
+        repo.remove_pr_reaction(9, "202").await.unwrap();
     }
 }

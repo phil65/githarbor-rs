@@ -17,10 +17,10 @@ use crate::model::{
     GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
-    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
-    WorkflowRun,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1105,6 +1105,79 @@ impl ForgeRepository for GiteaRepository {
         })
     }
 
+    async fn list_issue_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GtReaction {
+            user: Option<GtUser>,
+            content: String,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!("/issues/{number}/reactions"));
+        let raw: Vec<GtReaction> = self.http.get_json(&path, &[]).await?;
+        Ok(raw
+            .into_iter()
+            .map(|r| Reaction {
+                id: None,
+                content: normalize_reaction_content(&r.content),
+                user: r.user.map(GtUser::into_model),
+                created_at: r.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_issue_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        #[derive(Deserialize)]
+        struct GtReaction {
+            user: Option<GtUser>,
+            content: String,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!("/issues/{number}/reactions"));
+        let raw: GtReaction = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    content: normalize_reaction_content(content),
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: None,
+            content: normalize_reaction_content(&raw.content),
+            user: raw.user.map(GtUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_issue_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        let path = self.repo_path(&format!("/issues/{number}/reactions"));
+        let body = Body {
+            content: normalize_reaction_content(reaction),
+        };
+        self.http.delete_with_body(&path, Some(&body)).await
+    }
+
+    async fn list_pr_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.list_issue_reactions(number).await
+    }
+
+    async fn add_pr_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.add_issue_reaction(number, content).await
+    }
+
+    async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.remove_issue_reaction(number, reaction).await
+    }
+
     async fn request_json(
         &self,
         method: &str,
@@ -2079,5 +2152,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ms.number, 4);
+    }
+
+    #[tokio::test]
+    async fn gitea_issue_and_pr_reactions() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "user": { "login": "phil65" },
+                    "content": "+1",
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "user": { "login": "phil65" },
+                "content": "heart",
+                "created_at": "2026-01-02T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/v1/repos/phil65/repo/issues/3/reactions"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://codeberg.org/phil65/repo",
+            ClientOptions::default()
+                .with_base_url(format!("{}/api/v1", server.uri()))
+                .with_token("gtok"),
+        )
+        .unwrap();
+
+        let list = repo.list_issue_reactions(3).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].content, "+1");
+        assert!(list[0].id.is_none());
+
+        let added = repo.add_pr_reaction(3, "heart").await.unwrap();
+        assert_eq!(added.content, "heart");
+
+        repo.remove_pr_reaction(3, "heart").await.unwrap();
     }
 }

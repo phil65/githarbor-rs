@@ -18,10 +18,10 @@ use crate::model::{
     GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
-    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
-    WorkflowRun, WorkflowStep,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1236,6 +1236,107 @@ impl ForgeRepository for GitHubRepository {
             due_on: raw.due_on,
             url: raw.html_url,
         })
+    }
+
+    async fn list_issue_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GhReaction {
+            id: u64,
+            content: String,
+            user: Option<GhUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!("/issues/{number}/reactions"));
+        let query = vec![("per_page", "100".to_string())];
+        let raw: Vec<GhReaction> = self.http.paginate_link(&path, &query, None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|r| Reaction {
+                id: Some(r.id.to_string()),
+                content: normalize_reaction_content(&r.content),
+                user: r.user.map(GhUser::into_model),
+                created_at: r.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_issue_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        #[derive(Deserialize)]
+        struct GhReaction {
+            id: u64,
+            content: String,
+            user: Option<GhUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let normalized = normalize_reaction_content(content);
+        let path = self.repo_path(&format!("/issues/{number}/reactions"));
+        let raw: GhReaction = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    content: normalized,
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: Some(raw.id.to_string()),
+            content: normalize_reaction_content(&raw.content),
+            user: raw.user.map(GhUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_issue_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        let trimmed = reaction.trim();
+        let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            trimmed.to_string()
+        } else {
+            let target = normalize_reaction_content(trimmed);
+            let reactions = self.list_issue_reactions(number).await?;
+            let matches: Vec<Reaction> = reactions
+                .into_iter()
+                .filter(|r| r.content == target)
+                .collect();
+            let chosen = if matches.len() > 1 {
+                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
+                let my_login = me.map(|u| u.login);
+                matches
+                    .iter()
+                    .find(|r| {
+                        my_login.as_deref().is_some_and(|login| {
+                            r.user.as_ref().is_some_and(|u| u.username == login)
+                        })
+                    })
+                    .or_else(|| matches.first())
+            } else {
+                matches.first()
+            };
+            chosen
+                .and_then(|r| r.id.clone())
+                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+        };
+        let path = self.repo_path(&format!(
+            "/issues/{number}/reactions/{}",
+            encode_segment(&reaction_id)
+        ));
+        self.http.delete(&path).await
+    }
+
+    async fn list_pr_reactions(&self, number: u64) -> Result<Vec<Reaction>> {
+        self.list_issue_reactions(number).await
+    }
+
+    async fn add_pr_reaction(&self, number: u64, content: &str) -> Result<Reaction> {
+        self.add_issue_reaction(number, content).await
+    }
+
+    async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
+        self.remove_issue_reaction(number, reaction).await
     }
 
     async fn request_json(
@@ -2559,5 +2660,67 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn github_issue_and_pr_reactions() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "id": 77,
+                    "content": "+1",
+                    "user": { "login": "phil65" },
+                    "created_at": "2026-01-01T00:00:00Z"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 88,
+                "content": "rocket",
+                "user": { "login": "phil65" },
+                "created_at": "2026-01-02T00:00:00Z"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions/77"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions/88"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let list = repo.list_issue_reactions(12).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id.as_deref(), Some("77"));
+        assert_eq!(list[0].content, "+1");
+
+        let added = repo.add_pr_reaction(12, "rocket").await.unwrap();
+        assert_eq!(added.id.as_deref(), Some("88"));
+        assert_eq!(added.content, "rocket");
+
+        // Remove by content (resolves id 77 via list) and by explicit id (88).
+        repo.remove_issue_reaction(12, "thumbsup").await.unwrap();
+        repo.remove_pr_reaction(12, "88").await.unwrap();
     }
 }

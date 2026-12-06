@@ -186,3 +186,8 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
       `NotSupported` for workflows).
 - [x] Exposed uniformly across `githarbor-cli` + MCP server (`rmcp`), `githarbor-py` (+ `.pyi`
       stubs), and `githarbor-napi` (+ generated `index.d.ts`).
+- [x] Issue & pull/merge request emoji reactions (`Reaction`, `list_issue_reactions`,
+      `add_issue_reaction`, `remove_issue_reaction`, `list_pr_reactions`, `add_pr_reaction`,
+      `remove_pr_reaction`) across GitHub, GitLab (Award Emoji with canonical `+1`/`-1`/`laugh`/
+      `hooray` normalization), and Gitea/Forgejo, plus CLI (`reactions`/`react`/`unreact`), MCP,
+      Python, and TypeScript/Bun.

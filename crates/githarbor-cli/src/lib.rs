@@ -365,6 +365,40 @@ pub enum Command {
         #[arg(long, default_value = ".")]
         repo: String,
     },
+    /// List emoji reactions on an issue or pull / merge request.
+    Reactions {
+        /// Issue or pull/merge request number.
+        number: u64,
+        /// Target a pull / merge request instead of an issue (required on GitLab).
+        #[arg(long)]
+        pr: bool,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Add an emoji reaction (e.g. +1, -1, heart, hooray, rocket, eyes) to an issue or PR.
+    React {
+        /// Issue or pull/merge request number.
+        number: u64,
+        /// Reaction content (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...).
+        content: String,
+        /// Target a pull / merge request instead of an issue (required on GitLab).
+        #[arg(long)]
+        pr: bool,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Remove an emoji reaction (by emoji name or reaction ID) from an issue or PR.
+    Unreact {
+        /// Issue or pull/merge request number.
+        number: u64,
+        /// Reaction content (e.g. `+1`) or numeric reaction ID.
+        reaction: String,
+        /// Target a pull / merge request instead of an issue (required on GitLab).
+        #[arg(long)]
+        pr: bool,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
     /// Run the stdio MCP server.
     Mcp {
         /// Optional default repository URL or local checkout path.
@@ -1113,6 +1147,69 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("created milestone #{}: {}", m.number, m.title);
             }
         }
+        Command::Reactions { number, pr, repo } => {
+            let r = open_repo(repo, &cli).await?;
+            let reactions = if *pr {
+                r.list_pr_reactions(*number).await?
+            } else {
+                r.list_issue_reactions(*number).await?
+            };
+            if as_json {
+                print_json(&reactions)?;
+            } else {
+                for rx in reactions {
+                    let who = rx.user.as_ref().map_or("-", |u| u.username.as_str());
+                    let id = rx.id.as_deref().unwrap_or("-");
+                    println!("{:<10}  by {:<20}  (id={id})", rx.content, who);
+                }
+            }
+        }
+        Command::React {
+            number,
+            content,
+            pr,
+            repo,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            let rx = if *pr {
+                r.add_pr_reaction(*number, content).await?
+            } else {
+                r.add_issue_reaction(*number, content).await?
+            };
+            if as_json {
+                print_json(&rx)?;
+            } else {
+                println!(
+                    "added reaction '{}' to #{} (id={})",
+                    rx.content,
+                    number,
+                    rx.id.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        Command::Unreact {
+            number,
+            reaction,
+            pr,
+            repo,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            if *pr {
+                r.remove_pr_reaction(*number, reaction).await?;
+            } else {
+                r.remove_issue_reaction(*number, reaction).await?;
+            }
+            if as_json {
+                print_json(&serde_json::json!({
+                    "removed": true,
+                    "number": number,
+                    "pr": pr,
+                    "reaction": reaction
+                }))?;
+            } else {
+                println!("removed reaction '{reaction}' from #{number}");
+            }
+        }
         Command::Mcp { repo } => {
             mcp::serve_stdio(
                 repo.clone(),
@@ -1317,6 +1414,30 @@ mod tests {
             .mount(&server)
             .await;
 
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 77, "content": "+1", "user": {"login": "phil65"}}
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 88,
+                "content": "rocket",
+                "user": {"login": "phil65"}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/phil65/githarbor/issues/12/reactions/88"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
         let uri = server.uri();
         for args in [
             vec!["workflow-runs", "https://github.com/phil65/githarbor"],
@@ -1334,6 +1455,28 @@ mod tests {
             ],
             vec!["labels", "https://github.com/phil65/githarbor"],
             vec!["milestones", "https://github.com/phil65/githarbor"],
+            vec![
+                "reactions",
+                "12",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
+            vec![
+                "react",
+                "12",
+                "rocket",
+                "--pr",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
+            vec![
+                "unreact",
+                "12",
+                "88",
+                "--pr",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
         ] {
             let mut full = vec![
                 "githarbor",

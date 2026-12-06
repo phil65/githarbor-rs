@@ -402,6 +402,24 @@ pub struct PrFromLocalDiffParam {
     pub remote: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddReactionParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Reaction shortcode (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...).
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemoveReactionParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Reaction shortcode (e.g. `+1`) or numeric reaction/award ID.
+    pub reaction: String,
+}
+
 #[tool_router(server_handler)]
 impl GitHarborMcp {
     /// Get repository metadata (stars, default branch, description, topics, license, etc.).
@@ -1157,6 +1175,90 @@ impl GitHarborMcp {
             .await
             .map_err(map_err)?;
         to_json_text(&ms)
+    }
+
+    /// List emoji reactions on an issue.
+    #[tool]
+    pub async fn list_issue_reactions(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let reactions = repo.list_issue_reactions(p.number).await.map_err(map_err)?;
+        to_json_text(&reactions)
+    }
+
+    /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to an issue.
+    #[tool]
+    pub async fn add_issue_reaction(
+        &self,
+        Parameters(p): Parameters<AddReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let rx = repo
+            .add_issue_reaction(p.number, &p.content)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&rx)
+    }
+
+    /// Remove an emoji reaction (by emoji shortcode or reaction ID) from an issue.
+    #[tool]
+    pub async fn remove_issue_reaction(
+        &self,
+        Parameters(p): Parameters<RemoveReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.remove_issue_reaction(p.number, &p.reaction)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "removed": true,
+            "number": p.number,
+            "reaction": p.reaction
+        }))
+    }
+
+    /// List emoji reactions on a pull / merge request.
+    #[tool]
+    pub async fn list_pr_reactions(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let reactions = repo.list_pr_reactions(p.number).await.map_err(map_err)?;
+        to_json_text(&reactions)
+    }
+
+    /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to a pull / merge request.
+    #[tool]
+    pub async fn add_pr_reaction(
+        &self,
+        Parameters(p): Parameters<AddReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let rx = repo
+            .add_pr_reaction(p.number, &p.content)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&rx)
+    }
+
+    /// Remove an emoji reaction (by emoji shortcode or reaction ID) from a pull / merge request.
+    #[tool]
+    pub async fn remove_pr_reaction(
+        &self,
+        Parameters(p): Parameters<RemoveReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.remove_pr_reaction(p.number, &p.reaction)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "removed": true,
+            "number": p.number,
+            "reaction": p.reaction
+        }))
     }
 
     /// Turn uncommitted local workspace edits directly into a remote pull / merge request.

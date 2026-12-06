@@ -1028,3 +1028,29 @@ pub struct CreateMilestone {
     pub description: Option<String>,
     pub due_on: Option<DateTime<Utc>>,
 }
+
+/// Emoji reaction on an issue or pull / merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Reaction {
+    /// Forge-assigned reaction / award ID (may be absent on Gitea / Forgejo).
+    pub id: Option<String>,
+    /// Canonical reaction shortcode (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`,
+    /// `eyes`, or a forge-specific emoji name).
+    pub content: String,
+    pub user: Option<User>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// Normalize common emoji aliases (`thumbsup`, `thumbsdown`, `laughing`, `tada`) into the
+/// canonical cross-forge reaction vocabulary (`+1`, `-1`, `laugh`, `hooray`, ...).
+pub fn normalize_reaction_content(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(':');
+    match trimmed {
+        "thumbsup" | "thumbs_up" | "+1" => "+1".to_string(),
+        "thumbsdown" | "thumbs_down" | "-1" => "-1".to_string(),
+        "laughing" | "laugh" | "smile" => "laugh".to_string(),
+        "tada" | "hooray" => "hooray".to_string(),
+        other => other.to_string(),
+    }
+}

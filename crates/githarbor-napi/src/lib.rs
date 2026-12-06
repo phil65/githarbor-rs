@@ -10,11 +10,11 @@ use githarbor::{
     GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowJob, WorkflowRun, WorkflowStep, Workspace, WorkspaceChange,
-    WorkspaceChangeKind, WorkspaceStatus,
+    Milestone, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction,
+    Release, RepoInfo, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun, WorkflowStep, Workspace,
+    WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
 use napi_derive::napi;
@@ -1010,6 +1010,25 @@ pub struct JsCreateMilestoneInput {
     pub due_on: Option<String>,
 }
 
+#[napi(object)]
+pub struct JsReaction {
+    pub id: Option<String>,
+    pub content: String,
+    pub user: Option<JsUser>,
+    pub created_at: Option<String>,
+}
+
+impl From<Reaction> for JsReaction {
+    fn from(r: Reaction) -> Self {
+        Self {
+            id: r.id,
+            content: r.content,
+            user: r.user.map(Into::into),
+            created_at: dt_opt(r.created_at),
+        }
+    }
+}
+
 #[napi(js_name = "Repository")]
 pub struct JsRepository {
     inner: Repository,
@@ -1652,6 +1671,60 @@ impl JsRepository {
             .await
             .map_err(to_napi_err)?;
         Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn list_issue_reactions(&self, number: u32) -> NapiResult<Vec<JsReaction>> {
+        let items = self
+            .inner
+            .list_issue_reactions(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn add_issue_reaction(&self, number: u32, content: String) -> NapiResult<JsReaction> {
+        self.inner
+            .add_issue_reaction(u64::from(number), &content)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn remove_issue_reaction(&self, number: u32, reaction: String) -> NapiResult<()> {
+        self.inner
+            .remove_issue_reaction(u64::from(number), &reaction)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_pr_reactions(&self, number: u32) -> NapiResult<Vec<JsReaction>> {
+        let items = self
+            .inner
+            .list_pr_reactions(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn add_pr_reaction(&self, number: u32, content: String) -> NapiResult<JsReaction> {
+        self.inner
+            .add_pr_reaction(u64::from(number), &content)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn remove_pr_reaction(&self, number: u32, reaction: String) -> NapiResult<()> {
+        self.inner
+            .remove_pr_reaction(u64::from(number), &reaction)
+            .await
+            .map_err(to_napi_err)
     }
 
     #[napi]

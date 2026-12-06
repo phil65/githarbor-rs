@@ -8,9 +8,9 @@ use crate::model::{
     ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
-    PullRequest, RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowJob, WorkflowRun,
+    PullRequest, RateLimit, Reaction, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowJob, WorkflowRun,
 };
 
 /// Internal provider trait implemented by each Git hosting forge for a repository.
@@ -60,6 +60,9 @@ pub trait ForgeRepository: Send + Sync {
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue>;
     async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>>;
     async fn add_issue_comment(&self, number: u64, body: &str) -> Result<Comment>;
+    async fn list_issue_reactions(&self, number: u64) -> Result<Vec<Reaction>>;
+    async fn add_issue_reaction(&self, number: u64, content: &str) -> Result<Reaction>;
+    async fn remove_issue_reaction(&self, number: u64, reaction: &str) -> Result<()>;
 
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest>;
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>>;
@@ -73,6 +76,9 @@ pub trait ForgeRepository: Send + Sync {
     async fn get_pr_diff(&self, number: u64) -> Result<String>;
     async fn list_pr_comments(&self, number: u64) -> Result<Vec<Comment>>;
     async fn add_pr_comment(&self, number: u64, body: &str) -> Result<Comment>;
+    async fn list_pr_reactions(&self, number: u64) -> Result<Vec<Reaction>>;
+    async fn add_pr_reaction(&self, number: u64, content: &str) -> Result<Reaction>;
+    async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()>;
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment>;
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment>;
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()>;

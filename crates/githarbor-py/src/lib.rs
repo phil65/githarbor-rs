@@ -20,8 +20,8 @@ use crate::error::{err_to_py, register_exceptions};
 use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
     PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel, PyLanguageStats,
-    PyMilestone, PyPullRequest, PyRateLimit, PyRelease, PyRepoInfo, PyTag, PyUser, PyWorkflow,
-    PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py, register_models,
+    PyMilestone, PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyTag, PyUser,
+    PyWorkflow, PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py, register_models,
 };
 
 fn build_opts(
@@ -457,6 +457,84 @@ impl PyRepository {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let items = repo.list_issue_comments(number).await.map_err(err_to_py)?;
             Ok(items.into_iter().map(PyComment::from).collect::<Vec<_>>())
+        })
+    }
+
+    fn list_issue_reactions<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_issue_reactions(number).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyReaction::from).collect::<Vec<_>>())
+        })
+    }
+
+    fn add_issue_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        content: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.add_issue_reaction(number, &content)
+                .await
+                .map(PyReaction::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn remove_issue_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        reaction: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.remove_issue_reaction(number, &reaction)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    fn list_pr_reactions<'py>(&self, py: Python<'py>, number: u64) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_pr_reactions(number).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyReaction::from).collect::<Vec<_>>())
+        })
+    }
+
+    fn add_pr_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        content: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.add_pr_reaction(number, &content)
+                .await
+                .map(PyReaction::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn remove_pr_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        reaction: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.remove_pr_reaction(number, &reaction)
+                .await
+                .map_err(err_to_py)
         })
     }
 

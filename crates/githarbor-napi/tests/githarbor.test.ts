@@ -184,6 +184,24 @@ beforeAll(() => {
           ),
         );
       }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues/1/reactions") {
+        return Response.json([{ id: 77, content: "+1", user: { login: "phil65" } }]);
+      }
+      if (req.method === "POST" && url.pathname === "/repos/phil65/githarbor/issues/1/reactions") {
+        return req.json().then((body) =>
+          Response.json(
+            { id: 88, content: body.content, user: { login: "phil65" } },
+            { status: 201 },
+          ),
+        );
+      }
+      if (
+        req.method === "DELETE" &&
+        (url.pathname === "/repos/phil65/githarbor/issues/1/reactions/77" ||
+          url.pathname === "/repos/phil65/githarbor/issues/1/reactions/88")
+      ) {
+        return new Response(null, { status: 204 });
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -294,6 +312,16 @@ describe("githarbor-napi", () => {
     });
     expect(createdMs.number).toBe(4);
     expect(createdMs.title).toBe("v0.4.0");
+
+    const reactions = await repo.listIssueReactions(1);
+    expect(reactions.length).toBe(1);
+    expect(reactions[0]!.content).toBe("+1");
+
+    const addedRx = await repo.addPrReaction(1, "rocket");
+    expect(addedRx.id).toBe("88");
+    expect(addedRx.content).toBe("rocket");
+    await repo.removeIssueReaction(1, "+1");
+    await repo.removePrReaction(1, "88");
   });
 
   test("resolves local .git/config remote", () => {

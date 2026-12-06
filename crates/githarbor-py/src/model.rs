@@ -4,8 +4,8 @@ use githarbor::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStats, CommitStatus,
     CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
     IssueState, Label, LanguageStats, LanguageUnit, Milestone, PullRequest, PullRequestState,
-    RateLimit, Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowJob, WorkflowRun,
-    WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
+    RateLimit, Reaction, Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowJob,
+    WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1052,6 +1052,37 @@ impl From<Milestone> for PyMilestone {
     }
 }
 
+#[pyclass(name = "Reaction", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyReaction {
+    pub id: Option<String>,
+    pub content: String,
+    pub user: Option<PyUser>,
+    pub created_at: Option<String>,
+}
+
+#[pymethods]
+impl PyReaction {
+    fn __repr__(&self) -> String {
+        format!("Reaction(content={:?}, id={:?})", self.content, self.id)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<Reaction> for PyReaction {
+    fn from(r: Reaction) -> Self {
+        Self {
+            id: r.id,
+            content: r.content,
+            user: r.user.map(Into::into),
+            created_at: dt_opt(r.created_at),
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
@@ -1059,6 +1090,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyUser>()?;
     m.add_class::<PyLabel>()?;
     m.add_class::<PyMilestone>()?;
+    m.add_class::<PyReaction>()?;
     m.add_class::<PyComment>()?;
     m.add_class::<PyBranch>()?;
     m.add_class::<PyTag>()?;

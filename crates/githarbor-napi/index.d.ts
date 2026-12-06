@@ -71,6 +71,12 @@ export declare class Repository {
   getCommitStatus(gitRef: string): Promise<NapiResult<JsCommitStatus>>
   updateIssue(number: number, input: JsUpdateIssueInput): Promise<NapiResult<JsIssue>>
   listIssueComments(number: number): Promise<NapiResult<Array<JsComment>>>
+  listIssueReactions(number: number): Promise<NapiResult<Array<JsReaction>>>
+  addIssueReaction(number: number, content: string): Promise<NapiResult<JsReaction>>
+  removeIssueReaction(number: number, reaction: string): Promise<NapiResult<undefined>>
+  listPrReactions(number: number): Promise<NapiResult<Array<JsReaction>>>
+  addPrReaction(number: number, content: string): Promise<NapiResult<JsReaction>>
+  removePrReaction(number: number, reaction: string): Promise<NapiResult<undefined>>
   updatePullRequest(number: number, input: JsUpdatePullRequestInput): Promise<NapiResult<JsPullRequest>>
   listPrFiles(number: number): Promise<NapiResult<Array<JsDiffFile>>>
   getPrDiff(number: number): Promise<NapiResult<string>>
@@ -415,6 +421,13 @@ export interface JsRateLimit {
   limit: number
   remaining: number
   resetAt?: string
+}
+
+export interface JsReaction {
+  id?: string
+  content: string
+  user?: JsUser
+  createdAt?: string
 }
 
 export interface JsRelease {
