@@ -127,7 +127,7 @@ jobs:
           for dir in npm/*; do
             if [ -f "${dir}/package.json" ]; then
               echo "Publishing ${dir}..."
-              npm publish "${dir}" --access public
+              (cd "${dir}" && npm publish --access public)
             fi
           done
           echo "Publishing root package githarbor-rs..."
