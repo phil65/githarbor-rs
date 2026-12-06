@@ -213,6 +213,11 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "html_url": "https://codeberg.org/forgejo/forgejo",
                 },
             )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/issues/comments/500/reactions":
+            self._send_json(
+                200,
+                [{"id": 91, "content": "eyes", "user": {"login": "phil65"}}],
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -298,6 +303,70 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "html_url": f"https://github.com/phil65/{data['name']}",
                 },
             )
+        elif self.path == "/repos/phil65/githarbor/issues/comments/500/reactions":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {"id": 92, "content": data["content"], "user": {"login": "phil65"}},
+            )
+        elif self.path == "/graphql":
+            text = body.decode()
+            if "addPullRequestReviewThreadReply" in text:
+                self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "addPullRequestReviewThreadReply": {
+                                "comment": {
+                                    "databaseId": 701,
+                                    "id": "PRRC_701",
+                                    "body": "Fixed!",
+                                    "createdAt": "2026-01-02T00:00:00Z",
+                                    "author": {"login": "phil65"},
+                                }
+                            }
+                        }
+                    },
+                )
+            elif "resolveReviewThread" in text:
+                self._send_json(
+                    200,
+                    {"data": {"resolveReviewThread": {"thread": {"isResolved": True}}}},
+                )
+            else:
+                self._send_json(
+                    200,
+                    {
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "reviewThreads": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRT_1",
+                                                "isResolved": False,
+                                                "isOutdated": False,
+                                                "path": "src/lib.rs",
+                                                "line": 10,
+                                                "comments": {
+                                                    "nodes": [
+                                                        {
+                                                            "databaseId": 700,
+                                                            "id": "PRRC_700",
+                                                            "body": "nit",
+                                                            "createdAt": "2026-01-01T00:00:00Z",
+                                                            "author": {"login": "reviewer"},
+                                                        }
+                                                    ]
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -313,6 +382,17 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "title": data.get("title", "Updated"),
                     "body": "",
                     "state": data.get("state", "closed"),
+                },
+            )
+        elif self.path == "/repos/phil65/githarbor/issues/comments/500":
+            data = json.loads(body)
+            self._send_json(
+                200,
+                {
+                    "id": 500,
+                    "body": data["body"],
+                    "user": {"login": "phil65"},
+                    "created_at": "2026-01-01T00:00:00Z",
                 },
             )
         else:
@@ -332,6 +412,8 @@ class _MockHandler(BaseHTTPRequestHandler):
             "/repos/phil65/githarbor/issues/1/reactions/77",
             "/repos/phil65/githarbor/issues/1/reactions/88",
             "/repos/phil65/newpkg",
+            "/repos/phil65/githarbor/issues/comments/500",
+            "/repos/phil65/githarbor/issues/comments/500/reactions/91",
         ):
             self.send_response(204)
             self.send_header("Content-Length", "0")
@@ -459,6 +541,25 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert added_rx.content == "rocket"
     await repo.remove_issue_reaction(1, "+1")
     await repo.remove_pr_reaction(1, "88")
+
+    edited = await repo.update_issue_comment(1, "500", "updated body")
+    assert edited.body == "updated body"
+    await repo.delete_issue_comment(1, "500")
+
+    crx = await repo.list_comment_reactions(1, "500")
+    assert crx[0].content == "eyes"
+    added_crx = await repo.add_comment_reaction(1, "500", "+1")
+    assert added_crx.id == "92"
+    await repo.remove_comment_reaction(1, "500", "eyes")
+
+    threads = await repo.list_pr_review_threads(5)
+    assert len(threads) == 1
+    assert threads[0].id == "PRRT_1"
+    assert threads[0].is_resolved is False
+    assert threads[0].to_dict()["path"] == "src/lib.rs"
+    reply = await repo.reply_pr_review_thread(5, "PRRT_1", "Fixed!")
+    assert reply.id == "701"
+    await repo.resolve_pr_review_thread(5, "PRRT_1", resolved=True)
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

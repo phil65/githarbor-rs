@@ -20,8 +20,9 @@ use crate::error::{err_to_py, register_exceptions};
 use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
     PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel, PyLanguageStats,
-    PyMilestone, PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyTag, PyUser,
-    PyWorkflow, PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py, register_models,
+    PyMilestone, PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyReviewThread,
+    PyTag, PyUser, PyWorkflow, PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py,
+    register_models,
 };
 
 fn build_opts(
@@ -533,6 +534,169 @@ impl PyRepository {
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.remove_pr_reaction(number, &reaction)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    fn update_issue_comment<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+        body: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.update_issue_comment(number, &comment_id, &body)
+                .await
+                .map(PyComment::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn delete_issue_comment<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.delete_issue_comment(number, &comment_id)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    fn update_pr_comment<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+        body: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.update_pr_comment(number, &comment_id, &body)
+                .await
+                .map(PyComment::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn delete_pr_comment<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.delete_pr_comment(number, &comment_id)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (number, comment_id, *, is_pr = false))]
+    fn list_comment_reactions<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+        is_pr: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo
+                .list_comment_reactions(number, &comment_id, is_pr)
+                .await
+                .map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyReaction::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (number, comment_id, content, *, is_pr = false))]
+    fn add_comment_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+        content: String,
+        is_pr: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.add_comment_reaction(number, &comment_id, &content, is_pr)
+                .await
+                .map(PyReaction::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (number, comment_id, reaction, *, is_pr = false))]
+    fn remove_comment_reaction<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        comment_id: String,
+        reaction: String,
+        is_pr: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.remove_comment_reaction(number, &comment_id, &reaction, is_pr)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    fn list_pr_review_threads<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo
+                .list_pr_review_threads(number)
+                .await
+                .map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyReviewThread::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
+    fn reply_pr_review_thread<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        thread_id: String,
+        body: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.reply_pr_review_thread(number, &thread_id, &body)
+                .await
+                .map(PyComment::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (number, thread_id, *, resolved = true))]
+    fn resolve_pr_review_thread<'py>(
+        &self,
+        py: Python<'py>,
+        number: u64,
+        thread_id: String,
+        resolved: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.resolve_pr_review_thread(number, &thread_id, resolved)
                 .await
                 .map_err(err_to_py)
         })

@@ -802,3 +802,119 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
     assert!(created_repo.private);
     owner.delete_repository("demo2").await.unwrap();
 }
+
+#[tokio::test]
+async fn gitlab_comment_lifecycle_and_review_threads() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/projects/grp%2Fapp/issues/5/notes/300"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 300,
+            "body": "edited note",
+            "author": { "username": "alice" },
+            "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/notes/301",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/notes/301/award_emoji",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 401,
+            "name": "thumbsup",
+            "user": { "username": "alice" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/discussions",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": "disc1",
+                "individual_note": false,
+                "notes": [{
+                    "id": 800,
+                    "body": "fix null check",
+                    "author": { "username": "bob" },
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "resolvable": true,
+                    "resolved": false,
+                    "position": { "new_path": "src/main.rs", "new_line": 18 }
+                }]
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/discussions/disc1/notes",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 801,
+            "body": "Fixed!",
+            "author": { "username": "alice" },
+            "created_at": "2026-01-02T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path(
+            "/api/v4/projects/grp%2Fapp/merge_requests/9/discussions/disc1",
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://gitlab.com/grp/app",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("gltok"),
+    )
+    .unwrap();
+
+    let edited = repo
+        .update_issue_comment(5, "300", "edited note")
+        .await
+        .unwrap();
+    assert_eq!(edited.body, "edited note");
+    repo.delete_pr_comment(9, "301").await.unwrap();
+
+    let rx = repo
+        .add_comment_reaction(9, "301", "+1", true)
+        .await
+        .unwrap();
+    assert_eq!(rx.content, "+1");
+
+    let threads = repo.list_pr_review_threads(9).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].id, "disc1");
+    assert_eq!(threads[0].path.as_deref(), Some("src/main.rs"));
+    assert_eq!(threads[0].line, Some(18));
+    assert!(!threads[0].is_resolved);
+
+    let reply = repo
+        .reply_pr_review_thread(9, "disc1", "Fixed!")
+        .await
+        .unwrap();
+    assert_eq!(reply.id, "801");
+    repo.resolve_pr_review_thread(9, "disc1", true)
+        .await
+        .unwrap();
+}

@@ -9,9 +9,9 @@ use crate::model::{
     FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter,
     Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
-    PullRequest, RateLimit, Reaction, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowJob, WorkflowRun,
+    PullRequest, RateLimit, Reaction, Release, RepoInfo, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
 };
 use crate::traits::ForgeRepository;
 
@@ -434,6 +434,95 @@ impl Repository {
 
     pub async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
         self.inner.remove_pr_reaction(number, reaction).await
+    }
+
+    pub async fn update_issue_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        self.inner
+            .update_issue_comment(number, comment_id, body)
+            .await
+    }
+
+    pub async fn delete_issue_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        self.inner.delete_issue_comment(number, comment_id).await
+    }
+
+    pub async fn update_pr_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        self.inner.update_pr_comment(number, comment_id, body).await
+    }
+
+    pub async fn delete_pr_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        self.inner.delete_pr_comment(number, comment_id).await
+    }
+
+    pub async fn list_comment_reactions(
+        &self,
+        number: u64,
+        comment_id: &str,
+        is_pr: bool,
+    ) -> Result<Vec<Reaction>> {
+        self.inner
+            .list_comment_reactions(number, comment_id, is_pr)
+            .await
+    }
+
+    pub async fn add_comment_reaction(
+        &self,
+        number: u64,
+        comment_id: &str,
+        content: &str,
+        is_pr: bool,
+    ) -> Result<Reaction> {
+        self.inner
+            .add_comment_reaction(number, comment_id, content, is_pr)
+            .await
+    }
+
+    pub async fn remove_comment_reaction(
+        &self,
+        number: u64,
+        comment_id: &str,
+        reaction: &str,
+        is_pr: bool,
+    ) -> Result<()> {
+        self.inner
+            .remove_comment_reaction(number, comment_id, reaction, is_pr)
+            .await
+    }
+
+    pub async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        self.inner.list_pr_review_threads(number).await
+    }
+
+    pub async fn reply_pr_review_thread(
+        &self,
+        number: u64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        self.inner
+            .reply_pr_review_thread(number, thread_id, body)
+            .await
+    }
+
+    pub async fn resolve_pr_review_thread(
+        &self,
+        number: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<()> {
+        self.inner
+            .resolve_pr_review_thread(number, thread_id, resolved)
+            .await
     }
 
     /// Raw escape hatch: send an authenticated request against this forge's REST API base URL.

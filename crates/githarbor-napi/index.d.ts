@@ -77,6 +77,16 @@ export declare class Repository {
   listPrReactions(number: number): Promise<Array<JsReaction>>
   addPrReaction(number: number, content: string): Promise<JsReaction>
   removePrReaction(number: number, reaction: string): Promise<void>
+  updateIssueComment(number: number, commentId: string, body: string): Promise<JsComment>
+  deleteIssueComment(number: number, commentId: string): Promise<void>
+  updatePrComment(number: number, commentId: string, body: string): Promise<JsComment>
+  deletePrComment(number: number, commentId: string): Promise<void>
+  listCommentReactions(number: number, commentId: string, isPr?: boolean | undefined | null): Promise<Array<JsReaction>>
+  addCommentReaction(number: number, commentId: string, content: string, isPr?: boolean | undefined | null): Promise<JsReaction>
+  removeCommentReaction(number: number, commentId: string, reaction: string, isPr?: boolean | undefined | null): Promise<void>
+  listPrReviewThreads(number: number): Promise<Array<JsReviewThread>>
+  replyPrReviewThread(number: number, threadId: string, body: string): Promise<JsComment>
+  resolvePrReviewThread(number: number, threadId: string, resolved?: boolean | undefined | null): Promise<void>
   updatePullRequest(number: number, input: JsUpdatePullRequestInput): Promise<JsPullRequest>
   listPrFiles(number: number): Promise<Array<JsDiffFile>>
   getPrDiff(number: number): Promise<string>
@@ -465,6 +475,15 @@ export interface JsRepoInfo {
   createdAt?: string
   updatedAt?: string
   pushedAt?: string
+}
+
+export interface JsReviewThread {
+  id: string
+  path?: string
+  line?: number
+  isResolved: boolean
+  isOutdated: boolean
+  comments: Array<JsComment>
 }
 
 export interface JsSearchCodeOptions {

@@ -20,6 +20,7 @@ async-trait = "0.1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
 gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "blob-diff"] }
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }

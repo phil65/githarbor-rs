@@ -126,8 +126,11 @@ githarbor search-issues "Gitly" --repo .
 githarbor search-code "resolve_token" --ext rs --repo .
 githarbor upload-asset v0.2.0 dist/app.tar.gz --repo .
 githarbor workflow-runs --status completed --limit 5
+githarbor watch-run                              # poll latest workflow run until completion
 githarbor workflow-jobs <run-id> && githarbor job-logs <job-id>
+githarbor pr-threads 42 --unresolved-only        # inspect & resolve PR review threads
 githarbor labels && githarbor milestones
+githarbor completions zsh > _githarbor           # bash | zsh | fish | elvish | powershell
 githarbor ws-status                              # local gix status + remote info
 githarbor current-pr                             # find open PR for current branch
 githarbor mcp --repo .                           # stdio MCP server

@@ -4,8 +4,8 @@ use githarbor::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStats, CommitStatus,
     CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
     IssueState, Label, LanguageStats, LanguageUnit, Milestone, PullRequest, PullRequestState,
-    RateLimit, Reaction, Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowJob,
-    WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
+    RateLimit, Reaction, Release, RepoInfo, ReviewThread, StatusCheck, Tag, User, Workflow,
+    WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -217,7 +217,7 @@ impl From<Label> for PyLabel {
 }
 
 #[pyclass(name = "Comment", frozen, get_all)]
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct PyComment {
     pub id: String,
     pub body: String,
@@ -1083,6 +1083,44 @@ impl From<Reaction> for PyReaction {
     }
 }
 
+#[pyclass(name = "ReviewThread", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyReviewThread {
+    pub id: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<PyComment>,
+}
+
+#[pymethods]
+impl PyReviewThread {
+    fn __repr__(&self) -> String {
+        format!(
+            "ReviewThread(id={:?}, path={:?}, resolved={})",
+            self.id, self.path, self.is_resolved
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<ReviewThread> for PyReviewThread {
+    fn from(t: ReviewThread) -> Self {
+        Self {
+            id: t.id,
+            path: t.path,
+            line: t.line,
+            is_resolved: t.is_resolved,
+            is_outdated: t.is_outdated,
+            comments: t.comments.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
@@ -1091,6 +1129,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLabel>()?;
     m.add_class::<PyMilestone>()?;
     m.add_class::<PyReaction>()?;
+    m.add_class::<PyReviewThread>()?;
     m.add_class::<PyComment>()?;
     m.add_class::<PyBranch>()?;
     m.add_class::<PyTag>()?;

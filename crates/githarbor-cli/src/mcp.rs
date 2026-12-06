@@ -420,6 +420,85 @@ pub struct RemoveReactionParam {
     pub reaction: String,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateCommentParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Comment / note identifier.
+    pub comment_id: String,
+    /// Replacement comment body.
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteCommentParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Comment / note identifier.
+    pub comment_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListCommentReactionsParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Comment / note identifier.
+    pub comment_id: String,
+    /// Set true when targeting a pull/merge request comment (required on GitLab).
+    pub is_pr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddCommentReactionParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Comment / note identifier.
+    pub comment_id: String,
+    /// Reaction shortcode (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...).
+    pub content: String,
+    /// Set true when targeting a pull/merge request comment (required on GitLab).
+    pub is_pr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RemoveCommentReactionParam {
+    pub repo: Option<String>,
+    /// Issue or pull/merge request number.
+    pub number: u64,
+    /// Comment / note identifier.
+    pub comment_id: String,
+    /// Reaction shortcode or numeric reaction/award ID.
+    pub reaction: String,
+    /// Set true when targeting a pull/merge request comment (required on GitLab).
+    pub is_pr: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplyReviewThreadParam {
+    pub repo: Option<String>,
+    /// Pull / merge request number.
+    pub number: u64,
+    /// Review thread / discussion ID (from `list_pr_review_threads`).
+    pub thread_id: String,
+    /// Reply body text.
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolveReviewThreadParam {
+    pub repo: Option<String>,
+    /// Pull / merge request number.
+    pub number: u64,
+    /// Review thread / discussion ID (from `list_pr_review_threads`).
+    pub thread_id: String,
+    /// `true` to resolve (default), `false` to unresolve / reopen.
+    pub resolved: Option<bool>,
+}
+
 #[tool_router(server_handler)]
 impl GitHarborMcp {
     /// Get repository metadata (stars, default branch, description, topics, license, etc.).
@@ -1258,6 +1337,169 @@ impl GitHarborMcp {
             "removed": true,
             "number": p.number,
             "reaction": p.reaction
+        }))
+    }
+
+    /// Edit an existing issue comment.
+    #[tool]
+    pub async fn update_issue_comment(
+        &self,
+        Parameters(p): Parameters<UpdateCommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comment = repo
+            .update_issue_comment(p.number, &p.comment_id, &p.body)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Delete an existing issue comment.
+    #[tool]
+    pub async fn delete_issue_comment(
+        &self,
+        Parameters(p): Parameters<DeleteCommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.delete_issue_comment(p.number, &p.comment_id)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "deleted": true,
+            "number": p.number,
+            "comment_id": p.comment_id
+        }))
+    }
+
+    /// Edit an existing pull / merge request comment.
+    #[tool]
+    pub async fn update_pr_comment(
+        &self,
+        Parameters(p): Parameters<UpdateCommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comment = repo
+            .update_pr_comment(p.number, &p.comment_id, &p.body)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Delete an existing pull / merge request comment.
+    #[tool]
+    pub async fn delete_pr_comment(
+        &self,
+        Parameters(p): Parameters<DeleteCommentParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.delete_pr_comment(p.number, &p.comment_id)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "deleted": true,
+            "number": p.number,
+            "comment_id": p.comment_id
+        }))
+    }
+
+    /// List emoji reactions on an issue or pull/merge request comment.
+    #[tool]
+    pub async fn list_comment_reactions(
+        &self,
+        Parameters(p): Parameters<ListCommentReactionsParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let reactions = repo
+            .list_comment_reactions(p.number, &p.comment_id, p.is_pr.unwrap_or(false))
+            .await
+            .map_err(map_err)?;
+        to_json_text(&reactions)
+    }
+
+    /// Add an emoji reaction to an issue or pull/merge request comment.
+    #[tool]
+    pub async fn add_comment_reaction(
+        &self,
+        Parameters(p): Parameters<AddCommentReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let rx = repo
+            .add_comment_reaction(
+                p.number,
+                &p.comment_id,
+                &p.content,
+                p.is_pr.unwrap_or(false),
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&rx)
+    }
+
+    /// Remove an emoji reaction from an issue or pull/merge request comment.
+    #[tool]
+    pub async fn remove_comment_reaction(
+        &self,
+        Parameters(p): Parameters<RemoveCommentReactionParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.remove_comment_reaction(
+            p.number,
+            &p.comment_id,
+            &p.reaction,
+            p.is_pr.unwrap_or(false),
+        )
+        .await
+        .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "removed": true,
+            "number": p.number,
+            "comment_id": p.comment_id,
+            "reaction": p.reaction
+        }))
+    }
+
+    /// List line-level code review discussion threads (including resolved status) on a pull / merge request.
+    #[tool]
+    pub async fn list_pr_review_threads(
+        &self,
+        Parameters(p): Parameters<NumberParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let threads = repo
+            .list_pr_review_threads(p.number)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&threads)
+    }
+
+    /// Reply to a pull / merge request review discussion thread.
+    #[tool]
+    pub async fn reply_pr_review_thread(
+        &self,
+        Parameters(p): Parameters<ReplyReviewThreadParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let comment = repo
+            .reply_pr_review_thread(p.number, &p.thread_id, &p.body)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&comment)
+    }
+
+    /// Resolve or unresolve a pull / merge request review discussion thread.
+    #[tool]
+    pub async fn resolve_pr_review_thread(
+        &self,
+        Parameters(p): Parameters<ResolveReviewThreadParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let resolved = p.resolved.unwrap_or(true);
+        repo.resolve_pr_review_thread(p.number, &p.thread_id, resolved)
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "thread_id": p.thread_id,
+            "resolved": resolved
         }))
     }
 

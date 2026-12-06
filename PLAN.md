@@ -191,3 +191,19 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
       `remove_pr_reaction`) across GitHub, GitLab (Award Emoji with canonical `+1`/`-1`/`laugh`/
       `hooray` normalization), and Gitea/Forgejo, plus CLI (`reactions`/`react`/`unreact`), MCP,
       Python, and TypeScript/Bun.
+
+---
+
+## v0.4 (in progress): Comment & Review Thread Lifecycle + CLI Parity
+
+- [x] Comment edit/delete & comment reactions (`update_issue_comment`, `delete_issue_comment`,
+      `update_pr_comment`, `delete_pr_comment`, `list_comment_reactions`, `add_comment_reaction`,
+      `remove_comment_reaction`) across GitHub, GitLab, and Gitea/Forgejo.
+- [x] PR review threads (`ReviewThread`, `list_pr_review_threads`, `reply_pr_review_thread`,
+      `resolve_pr_review_thread`) via GitHub GraphQL, GitLab Discussions API, and Gitea reviews.
+- [x] CLI parity & ergonomics: `create-release`, `create-issue`, `update-issue`, `create-pr`,
+      `update-pr`, `review-pr`, `comment` / `edit-comment` / `delete-comment`,
+      `comment-reactions` / `react-comment` / `unreact-comment`, `pr-threads` / `reply-thread` /
+      `resolve-thread`, `watch-run` (polling until terminal state), and shell `completions`.
+- [x] Exposed uniformly across `githarbor-cli` + MCP server (`rmcp`), `githarbor-py` (+ `.pyi`),
+      and `githarbor-napi` (+ `index.d.ts`).

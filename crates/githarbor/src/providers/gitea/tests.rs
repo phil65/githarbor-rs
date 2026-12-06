@@ -638,3 +638,98 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
     assert!(created_repo.private);
     owner.delete_repository("newrepo").await.unwrap();
 }
+
+#[tokio::test]
+async fn gitea_comment_lifecycle_and_review_threads() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/api/v1/repos/phil65/repo/issues/comments/55"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 55,
+            "body": "updated",
+            "user": { "login": "phil65" },
+            "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/api/v1/repos/phil65/repo/issues/comments/55"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/api/v1/repos/phil65/repo/issues/comments/55/reactions",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "user": { "login": "phil65" },
+            "content": "rocket"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/api/v1/repos/phil65/repo/issues/comments/55/reactions",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/repo/pulls/2/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": 10}
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v1/repos/phil65/repo/pulls/2/reviews/10/comments",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": 99,
+                "body": "nice catch",
+                "path": "src/lib.rs",
+                "position": 12,
+                "user": { "login": "phil65" },
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://codeberg.org/phil65/repo",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v1", server.uri()))
+            .with_token("gtok"),
+    )
+    .unwrap();
+
+    let edited = repo.update_issue_comment(2, "55", "updated").await.unwrap();
+    assert_eq!(edited.body, "updated");
+    repo.delete_issue_comment(2, "55").await.unwrap();
+
+    let rx = repo
+        .add_comment_reaction(2, "55", "rocket", false)
+        .await
+        .unwrap();
+    assert_eq!(rx.content, "rocket");
+    repo.remove_comment_reaction(2, "55", "rocket", false)
+        .await
+        .unwrap();
+
+    let threads = repo.list_pr_review_threads(2).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].path.as_deref(), Some("src/lib.rs"));
+    assert!(matches!(
+        repo.resolve_pr_review_thread(2, "99", true).await,
+        Err(Error::NotSupported { .. })
+    ));
+}

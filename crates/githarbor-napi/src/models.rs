@@ -978,3 +978,26 @@ impl From<Reaction> for JsReaction {
         }
     }
 }
+
+#[napi(object)]
+pub struct JsReviewThread {
+    pub id: String,
+    pub path: Option<String>,
+    pub line: Option<f64>,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<JsComment>,
+}
+
+impl From<ReviewThread> for JsReviewThread {
+    fn from(t: ReviewThread) -> Self {
+        Self {
+            id: t.id,
+            path: t.path,
+            line: t.line.map(|v| v as f64),
+            is_resolved: t.is_resolved,
+            is_outdated: t.is_outdated,
+            comments: t.comments.into_iter().map(Into::into).collect(),
+        }
+    }
+}

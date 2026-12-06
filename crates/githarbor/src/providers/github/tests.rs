@@ -817,3 +817,161 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
     assert!(beta.private);
     owner.delete_repository("beta").await.unwrap();
 }
+
+#[tokio::test]
+async fn github_comment_lifecycle_and_review_threads() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("PATCH"))
+        .and(path("/repos/phil65/githarbor/issues/comments/500"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 500,
+            "body": "updated text",
+            "user": { "login": "phil65" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path("/repos/phil65/githarbor/issues/comments/500"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/phil65/githarbor/issues/comments/500/reactions",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": 91, "content": "eyes", "user": {"login": "phil65"}}
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/repos/phil65/githarbor/issues/comments/500/reactions",
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 92, "content": "+1", "user": {"login": "phil65"}
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("DELETE"))
+        .and(path(
+            "/repos/phil65/githarbor/issues/comments/500/reactions/91",
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(wiremock::matchers::body_string_contains("reviewThreads"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "nodes": [{
+                                "id": "PRRT_abc",
+                                "isResolved": false,
+                                "isOutdated": false,
+                                "path": "src/lib.rs",
+                                "line": 42,
+                                "comments": {
+                                    "nodes": [{
+                                        "databaseId": 700,
+                                        "id": "PRRC_700",
+                                        "body": "nit: rename this",
+                                        "createdAt": "2026-01-01T00:00:00Z",
+                                        "author": { "login": "reviewer" }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(wiremock::matchers::body_string_contains(
+            "addPullRequestReviewThreadReply",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "addPullRequestReviewThreadReply": {
+                    "comment": {
+                        "databaseId": 701,
+                        "id": "PRRC_701",
+                        "body": "Done!",
+                        "createdAt": "2026-01-02T00:00:00Z",
+                        "author": { "login": "phil65" }
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(wiremock::matchers::body_string_contains(
+            "resolveReviewThread",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": { "resolveReviewThread": { "thread": { "isResolved": true } } }
+        })))
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("tok"),
+    )
+    .unwrap();
+
+    let edited = repo
+        .update_issue_comment(1, "500", "updated text")
+        .await
+        .unwrap();
+    assert_eq!(edited.body, "updated text");
+    repo.delete_issue_comment(1, "500").await.unwrap();
+
+    let crx = repo.list_comment_reactions(1, "500", false).await.unwrap();
+    assert_eq!(crx[0].content, "eyes");
+    let added = repo
+        .add_comment_reaction(1, "500", "+1", false)
+        .await
+        .unwrap();
+    assert_eq!(added.id.as_deref(), Some("92"));
+    repo.remove_comment_reaction(1, "500", "eyes", false)
+        .await
+        .unwrap();
+
+    let threads = repo.list_pr_review_threads(7).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].id, "PRRT_abc");
+    assert_eq!(threads[0].path.as_deref(), Some("src/lib.rs"));
+    assert!(!threads[0].is_resolved);
+
+    let reply = repo
+        .reply_pr_review_thread(7, "PRRT_abc", "Done!")
+        .await
+        .unwrap();
+    assert_eq!(reply.id, "701");
+    assert_eq!(reply.body, "Done!");
+
+    repo.resolve_pr_review_thread(7, "PRRT_abc", true)
+        .await
+        .unwrap();
+}

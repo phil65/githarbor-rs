@@ -18,10 +18,10 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun, WorkflowStep,
-    normalize_reaction_content,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
+    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
+    WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1338,6 +1338,469 @@ impl ForgeRepository for GitHubRepository {
 
     async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
         self.remove_issue_reaction(number, reaction).await
+    }
+
+    async fn update_issue_comment(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+        let path = self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)));
+        let raw: GhComment = self.http.patch_json(&path, &Body { body }).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_issue_comment(&self, _number: u64, comment_id: &str) -> Result<()> {
+        let path = self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)));
+        self.http.delete(&path).await
+    }
+
+    async fn update_pr_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        self.update_issue_comment(number, comment_id, body).await
+    }
+
+    async fn delete_pr_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        self.delete_issue_comment(number, comment_id).await
+    }
+
+    async fn list_comment_reactions(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        _is_pr: bool,
+    ) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GhReaction {
+            id: u64,
+            content: String,
+            user: Option<GhUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions",
+            encode_segment(comment_id)
+        ));
+        let query = vec![("per_page", "100".to_string())];
+        let raw: Vec<GhReaction> = self.http.paginate_link(&path, &query, None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|r| Reaction {
+                id: Some(r.id.to_string()),
+                content: normalize_reaction_content(&r.content),
+                user: r.user.map(GhUser::into_model),
+                created_at: r.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_comment_reaction(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        content: &str,
+        _is_pr: bool,
+    ) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        #[derive(Deserialize)]
+        struct GhReaction {
+            id: u64,
+            content: String,
+            user: Option<GhUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions",
+            encode_segment(comment_id)
+        ));
+        let raw: GhReaction = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    content: normalize_reaction_content(content),
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: Some(raw.id.to_string()),
+            content: normalize_reaction_content(&raw.content),
+            user: raw.user.map(GhUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_comment_reaction(
+        &self,
+        number: u64,
+        comment_id: &str,
+        reaction: &str,
+        is_pr: bool,
+    ) -> Result<()> {
+        let trimmed = reaction.trim();
+        let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            trimmed.to_string()
+        } else {
+            let target = normalize_reaction_content(trimmed);
+            let reactions = self
+                .list_comment_reactions(number, comment_id, is_pr)
+                .await?;
+            let matches: Vec<Reaction> = reactions
+                .into_iter()
+                .filter(|r| r.content == target)
+                .collect();
+            let chosen = if matches.len() > 1 {
+                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
+                let my_login = me.map(|u| u.login);
+                matches
+                    .iter()
+                    .find(|r| {
+                        my_login.as_deref().is_some_and(|login| {
+                            r.user.as_ref().is_some_and(|u| u.username == login)
+                        })
+                    })
+                    .or_else(|| matches.first())
+            } else {
+                matches.first()
+            };
+            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
+                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
+            })?
+        };
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions/{}",
+            encode_segment(comment_id),
+            encode_segment(&reaction_id)
+        ));
+        self.http.delete(&path).await
+    }
+
+    async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        let gql_path = self
+            .repo_ref
+            .api_base_url
+            .strip_suffix("/api/v3")
+            .map(|prefix| format!("{prefix}/api/graphql"))
+            .unwrap_or_else(|| "/graphql".to_string());
+        let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                    reviewThreads(first: 100) {
+                        nodes {
+                            id
+                            isResolved
+                            isOutdated
+                            path
+                            line
+                            originalLine
+                            comments(first: 100) {
+                                nodes {
+                                    databaseId
+                                    id
+                                    body
+                                    createdAt
+                                    updatedAt
+                                    url
+                                    author { login avatarUrl url }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": {
+                "owner": self.repo_ref.owner,
+                "name": self.repo_ref.name,
+                "number": number,
+            }
+        });
+        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
+        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::Decode {
+                context: "github graphql reviewThreads".to_string(),
+                message: msg,
+            });
+        }
+        let nodes = resp
+            .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut threads = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let id = node
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let path = node.get("path").and_then(|v| v.as_str()).map(String::from);
+            let line = node
+                .get("line")
+                .and_then(|v| v.as_u64())
+                .or_else(|| node.get("originalLine").and_then(|v| v.as_u64()));
+            let is_resolved = node
+                .get("isResolved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_outdated = node
+                .get("isOutdated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let comments = node
+                .pointer("/comments/nodes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            let cid = c
+                                .get("databaseId")
+                                .and_then(|v| v.as_u64())
+                                .map(|n| n.to_string())
+                                .or_else(|| c.get("id").and_then(|v| v.as_str()).map(String::from))
+                                .unwrap_or_default();
+                            let author_login = c
+                                .pointer("/author/login")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("ghost")
+                                .to_string();
+                            let created_at = c
+                                .get("createdAt")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.with_timezone(&Utc))
+                                .unwrap_or_else(Utc::now);
+                            let updated_at = c
+                                .get("updatedAt")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                .map(|dt| dt.with_timezone(&Utc));
+                            Comment {
+                                id: cid,
+                                body: c
+                                    .get("body")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                author: User {
+                                    username: author_login,
+                                    name: None,
+                                    email: None,
+                                    avatar_url: c
+                                        .pointer("/author/avatarUrl")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                    bio: None,
+                                    location: None,
+                                    company: None,
+                                    blog: None,
+                                    url: c
+                                        .pointer("/author/url")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                    is_admin: None,
+                                    followers: None,
+                                    following: None,
+                                    public_repos: None,
+                                    created_at: None,
+                                },
+                                created_at,
+                                updated_at,
+                                reply_to: None,
+                                url: c.get("url").and_then(|v| v.as_str()).map(String::from),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            threads.push(ReviewThread {
+                id,
+                path,
+                line,
+                is_resolved,
+                is_outdated,
+                comments,
+            });
+        }
+        Ok(threads)
+    }
+
+    async fn reply_pr_review_thread(
+        &self,
+        number: u64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        let trimmed = thread_id.trim();
+        if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            #[derive(Serialize)]
+            struct Body<'a> {
+                body: &'a str,
+            }
+            let path = self.repo_path(&format!(
+                "/pulls/{number}/comments/{}/replies",
+                encode_segment(trimmed)
+            ));
+            let raw: GhComment = self.http.post_json(&path, &Body { body }).await?;
+            return Ok(raw.into_model());
+        }
+        let gql_path = self
+            .repo_ref
+            .api_base_url
+            .strip_suffix("/api/v3")
+            .map(|prefix| format!("{prefix}/api/graphql"))
+            .unwrap_or_else(|| "/graphql".to_string());
+        let mutation = r#"mutation($threadId: ID!, $body: String!) {
+            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+                comment {
+                    databaseId
+                    id
+                    body
+                    createdAt
+                    updatedAt
+                    url
+                    author { login avatarUrl url }
+                }
+            }
+        }"#;
+        let payload = serde_json::json!({
+            "query": mutation,
+            "variables": { "threadId": trimmed, "body": body }
+        });
+        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
+        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::Decode {
+                context: "github graphql addPullRequestReviewThreadReply".to_string(),
+                message: msg,
+            });
+        }
+        let c = resp
+            .pointer("/data/addPullRequestReviewThreadReply/comment")
+            .ok_or_else(|| Error::Decode {
+                context: "github graphql reply".to_string(),
+                message: "missing comment in GraphQL response".to_string(),
+            })?;
+        let cid = c
+            .get("databaseId")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.to_string())
+            .or_else(|| c.get("id").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_default();
+        let created_at = c
+            .get("createdAt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let updated_at = c
+            .get("updatedAt")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        Ok(Comment {
+            id: cid,
+            body: c
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or(body)
+                .to_string(),
+            author: User {
+                username: c
+                    .pointer("/author/login")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ghost")
+                    .to_string(),
+                name: None,
+                email: None,
+                avatar_url: c
+                    .pointer("/author/avatarUrl")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                bio: None,
+                location: None,
+                company: None,
+                blog: None,
+                url: c
+                    .pointer("/author/url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                is_admin: None,
+                followers: None,
+                following: None,
+                public_repos: None,
+                created_at: None,
+            },
+            created_at,
+            updated_at,
+            reply_to: Some(trimmed.to_string()),
+            url: c.get("url").and_then(|v| v.as_str()).map(String::from),
+        })
+    }
+
+    async fn resolve_pr_review_thread(
+        &self,
+        _number: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<()> {
+        let gql_path = self
+            .repo_ref
+            .api_base_url
+            .strip_suffix("/api/v3")
+            .map(|prefix| format!("{prefix}/api/graphql"))
+            .unwrap_or_else(|| "/graphql".to_string());
+        let mutation = if resolved {
+            r#"mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }"#
+        } else {
+            r#"mutation($threadId: ID!) { unresolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }"#
+        };
+        let payload = serde_json::json!({
+            "query": mutation,
+            "variables": { "threadId": thread_id }
+        });
+        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
+        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Error::Decode {
+                context: "github graphql resolveReviewThread".to_string(),
+                message: msg,
+            });
+        }
+        Ok(())
     }
 
     async fn request_json(

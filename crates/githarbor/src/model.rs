@@ -1054,3 +1054,16 @@ pub fn normalize_reaction_content(raw: &str) -> String {
         other => other.to_string(),
     }
 }
+
+/// Line-level code review discussion thread on a pull / merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReviewThread {
+    /// Forge-specific thread or discussion identifier (used for replying and resolving).
+    pub id: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<Comment>,
+}

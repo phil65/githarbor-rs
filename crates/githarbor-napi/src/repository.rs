@@ -714,6 +714,141 @@ impl JsRepository {
     }
 
     #[napi]
+    pub async fn update_issue_comment(
+        &self,
+        number: u32,
+        comment_id: String,
+        body: String,
+    ) -> napi::Result<JsComment> {
+        self.inner
+            .update_issue_comment(u64::from(number), &comment_id, &body)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn delete_issue_comment(&self, number: u32, comment_id: String) -> napi::Result<()> {
+        self.inner
+            .delete_issue_comment(u64::from(number), &comment_id)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn update_pr_comment(
+        &self,
+        number: u32,
+        comment_id: String,
+        body: String,
+    ) -> napi::Result<JsComment> {
+        self.inner
+            .update_pr_comment(u64::from(number), &comment_id, &body)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn delete_pr_comment(&self, number: u32, comment_id: String) -> napi::Result<()> {
+        self.inner
+            .delete_pr_comment(u64::from(number), &comment_id)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_comment_reactions(
+        &self,
+        number: u32,
+        comment_id: String,
+        is_pr: Option<bool>,
+    ) -> napi::Result<Vec<JsReaction>> {
+        let items = self
+            .inner
+            .list_comment_reactions(u64::from(number), &comment_id, is_pr.unwrap_or(false))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn add_comment_reaction(
+        &self,
+        number: u32,
+        comment_id: String,
+        content: String,
+        is_pr: Option<bool>,
+    ) -> napi::Result<JsReaction> {
+        self.inner
+            .add_comment_reaction(
+                u64::from(number),
+                &comment_id,
+                &content,
+                is_pr.unwrap_or(false),
+            )
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn remove_comment_reaction(
+        &self,
+        number: u32,
+        comment_id: String,
+        reaction: String,
+        is_pr: Option<bool>,
+    ) -> napi::Result<()> {
+        self.inner
+            .remove_comment_reaction(
+                u64::from(number),
+                &comment_id,
+                &reaction,
+                is_pr.unwrap_or(false),
+            )
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_pr_review_threads(&self, number: u32) -> napi::Result<Vec<JsReviewThread>> {
+        let items = self
+            .inner
+            .list_pr_review_threads(u64::from(number))
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn reply_pr_review_thread(
+        &self,
+        number: u32,
+        thread_id: String,
+        body: String,
+    ) -> napi::Result<JsComment> {
+        self.inner
+            .reply_pr_review_thread(u64::from(number), &thread_id, &body)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn resolve_pr_review_thread(
+        &self,
+        number: u32,
+        thread_id: String,
+        resolved: Option<bool>,
+    ) -> napi::Result<()> {
+        self.inner
+            .resolve_pr_review_thread(u64::from(number), &thread_id, resolved.unwrap_or(true))
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub async fn update_pull_request(
         &self,
         number: u32,

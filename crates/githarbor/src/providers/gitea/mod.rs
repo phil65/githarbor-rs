@@ -17,9 +17,9 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
+    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
     normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -1177,6 +1177,226 @@ impl ForgeRepository for GiteaRepository {
 
     async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
         self.remove_issue_reaction(number, reaction).await
+    }
+
+    async fn update_issue_comment(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+        let path = self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)));
+        let raw: GtComment = self.http.patch_json(&path, &Body { body }).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_issue_comment(&self, _number: u64, comment_id: &str) -> Result<()> {
+        let path = self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)));
+        self.http.delete(&path).await
+    }
+
+    async fn update_pr_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        self.update_issue_comment(number, comment_id, body).await
+    }
+
+    async fn delete_pr_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        self.delete_issue_comment(number, comment_id).await
+    }
+
+    async fn list_comment_reactions(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        _is_pr: bool,
+    ) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GtReaction {
+            user: Option<GtUser>,
+            content: String,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions",
+            encode_segment(comment_id)
+        ));
+        let raw: Vec<GtReaction> = self.http.get_json(&path, &[]).await?;
+        Ok(raw
+            .into_iter()
+            .map(|r| Reaction {
+                id: None,
+                content: normalize_reaction_content(&r.content),
+                user: r.user.map(GtUser::into_model),
+                created_at: r.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_comment_reaction(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        content: &str,
+        _is_pr: bool,
+    ) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        #[derive(Deserialize)]
+        struct GtReaction {
+            user: Option<GtUser>,
+            content: String,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions",
+            encode_segment(comment_id)
+        ));
+        let raw: GtReaction = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    content: normalize_reaction_content(content),
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: None,
+            content: normalize_reaction_content(&raw.content),
+            user: raw.user.map(GtUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_comment_reaction(
+        &self,
+        _number: u64,
+        comment_id: &str,
+        reaction: &str,
+        _is_pr: bool,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body {
+            content: String,
+        }
+        let path = self.repo_path(&format!(
+            "/issues/comments/{}/reactions",
+            encode_segment(comment_id)
+        ));
+        let body = Body {
+            content: normalize_reaction_content(reaction),
+        };
+        self.http.delete_with_body(&path, Some(&body)).await
+    }
+
+    async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        #[derive(Deserialize)]
+        struct GtReview {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct GtReviewComment {
+            id: u64,
+            body: String,
+            path: Option<String>,
+            position: Option<u64>,
+            original_position: Option<u64>,
+            user: Option<GtUser>,
+            created_at: Option<DateTime<Utc>>,
+            updated_at: Option<DateTime<Utc>>,
+            html_url: Option<String>,
+            resolver: Option<serde_json::Value>,
+        }
+        let reviews_path = self.repo_path(&format!("/pulls/{number}/reviews"));
+        let reviews: Vec<GtReview> = self.http.get_json(&reviews_path, &[]).await?;
+        let mut grouped: BTreeMap<(Option<String>, Option<u64>), ReviewThread> = BTreeMap::new();
+        for rev in reviews {
+            let comments_path =
+                self.repo_path(&format!("/pulls/{number}/reviews/{}/comments", rev.id));
+            let items: Vec<GtReviewComment> = self
+                .http
+                .get_json(&comments_path, &[])
+                .await
+                .unwrap_or_default();
+            for item in items {
+                let line = item.position.or(item.original_position);
+                let key = (item.path.clone(), line);
+                let is_resolved = item.resolver.is_some();
+                let comment = Comment {
+                    id: item.id.to_string(),
+                    body: item.body,
+                    author: item.user.map(GtUser::into_model).unwrap_or_else(|| User {
+                        username: "ghost".to_string(),
+                        name: None,
+                        email: None,
+                        avatar_url: None,
+                        bio: None,
+                        location: None,
+                        company: None,
+                        blog: None,
+                        url: None,
+                        is_admin: None,
+                        followers: None,
+                        following: None,
+                        public_repos: None,
+                        created_at: None,
+                    }),
+                    created_at: item.created_at.unwrap_or_else(Utc::now),
+                    updated_at: item.updated_at,
+                    reply_to: None,
+                    url: item.html_url,
+                };
+                grouped
+                    .entry(key)
+                    .and_modify(|t| {
+                        t.is_resolved = t.is_resolved || is_resolved;
+                        t.comments.push(comment.clone());
+                    })
+                    .or_insert_with(|| ReviewThread {
+                        id: item.id.to_string(),
+                        path: item.path,
+                        line,
+                        is_resolved,
+                        is_outdated: false,
+                        comments: vec![comment],
+                    });
+            }
+        }
+        Ok(grouped.into_values().collect())
+    }
+
+    async fn reply_pr_review_thread(
+        &self,
+        _number: u64,
+        _thread_id: &str,
+        _body: &str,
+    ) -> Result<Comment> {
+        Err(Error::NotSupported {
+            feature: "reply_pr_review_thread",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn resolve_pr_review_thread(
+        &self,
+        _number: u64,
+        _thread_id: &str,
+        _resolved: bool,
+    ) -> Result<()> {
+        Err(Error::NotSupported {
+            feature: "resolve_pr_review_thread",
+            forge: ForgeKind::Gitea,
+        })
     }
 
     async fn request_json(

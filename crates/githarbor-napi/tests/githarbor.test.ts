@@ -198,7 +198,9 @@ beforeAll(() => {
       if (
         req.method === "DELETE" &&
         (url.pathname === "/repos/phil65/githarbor/issues/1/reactions/77" ||
-          url.pathname === "/repos/phil65/githarbor/issues/1/reactions/88")
+          url.pathname === "/repos/phil65/githarbor/issues/1/reactions/88" ||
+          url.pathname === "/repos/phil65/githarbor/issues/comments/500" ||
+          url.pathname === "/repos/phil65/githarbor/issues/comments/500/reactions/91")
       ) {
         return new Response(null, { status: 204 });
       }
@@ -355,6 +357,87 @@ beforeAll(() => {
           html_url: "https://codeberg.org/forgejo/forgejo",
         });
       }
+      if (req.method === "PATCH" && url.pathname === "/repos/phil65/githarbor/issues/comments/500") {
+        return req.json().then((body) =>
+          Response.json({
+            id: 500,
+            body: body.body,
+            user: { login: "phil65" },
+            created_at: "2026-01-01T00:00:00Z",
+          }),
+        );
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/issues/comments/500/reactions"
+      ) {
+        return Response.json([{ id: 91, content: "eyes", user: { login: "phil65" } }]);
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/repos/phil65/githarbor/issues/comments/500/reactions"
+      ) {
+        return req.json().then((body) =>
+          Response.json(
+            { id: 92, content: body.content, user: { login: "phil65" } },
+            { status: 201 },
+          ),
+        );
+      }
+      if (req.method === "POST" && url.pathname === "/graphql") {
+        return req.text().then((text) => {
+          if (text.includes("addPullRequestReviewThreadReply")) {
+            return Response.json({
+              data: {
+                addPullRequestReviewThreadReply: {
+                  comment: {
+                    databaseId: 701,
+                    id: "PRRC_701",
+                    body: "Fixed!",
+                    createdAt: "2026-01-02T00:00:00Z",
+                    author: { login: "phil65" },
+                  },
+                },
+              },
+            });
+          }
+          if (text.includes("resolveReviewThread")) {
+            return Response.json({
+              data: { resolveReviewThread: { thread: { isResolved: true } } },
+            });
+          }
+          return Response.json({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    nodes: [
+                      {
+                        id: "PRRT_1",
+                        isResolved: false,
+                        isOutdated: false,
+                        path: "src/lib.rs",
+                        line: 10,
+                        comments: {
+                          nodes: [
+                            {
+                              databaseId: 700,
+                              id: "PRRC_700",
+                              body: "nit",
+                              createdAt: "2026-01-01T00:00:00Z",
+                              author: { login: "reviewer" },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          });
+        });
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -475,6 +558,24 @@ describe("githarbor-napi", () => {
     expect(addedRx.content).toBe("rocket");
     await repo.removeIssueReaction(1, "+1");
     await repo.removePrReaction(1, "88");
+
+    const edited = await repo.updateIssueComment(1, "500", "updated body");
+    expect(edited.body).toBe("updated body");
+    await repo.deleteIssueComment(1, "500");
+
+    const crx = await repo.listCommentReactions(1, "500");
+    expect(crx[0]!.content).toBe("eyes");
+    const addedCrx = await repo.addCommentReaction(1, "500", "+1");
+    expect(addedCrx.id).toBe("92");
+    await repo.removeCommentReaction(1, "500", "eyes");
+
+    const threads = await repo.listPrReviewThreads(7);
+    expect(threads.length).toBe(1);
+    expect(threads[0]!.id).toBe("PRRT_1");
+    expect(threads[0]!.isResolved).toBe(false);
+    const reply = await repo.replyPrReviewThread(7, "PRRT_1", "Fixed!");
+    expect(reply.id).toBe("701");
+    await repo.resolvePrReviewThread(7, "PRRT_1", true);
   });
 
   test("resolves local .git/config remote", () => {

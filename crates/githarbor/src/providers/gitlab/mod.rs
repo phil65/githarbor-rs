@@ -17,9 +17,9 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
+    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob, WorkflowRun,
     normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -1382,6 +1382,276 @@ impl ForgeRepository for GitLabRepository {
     async fn remove_pr_reaction(&self, number: u64, reaction: &str) -> Result<()> {
         self.remove_award_emoji("merge_requests", number, reaction)
             .await
+    }
+
+    async fn update_issue_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+        let path = self.project_path(&format!("/issues/{number}/notes/{}", encode_id(comment_id)));
+        let raw: GlNote = self.http.put_json(&path, &Body { body }).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_issue_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        let path = self.project_path(&format!("/issues/{number}/notes/{}", encode_id(comment_id)));
+        self.http.delete(&path).await
+    }
+
+    async fn update_pr_comment(
+        &self,
+        number: u64,
+        comment_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+        let path = self.project_path(&format!(
+            "/merge_requests/{number}/notes/{}",
+            encode_id(comment_id)
+        ));
+        let raw: GlNote = self.http.put_json(&path, &Body { body }).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_pr_comment(&self, number: u64, comment_id: &str) -> Result<()> {
+        let path = self.project_path(&format!(
+            "/merge_requests/{number}/notes/{}",
+            encode_id(comment_id)
+        ));
+        self.http.delete(&path).await
+    }
+
+    async fn list_comment_reactions(
+        &self,
+        number: u64,
+        comment_id: &str,
+        is_pr: bool,
+    ) -> Result<Vec<Reaction>> {
+        #[derive(Deserialize)]
+        struct GlAward {
+            id: u64,
+            name: String,
+            user: Option<GlUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let kind = if is_pr { "merge_requests" } else { "issues" };
+        let path = self.project_path(&format!(
+            "/{kind}/{number}/notes/{}/award_emoji",
+            encode_id(comment_id)
+        ));
+        let raw: Vec<GlAward> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|a| Reaction {
+                id: Some(a.id.to_string()),
+                content: normalize_reaction_content(&a.name),
+                user: a.user.map(GlUser::into_model),
+                created_at: a.created_at,
+            })
+            .collect())
+    }
+
+    async fn add_comment_reaction(
+        &self,
+        number: u64,
+        comment_id: &str,
+        content: &str,
+        is_pr: bool,
+    ) -> Result<Reaction> {
+        #[derive(Serialize)]
+        struct Body {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct GlAward {
+            id: u64,
+            name: String,
+            user: Option<GlUser>,
+            created_at: Option<DateTime<Utc>>,
+        }
+        let kind = if is_pr { "merge_requests" } else { "issues" };
+        let path = self.project_path(&format!(
+            "/{kind}/{number}/notes/{}/award_emoji",
+            encode_id(comment_id)
+        ));
+        let raw: GlAward = self
+            .http
+            .post_json(
+                &path,
+                &Body {
+                    name: Self::to_gitlab_emoji(content),
+                },
+            )
+            .await?;
+        Ok(Reaction {
+            id: Some(raw.id.to_string()),
+            content: normalize_reaction_content(&raw.name),
+            user: raw.user.map(GlUser::into_model),
+            created_at: raw.created_at,
+        })
+    }
+
+    async fn remove_comment_reaction(
+        &self,
+        number: u64,
+        comment_id: &str,
+        reaction: &str,
+        is_pr: bool,
+    ) -> Result<()> {
+        let kind = if is_pr { "merge_requests" } else { "issues" };
+        let trimmed = reaction.trim();
+        let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            trimmed.to_string()
+        } else {
+            let target = normalize_reaction_content(trimmed);
+            let awards = self
+                .list_comment_reactions(number, comment_id, is_pr)
+                .await?;
+            let matches: Vec<Reaction> =
+                awards.into_iter().filter(|r| r.content == target).collect();
+            let chosen = if matches.len() > 1 {
+                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
+                let my_username = me.map(|u| u.username);
+                matches
+                    .iter()
+                    .find(|r| {
+                        my_username.as_deref().is_some_and(|u_name| {
+                            r.user.as_ref().is_some_and(|u| u.username == u_name)
+                        })
+                    })
+                    .or_else(|| matches.first())
+            } else {
+                matches.first()
+            };
+            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
+                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
+            })?
+        };
+        let path = self.project_path(&format!(
+            "/{kind}/{number}/notes/{}/award_emoji/{}",
+            encode_id(comment_id),
+            encode_id(&award_id)
+        ));
+        self.http.delete(&path).await
+    }
+
+    async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
+        #[derive(Deserialize)]
+        struct GlPosition {
+            new_path: Option<String>,
+            old_path: Option<String>,
+            new_line: Option<u64>,
+            old_line: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct GlDiscussionNote {
+            id: u64,
+            body: String,
+            author: GlUser,
+            created_at: DateTime<Utc>,
+            updated_at: Option<DateTime<Utc>>,
+            #[serde(default)]
+            resolvable: bool,
+            #[serde(default)]
+            resolved: bool,
+            position: Option<GlPosition>,
+        }
+        #[derive(Deserialize)]
+        struct GlDiscussion {
+            id: String,
+            #[serde(default)]
+            individual_note: bool,
+            #[serde(default)]
+            notes: Vec<GlDiscussionNote>,
+        }
+        let path = self.project_path(&format!("/merge_requests/{number}/discussions"));
+        let raw: Vec<GlDiscussion> = self.http.paginate_next_page(&path, &[], None).await?;
+        let mut threads = Vec::new();
+        for disc in raw {
+            let has_resolvable = disc.notes.iter().any(|n| n.resolvable);
+            let has_position = disc.notes.iter().any(|n| n.position.is_some());
+            if disc.individual_note && !has_resolvable && !has_position {
+                continue;
+            }
+            let first_pos = disc.notes.iter().find_map(|n| n.position.as_ref());
+            let file_path =
+                first_pos.and_then(|p| p.new_path.clone().or_else(|| p.old_path.clone()));
+            let line = first_pos.and_then(|p| p.new_line.or(p.old_line));
+            let is_resolved = has_resolvable
+                && disc
+                    .notes
+                    .iter()
+                    .filter(|n| n.resolvable)
+                    .all(|n| n.resolved);
+            let comments = disc
+                .notes
+                .into_iter()
+                .map(|n| Comment {
+                    id: n.id.to_string(),
+                    body: n.body,
+                    author: n.author.into_model(),
+                    created_at: n.created_at,
+                    updated_at: n.updated_at,
+                    reply_to: None,
+                    url: None,
+                })
+                .collect();
+            threads.push(ReviewThread {
+                id: disc.id,
+                path: file_path,
+                line,
+                is_resolved,
+                is_outdated: false,
+                comments,
+            });
+        }
+        Ok(threads)
+    }
+
+    async fn reply_pr_review_thread(
+        &self,
+        number: u64,
+        thread_id: &str,
+        body: &str,
+    ) -> Result<Comment> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            body: &'a str,
+        }
+        let path = self.project_path(&format!(
+            "/merge_requests/{number}/discussions/{}/notes",
+            encode_id(thread_id)
+        ));
+        let raw: GlNote = self.http.post_json(&path, &Body { body }).await?;
+        let mut c = raw.into_model();
+        c.reply_to = Some(thread_id.to_string());
+        Ok(c)
+    }
+
+    async fn resolve_pr_review_thread(
+        &self,
+        number: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct Body {
+            resolved: bool,
+        }
+        let path = self.project_path(&format!(
+            "/merge_requests/{number}/discussions/{}",
+            encode_id(thread_id)
+        ));
+        self.http.put_empty(&path, &Body { resolved }).await
     }
 
     async fn request_json(
