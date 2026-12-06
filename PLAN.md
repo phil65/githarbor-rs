@@ -165,9 +165,9 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
       pairing local branch / working-tree diff with remote `Repository` (`current_pr()`,
       `current_status()`, `create_pr_from_current_branch(...)`, `create_pr_from_local_diff(...)`),
       exposed across Rust, CLI/MCP, Python (`pyo3`), and TypeScript/Bun (`napi-rs`).
-- [ ] Host-scoped CLI credential discovery (`gh` / `glab` / `tea` auth configs, strictly keyed by
+- [x] Host-scoped CLI credential discovery (`gh` / `glab` / `tea` auth configs, strictly keyed by
       hostname).
-- [ ] Release asset upload (`upload_release_asset`) and code/issue search (`search_code`,
+- [x] Release asset upload (`upload_release_asset`) and code/issue search (`search_code`,
       `search_issues`).
 - [x] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
       binaries (GitHub Releases).

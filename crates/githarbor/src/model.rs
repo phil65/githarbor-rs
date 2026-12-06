@@ -48,6 +48,7 @@ impl FromStr for ForgeKind {
 pub struct Capabilities {
     pub workflows: bool,
     pub commit_search: bool,
+    pub code_search: bool,
     pub review_comments: bool,
     pub releases: bool,
     pub languages: bool,
@@ -64,6 +65,7 @@ pub struct ClientOptions {
     pub max_retries: u32,
     pub user_agent: Option<String>,
     pub etag_cache: bool,
+    pub cli_credentials: bool,
 }
 
 impl Default for ClientOptions {
@@ -76,6 +78,7 @@ impl Default for ClientOptions {
             max_retries: 3,
             user_agent: None,
             etag_cache: true,
+            cli_credentials: true,
         }
     }
 }
@@ -90,6 +93,7 @@ impl fmt::Debug for ClientOptions {
             .field("max_retries", &self.max_retries)
             .field("user_agent", &self.user_agent)
             .field("etag_cache", &self.etag_cache)
+            .field("cli_credentials", &self.cli_credentials)
             .finish()
     }
 }
@@ -145,6 +149,12 @@ impl ClientOptions {
     #[must_use]
     pub fn with_etag_cache(mut self, enabled: bool) -> Self {
         self.etag_cache = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_cli_credentials(mut self, enabled: bool) -> Self {
+        self.cli_credentials = enabled;
         self
     }
 }
@@ -836,6 +846,49 @@ pub struct CreateRelease {
     pub target_commitish: Option<String>,
     pub draft: bool,
     pub prerelease: bool,
+}
+
+/// Request to upload a binary asset to an existing release.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UploadReleaseAsset {
+    pub tag_name: String,
+    pub name: String,
+    pub label: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+/// Options for searching issues within a repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SearchIssuesOpts {
+    pub state: Option<IssueStateFilter>,
+    pub labels: Vec<String>,
+    pub limit: Option<usize>,
+}
+
+/// Options for searching code within a repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SearchCodeOpts {
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
+    pub extension: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Single code search match within a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CodeSearchResult {
+    pub path: String,
+    pub name: String,
+    pub sha: Option<String>,
+    pub git_ref: Option<String>,
+    pub line: Option<u64>,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
 }
 
 /// Kind of local change in a Git working tree or index.

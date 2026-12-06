@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand};
 use githarbor::{
     ClientOptions, CreatePrFromLocalDiff, DownloadOpts, ForgeKind, GetLatestReleaseOpts,
     IssueStateFilter, ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
-    MergeMethod, MergePullRequest, PullRequestStateFilter, Repository, open_auto,
-    open_workspace_auto,
+    MergeMethod, MergePullRequest, PullRequestStateFilter, Repository, SearchCodeOpts,
+    SearchIssuesOpts, open_auto, open_workspace_auto,
 };
 
 #[derive(Debug, Parser)]
@@ -28,6 +28,10 @@ pub struct Cli {
     /// Custom API base URL (for self-hosted instances or testing).
     #[arg(long, global = true)]
     pub base_url: Option<String>,
+
+    /// Disable automatic token discovery from gh / glab / tea CLI config files.
+    #[arg(long, global = true)]
+    pub no_cli_credentials: bool,
 
     /// Emit JSON output.
     #[arg(long, global = true)]
@@ -84,6 +88,45 @@ pub enum Command {
         labels: Vec<String>,
         #[arg(long, default_value_t = 30)]
         limit: usize,
+    },
+    /// Search issues within a repository.
+    SearchIssues {
+        query: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        state: Option<IssueStateFilter>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Search code within a repository.
+    SearchCode {
+        query: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long = "ref")]
+        git_ref: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long = "ext")]
+        extension: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Upload a local file as an asset on an existing release.
+    UploadAsset {
+        tag: String,
+        file: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        content_type: Option<String>,
     },
     /// List pull / merge requests.
     Prs {
@@ -244,7 +287,7 @@ pub enum Command {
 }
 
 fn build_opts(cli: &Cli) -> ClientOptions {
-    let mut opts = ClientOptions::default();
+    let mut opts = ClientOptions::default().with_cli_credentials(!cli.no_cli_credentials);
     if let Some(ref t) = cli.token {
         opts = opts.with_token(t.clone());
     }
@@ -376,6 +419,106 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         i.title
                     );
                 }
+            }
+        }
+        Command::SearchIssues {
+            query,
+            repo,
+            state,
+            labels,
+            limit,
+        } => {
+            let issues = open_repo(repo, &cli)
+                .await?
+                .search_issues(
+                    query,
+                    &SearchIssuesOpts {
+                        state: *state,
+                        labels: labels.clone(),
+                        limit: Some(*limit),
+                    },
+                )
+                .await?;
+            if as_json {
+                print_json(&issues)?;
+            } else {
+                for i in issues {
+                    println!(
+                        "#{:<5} [{}] {}",
+                        i.number,
+                        format!("{:?}", i.state).to_lowercase(),
+                        i.title
+                    );
+                }
+            }
+        }
+        Command::SearchCode {
+            query,
+            repo,
+            git_ref,
+            path,
+            extension,
+            limit,
+        } => {
+            let hits = open_repo(repo, &cli)
+                .await?
+                .search_code(
+                    query,
+                    &SearchCodeOpts {
+                        git_ref: git_ref.clone(),
+                        path: path.clone(),
+                        extension: extension.clone(),
+                        limit: Some(*limit),
+                    },
+                )
+                .await?;
+            if as_json {
+                print_json(&hits)?;
+            } else {
+                for h in hits {
+                    let loc = match h.line {
+                        Some(l) => format!("{}:{l}", h.path),
+                        None => h.path.clone(),
+                    };
+                    let preview = h
+                        .snippet
+                        .as_deref()
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if preview.is_empty() {
+                        println!("{loc}");
+                    } else {
+                        println!("{loc}  {preview}");
+                    }
+                }
+            }
+        }
+        Command::UploadAsset {
+            tag,
+            file,
+            repo,
+            name,
+            label,
+            content_type,
+        } => {
+            let asset = open_repo(repo, &cli)
+                .await?
+                .upload_release_asset_file(
+                    tag,
+                    file,
+                    name.as_deref(),
+                    label.as_deref(),
+                    content_type.as_deref(),
+                )
+                .await?;
+            if as_json {
+                print_json(&asset)?;
+            } else {
+                println!(
+                    "uploaded {} ({} bytes) -> {}",
+                    asset.name, asset.size, asset.url
+                );
             }
         }
         Command::Prs { repo, state, limit } => {
@@ -705,6 +848,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 cli.token.clone(),
                 cli.forge,
                 cli.base_url.clone(),
+                !cli.no_cli_credentials,
             )
             .await?;
         }
@@ -744,5 +888,105 @@ mod tests {
         ])
         .unwrap();
         run(cli).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_search_and_upload_asset_work_against_mock() {
+        let server = MockServer::start().await;
+        let upload_url = format!(
+            "{}/uploads/repos/phil65/githarbor/releases/5/assets{{?name,label}}",
+            server.uri()
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{
+                    "number": 7,
+                    "title": "CLI issue hit",
+                    "body": "",
+                    "state": "open"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/search/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items": [{
+                    "name": "lib.rs",
+                    "path": "src/lib.rs",
+                    "sha": "abc",
+                    "text_matches": [{"fragment": "pub fn open"}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/releases/tags/v0.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 5,
+                "upload_url": upload_url,
+                "tag_name": "v0.2.0",
+                "draft": false,
+                "prerelease": false
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/uploads/repos/phil65/githarbor/releases/5/assets"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "artifact.txt",
+                "browser_download_url": "https://github.com/phil65/githarbor/releases/download/v0.2.0/artifact.txt",
+                "size": 4,
+                "download_count": 0
+            })))
+            .mount(&server)
+            .await;
+
+        let cli_issues = Cli::try_parse_from([
+            "githarbor",
+            "--no-cli-credentials",
+            "--base-url",
+            &server.uri(),
+            "search-issues",
+            "CLI",
+            "--repo",
+            "https://github.com/phil65/githarbor",
+        ])
+        .unwrap();
+        run(cli_issues).await.unwrap();
+
+        let cli_code = Cli::try_parse_from([
+            "githarbor",
+            "--base-url",
+            &server.uri(),
+            "search-code",
+            "open",
+            "--repo",
+            "https://github.com/phil65/githarbor",
+        ])
+        .unwrap();
+        run(cli_code).await.unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let asset_file = tmp.path().join("artifact.txt");
+        std::fs::write(&asset_file, b"test").unwrap();
+
+        let cli_upload = Cli::try_parse_from([
+            "githarbor",
+            "--base-url",
+            &server.uri(),
+            "upload-asset",
+            "v0.2.0",
+            asset_file.to_str().unwrap(),
+            "--repo",
+            "https://github.com/phil65/githarbor",
+        ])
+        .unwrap();
+        run(cli_upload).await.unwrap();
     }
 }

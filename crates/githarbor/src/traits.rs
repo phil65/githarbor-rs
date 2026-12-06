@@ -2,13 +2,13 @@ use async_trait::async_trait;
 
 use crate::error::Result;
 use crate::model::{
-    Branch, Capabilities, Comment, Commit, CommitStatus, CompareResult, CreateIssue,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, LanguageStats, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, MergePullRequest, PullRequest, RateLimit, Release, RepoInfo,
-    SearchCommitsOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, User, Workflow,
-    WorkflowRun,
+    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
+    CreateIssue, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue,
+    LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest, RateLimit, Release,
+    RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue,
+    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowRun,
 };
 
 /// Internal provider trait implemented by each Git hosting forge for a repository.
@@ -45,9 +45,15 @@ pub trait ForgeRepository: Send + Sync {
         git_ref: Option<&str>,
         recursive: bool,
     ) -> Result<Vec<FileEntry>>;
+    async fn search_code(
+        &self,
+        query: &str,
+        opts: &SearchCodeOpts,
+    ) -> Result<Vec<CodeSearchResult>>;
 
     async fn get_issue(&self, number: u64) -> Result<Issue>;
     async fn list_issues(&self, opts: &ListIssuesOpts) -> Result<Vec<Issue>>;
+    async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>>;
     async fn create_issue(&self, req: &CreateIssue) -> Result<Issue>;
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue>;
     async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>>;
@@ -73,6 +79,7 @@ pub trait ForgeRepository: Send + Sync {
     async fn get_latest_release(&self, opts: &GetLatestReleaseOpts) -> Result<Release>;
     async fn list_releases(&self, opts: &ListReleasesOpts) -> Result<Vec<Release>>;
     async fn create_release(&self, req: &CreateRelease) -> Result<Release>;
+    async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset>;
 
     async fn list_workflows(&self) -> Result<Vec<Workflow>>;
     async fn get_workflow(&self, workflow_id: &str) -> Result<Workflow>;

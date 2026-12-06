@@ -49,6 +49,59 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path.split("?", 1)[0] == "/search/issues":
+            self._send_json(
+                200,
+                {
+                    "items": [
+                        {"number": 9, "title": "Search hit issue", "body": "match", "state": "open"}
+                    ]
+                },
+            )
+        elif self.path.split("?", 1)[0] == "/search/code":
+            self._send_json(
+                200,
+                {
+                    "items": [
+                        {
+                            "name": "lib.rs",
+                            "path": "src/lib.rs",
+                            "sha": "111",
+                            "html_url": "https://github.com/phil65/githarbor/blob/main/src/lib.rs",
+                            "text_matches": [{"fragment": "pub fn open"}],
+                        }
+                    ]
+                },
+            )
+        elif self.path == "/repos/phil65/githarbor/releases/tags/v0.2.0":
+            host, port = self.server.server_address
+            self._send_json(
+                200,
+                {
+                    "id": 99,
+                    "upload_url": f"http://{host}:{port}/uploads/releases/99/assets{{?name,label}}",
+                    "tag_name": "v0.2.0",
+                    "draft": False,
+                    "prerelease": False,
+                },
+            )
+        else:
+            self._send_json(404, {"message": "Not Found"})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        if self.path.split("?", 1)[0] == "/uploads/releases/99/assets":
+            self._send_json(
+                201,
+                {
+                    "name": "pkg.bin",
+                    "browser_download_url": "https://github.com/phil65/githarbor/releases/download/v0.2.0/pkg.bin",
+                    "size": len(body),
+                    "download_count": 0,
+                    "content_type": self.headers.get("Content-Type"),
+                },
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -107,6 +160,22 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
 
     raw = await repo.request_json("GET", "/repos/phil65/githarbor")
     assert raw["stargazers_count"] == 123
+
+    assert repo.capabilities.code_search is True
+    found_issues = await repo.search_issues("hit", state="open")
+    assert len(found_issues) == 1
+    assert found_issues[0].number == 9
+
+    code_hits = await repo.search_code("open", extension="rs")
+    assert len(code_hits) == 1
+    assert code_hits[0].path == "src/lib.rs"
+    assert code_hits[0].snippet == "pub fn open"
+
+    asset = await repo.upload_release_asset(
+        "v0.2.0", "pkg.bin", b"hello-bin", label="Binary", content_type="application/octet-stream"
+    )
+    assert asset.name == "pkg.bin"
+    assert asset.size == 9
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

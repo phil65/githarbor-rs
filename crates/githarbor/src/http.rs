@@ -67,34 +67,54 @@ pub enum AuthScheme {
     Token,
 }
 
-/// Resolve an API token from explicit options or (only on default hosts) environment variables.
+/// Resolve an API token from explicit options, default-host environment variables,
+/// or host-scoped CLI credential configs (`gh`, `glab`, `tea`).
 ///
-/// Never sends default env tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`, etc.) to custom hosts.
+/// Safety guarantees:
+/// - Explicit `opts.token` always wins.
+/// - Default env tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN`, etc.) are never sent to custom hosts.
+/// - CLI credential discovery is strictly keyed by the effective destination host (from
+///   `opts.base_url` when set, otherwise `host`), preventing cross-host token leakage.
 pub fn resolve_token(
     forge: ForgeKind,
+    host: &str,
     is_default_host: bool,
     opts: &ClientOptions,
 ) -> Option<SecretString> {
     if let Some(ref token) = opts.token {
         return Some(token.clone());
     }
-    if !is_default_host {
-        return None;
-    }
 
-    let env_vars: &[&str] = match forge {
-        ForgeKind::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
-        ForgeKind::GitLab => &["GITLAB_TOKEN"],
-        ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
-    };
+    if is_default_host {
+        let env_vars: &[&str] = match forge {
+            ForgeKind::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
+            ForgeKind::GitLab => &["GITLAB_TOKEN"],
+            ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
+        };
 
-    for var in env_vars {
-        if let Ok(val) = std::env::var(var)
-            && !val.trim().is_empty()
-        {
-            return Some(SecretString::from(val));
+        for var in env_vars {
+            if let Ok(val) = std::env::var(var)
+                && !val.trim().is_empty()
+            {
+                return Some(SecretString::from(val));
+            }
         }
     }
+
+    if opts.cli_credentials {
+        let effective_host = match opts.base_url {
+            Some(ref base) => url::Url::parse(base)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string)),
+            None => Some(host.to_string()),
+        };
+        if let Some(target_host) = effective_host
+            && let Some(token) = crate::credentials::discover_cli_token(forge, &target_host)
+        {
+            return Some(token);
+        }
+    }
+
     None
 }
 
@@ -173,9 +193,21 @@ impl HttpClient {
         }
     }
 
-    fn apply_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn apply_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        overrides: Option<&HeaderMap>,
+    ) -> reqwest::RequestBuilder {
         for (name, value) in &self.extra_headers {
+            if overrides.is_some_and(|o| o.contains_key(name)) {
+                continue;
+            }
             req = req.header(name, value);
+        }
+        if let Some(hdrs) = overrides {
+            for (name, value) in hdrs {
+                req = req.header(name, value);
+            }
         }
         if let Some(ref secret) = self.token {
             let raw = secret.expose_secret();
@@ -211,12 +243,7 @@ impl HttpClient {
 
         for attempt in 0..max_attempts {
             let mut req = self.client.request(method.clone(), &url);
-            req = self.apply_headers(req);
-            if let Some(hdrs) = extra_req_headers {
-                for (k, v) in hdrs {
-                    req = req.header(k, v);
-                }
-            }
+            req = self.apply_headers(req, extra_req_headers);
             if !query.is_empty() {
                 req = req.query(query);
             }
@@ -377,6 +404,63 @@ impl HttpClient {
             )
             .await?;
         Ok(resp.text().await?)
+    }
+
+    pub async fn get_json_with_accept<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        accept: &str,
+    ) -> Result<T> {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(accept) {
+            hdrs.insert(reqwest::header::ACCEPT, hv);
+        }
+        let resp = self
+            .send_raw(Method::GET, path, query, None, Some(&hdrs))
+            .await?;
+        decode_json(path, resp).await
+    }
+
+    /// Execute a `POST` request with raw binary body and explicit `Content-Type`.
+    pub async fn post_bytes<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        let url = self.build_url(path_or_url);
+        let mut req = self.client.request(Method::POST, &url);
+        req = self.apply_headers(req, None);
+        req = req.header(reqwest::header::CONTENT_TYPE, content_type);
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        req = req.body(bytes);
+
+        let resp = req.send().await.map_err(Error::Http)?;
+        self.record_rate_limit(resp.headers());
+        if !resp.status().is_success() {
+            return Err(map_error_response(resp).await);
+        }
+        decode_json(path_or_url, resp).await
+    }
+
+    /// Execute a `POST` request with a single-file `multipart/form-data` payload.
+    pub async fn post_multipart_file<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        field_name: &str,
+        file_name: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<T> {
+        let (boundary, body) =
+            build_multipart_file_body(field_name, file_name, content_type, bytes);
+        let ct = format!("multipart/form-data; boundary={boundary}");
+        self.post_bytes(path_or_url, query, &ct, body).await
     }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -554,6 +638,51 @@ impl HttpClient {
 
         Ok(results)
     }
+}
+
+fn build_multipart_file_body(
+    field_name: &str,
+    file_name: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
+    let mut counter: u64 = 0;
+    let boundary = loop {
+        let candidate = format!("----githarborBoundary{counter:016x}");
+        if !bytes
+            .windows(candidate.len())
+            .any(|w| w == candidate.as_bytes())
+        {
+            break candidate;
+        }
+        counter += 1;
+    };
+
+    let safe_field: String = field_name
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
+        .collect();
+    let safe_file: String = file_name
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
+        .collect();
+    let safe_ct: String = content_type
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
+
+    let mut body = Vec::with_capacity(bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{safe_field}\"; filename=\"{safe_file}\"\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {safe_ct}\r\n\r\n").as_bytes());
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (boundary, body)
 }
 
 async fn decode_json<T: DeserializeOwned>(context: &str, resp: Response) -> Result<T> {
@@ -1033,10 +1162,34 @@ mod tests {
     #[test]
     fn never_reads_env_token_for_custom_host() {
         let opts = ClientOptions::default();
-        assert!(resolve_token(ForgeKind::GitHub, false, &opts).is_none());
+        assert!(resolve_token(ForgeKind::GitHub, "git.corp.internal", false, &opts).is_none());
+
+        // Custom base_url redirects the effective host to 127.0.0.1, so neither default env vars
+        // nor CLI credentials for github.com are sent to the redirected host.
+        let redirected = ClientOptions::default().with_base_url("http://127.0.0.1:9999");
+        assert!(resolve_token(ForgeKind::GitHub, "github.com", false, &redirected).is_none());
 
         let with_explicit = ClientOptions::default().with_token("custom-tok");
-        let resolved = resolve_token(ForgeKind::GitHub, false, &with_explicit).unwrap();
+        let resolved = resolve_token(
+            ForgeKind::GitHub,
+            "git.corp.internal",
+            false,
+            &with_explicit,
+        )
+        .unwrap();
         assert_eq!(resolved.expose_secret(), "custom-tok");
+    }
+
+    #[test]
+    fn multipart_body_avoids_boundary_collision() {
+        let payload = b"contains ----githarborBoundary0000000000000000 inside";
+        let (boundary, body) =
+            build_multipart_file_body("attachment", "tool.tar.gz", "application/gzip", payload);
+        assert_ne!(boundary, "----githarborBoundary0000000000000000");
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains(&format!("--{boundary}\r\n")));
+        assert!(text.contains("name=\"attachment\"; filename=\"tool.tar.gz\""));
+        assert!(text.contains("Content-Type: application/gzip"));
+        assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
     }
 }

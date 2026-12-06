@@ -10,15 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::http::{AuthScheme, HttpClient, encode_segment as encode_id, resolve_token};
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
-    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, FileContent,
-    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
-    PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
+    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
+    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -32,7 +33,12 @@ pub struct GitLabRepository {
 
 impl GitLabRepository {
     pub fn new(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::GitLab, repo_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::GitLab,
+            &repo_ref.host,
+            repo_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &repo_ref.api_base_url,
             AuthScheme::PrivateToken,
@@ -76,6 +82,7 @@ impl ForgeRepository for GitLabRepository {
         Capabilities {
             workflows: true,
             commit_search: true,
+            code_search: true,
             review_comments: true,
             releases: true,
             languages: true,
@@ -395,6 +402,83 @@ impl ForgeRepository for GitLabRepository {
             .collect())
     }
 
+    async fn search_code(
+        &self,
+        query: &str,
+        opts: &SearchCodeOpts,
+    ) -> Result<Vec<CodeSearchResult>> {
+        let mut params = vec![
+            ("scope", "blobs".to_string()),
+            ("search", query.trim().to_string()),
+        ];
+        if let Some(ref r) = opts.git_ref {
+            params.push(("ref", r.clone()));
+        }
+        let has_client_filter = opts.path.is_some() || opts.extension.is_some();
+        let fetch_limit = if has_client_filter { None } else { opts.limit };
+        let raw: Vec<GlBlobSearchHit> = self
+            .http
+            .paginate_next_page(&self.project_path("/search"), &params, fetch_limit)
+            .await?;
+
+        let path_filter = opts
+            .path
+            .as_deref()
+            .map(|p| p.trim().trim_matches('/').to_string())
+            .filter(|p| !p.is_empty());
+        let ext_filter = opts
+            .extension
+            .as_deref()
+            .map(|e| format!(".{}", e.trim().trim_start_matches('.').to_ascii_lowercase()))
+            .filter(|e| e.len() > 1);
+
+        let web_base = self.repo_ref.web_base_url.trim_end_matches('/');
+        let mut results: Vec<CodeSearchResult> = raw
+            .into_iter()
+            .filter_map(|h| {
+                let path = h.path.or(h.filename)?;
+                if let Some(ref pf) = path_filter
+                    && !path.starts_with(pf.as_str())
+                    && !path.contains(pf.as_str())
+                {
+                    return None;
+                }
+                if let Some(ref ef) = ext_filter
+                    && !path.to_ascii_lowercase().ends_with(ef.as_str())
+                {
+                    return None;
+                }
+                let name = h
+                    .basename
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+                let url = h.git_ref.as_deref().map(|r| {
+                    let base = format!(
+                        "{web_base}/{}/{}/-/blob/{r}/{path}",
+                        self.repo_ref.owner, self.repo_ref.name
+                    );
+                    match h.startline {
+                        Some(line) if line > 0 => format!("{base}#L{line}"),
+                        _ => base,
+                    }
+                });
+                Some(CodeSearchResult {
+                    path,
+                    name,
+                    sha: h.id,
+                    git_ref: h.git_ref,
+                    line: h.startline,
+                    snippet: h.data,
+                    url,
+                })
+            })
+            .collect();
+
+        if let Some(max) = opts.limit {
+            results.truncate(max);
+        }
+        Ok(results)
+    }
+
     async fn get_issue(&self, number: u64) -> Result<Issue> {
         let path = self.project_path(&format!("/issues/{number}"));
         let raw: GlIssue = self.http.get_json(&path, &[]).await?;
@@ -414,6 +498,26 @@ impl ForgeRepository for GitLabRepository {
         let raw: Vec<GlIssue> = self
             .http
             .paginate_next_page(&self.project_path("/issues"), &query, opts.limit)
+            .await?;
+        Ok(raw.into_iter().map(GlIssue::into_model).collect())
+    }
+
+    async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
+        let mut params = vec![("search", query.trim().to_string())];
+        if let Some(state) = opts.state {
+            let s = match state {
+                IssueStateFilter::Open => "opened",
+                IssueStateFilter::Closed => "closed",
+                IssueStateFilter::All => "all",
+            };
+            params.push(("state", s.to_string()));
+        }
+        if !opts.labels.is_empty() {
+            params.push(("labels", opts.labels.join(",")));
+        }
+        let raw: Vec<GlIssue> = self
+            .http
+            .paginate_next_page(&self.project_path("/issues"), &params, opts.limit)
             .await?;
         Ok(raw.into_iter().map(GlIssue::into_model).collect())
     }
@@ -800,6 +904,79 @@ impl ForgeRepository for GitLabRepository {
         Ok(raw.into_model())
     }
 
+    async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
+        let ct = req
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let uploaded: GlUploadResp = self
+            .http
+            .post_multipart_file(
+                &self.project_path("/uploads"),
+                &[],
+                "file",
+                &req.name,
+                ct,
+                &req.bytes,
+            )
+            .await?;
+
+        let web_base = self.repo_ref.web_base_url.trim_end_matches('/');
+        let asset_url = if let Some(fp) = uploaded.full_path.filter(|s| !s.trim().is_empty()) {
+            if fp.starts_with("http://") || fp.starts_with("https://") {
+                fp
+            } else {
+                format!("{web_base}/{}", fp.trim_start_matches('/'))
+            }
+        } else if let Some(u) = uploaded.url.filter(|s| !s.trim().is_empty()) {
+            if u.starts_with("http://") || u.starts_with("https://") {
+                u
+            } else {
+                format!(
+                    "{web_base}/{}/{}/{}",
+                    self.repo_ref.owner,
+                    self.repo_ref.name,
+                    u.trim_start_matches('/')
+                )
+            }
+        } else {
+            return Err(Error::Decode {
+                context: self.project_path("/uploads"),
+                message: "upload response missing full_path and url".into(),
+            });
+        };
+
+        #[derive(Serialize)]
+        struct LinkBody<'a> {
+            name: &'a str,
+            url: &'a str,
+        }
+        let link_path = self.project_path(&format!(
+            "/releases/{}/assets/links",
+            encode_id(&req.tag_name)
+        ));
+        let link: GlReleaseLink = self
+            .http
+            .post_json(
+                &link_path,
+                &LinkBody {
+                    name: &req.name,
+                    url: &asset_url,
+                },
+            )
+            .await?;
+
+        Ok(Asset {
+            name: link.name,
+            url: link.direct_asset_url.unwrap_or(link.url),
+            size: req.bytes.len() as u64,
+            download_count: 0,
+            content_type: Some(ct.to_string()),
+            created_at: None,
+            updated_at: None,
+        })
+    }
+
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         let raw: Vec<GlPipelineSummary> = self
             .http
@@ -917,7 +1094,12 @@ pub struct GitLabOwner {
 
 impl GitLabOwner {
     pub fn new(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::GitLab, owner_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::GitLab,
+            &owner_ref.host,
+            owner_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &owner_ref.api_base_url,
             AuthScheme::PrivateToken,
@@ -1527,6 +1709,25 @@ struct GlReleaseAssets {
 struct GlReleaseLink {
     name: String,
     url: String,
+    direct_asset_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GlUploadResp {
+    url: Option<String>,
+    full_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GlBlobSearchHit {
+    basename: Option<String>,
+    data: Option<String>,
+    path: Option<String>,
+    filename: Option<String>,
+    id: Option<String>,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+    startline: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1706,5 +1907,128 @@ mod tests {
         assert_eq!(prs.len(), 1);
         assert_eq!(prs[0].number, 9);
         assert_eq!(prs[0].mergeable, Some(true));
+    }
+
+    #[tokio::test]
+    async fn gitlab_upload_release_asset_and_search() {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+        let pid = "org%2Fsub%2Fapp";
+
+        Mock::given(method("POST"))
+            .and(path(format!("/projects/{pid}/uploads")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "alt": "app.zip",
+                "url": "/uploads/abc/app.zip",
+                "full_path": "/org/sub/app/uploads/abc/app.zip"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(format!("/projects/{pid}/releases/v0.2.0/assets/links")))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "app.zip",
+                "url": "https://gitlab.com/org/sub/app/uploads/abc/app.zip",
+                "direct_asset_url": "https://gitlab.com/org/sub/app/-/releases/v0.2.0/downloads/app.zip"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/{pid}/issues")))
+            .and(query_param("search", "crash"))
+            .and(query_param("state", "opened"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "iid": 4,
+                    "title": "Crash on startup",
+                    "description": "stack trace",
+                    "state": "opened",
+                    "labels": ["bug"]
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/{pid}/search")))
+            .and(query_param("scope", "blobs"))
+            .and(query_param("search", "fn main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "basename": "main.rs",
+                    "data": "fn main() {}",
+                    "path": "src/main.rs",
+                    "id": "sha1",
+                    "ref": "main",
+                    "startline": 12
+                },
+                {
+                    "basename": "README.md",
+                    "data": "fn main example",
+                    "path": "docs/README.md",
+                    "id": "sha2",
+                    "ref": "main",
+                    "startline": 3
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("glpat-test");
+        let repo = open_url("https://gitlab.com/org/sub/app", opts).unwrap();
+        assert!(repo.capabilities().code_search);
+
+        let asset = repo
+            .upload_release_asset(&UploadReleaseAsset {
+                tag_name: "v0.2.0".into(),
+                name: "app.zip".into(),
+                label: None,
+                content_type: Some("application/zip".into()),
+                bytes: b"PK\x03\x04".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(asset.name, "app.zip");
+        assert_eq!(asset.size, 4);
+        assert!(asset.url.ends_with("/downloads/app.zip"));
+
+        let issues = repo
+            .search_issues(
+                "crash",
+                &SearchIssuesOpts {
+                    state: Some(IssueStateFilter::Open),
+                    labels: vec![],
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 4);
+
+        let hits = repo
+            .search_code(
+                "fn main",
+                &SearchCodeOpts {
+                    git_ref: Some("main".into()),
+                    path: Some("src".into()),
+                    extension: Some("rs".into()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/main.rs");
+        assert_eq!(hits[0].line, Some(12));
+        assert_eq!(
+            hits[0].url.as_deref(),
+            Some("https://gitlab.com/org/sub/app/-/blob/main/src/main.rs#L12")
+        );
     }
 }

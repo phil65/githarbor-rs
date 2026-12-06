@@ -2,16 +2,17 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use githarbor::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePrFromCurrentBranch,
-    CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
+    CreatePrFromCurrentBranch, CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DownloadOpts,
     FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
     IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
     ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
     MergePullRequest, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Release, RepoInfo, Repository, ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, User, Workflow, WorkflowRun, Workspace, WorkspaceChange,
+    Release, RepoInfo, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowRun, Workspace, WorkspaceChange,
     WorkspaceChangeKind, WorkspaceStatus,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
@@ -31,6 +32,7 @@ pub struct JsClientOptions {
     pub token: Option<String>,
     pub forge: Option<String>,
     pub base_url: Option<String>,
+    pub cli_credentials: Option<bool>,
 }
 
 fn build_opts(opts: Option<JsClientOptions>) -> NapiResult<ClientOptions> {
@@ -46,6 +48,9 @@ fn build_opts(opts: Option<JsClientOptions>) -> NapiResult<ClientOptions> {
         if let Some(b) = o.base_url {
             out = out.with_base_url(b);
         }
+        if let Some(cc) = o.cli_credentials {
+            out = out.with_cli_credentials(cc);
+        }
     }
     Ok(out)
 }
@@ -54,6 +59,7 @@ fn build_opts(opts: Option<JsClientOptions>) -> NapiResult<ClientOptions> {
 pub struct JsCapabilities {
     pub workflows: bool,
     pub commit_search: bool,
+    pub code_search: bool,
     pub review_comments: bool,
     pub releases: bool,
     pub languages: bool,
@@ -65,12 +71,73 @@ impl From<Capabilities> for JsCapabilities {
         Self {
             workflows: c.workflows,
             commit_search: c.commit_search,
+            code_search: c.code_search,
             review_comments: c.review_comments,
             releases: c.releases,
             languages: c.languages,
             diff_to_pr: c.diff_to_pr,
         }
     }
+}
+
+#[napi(object)]
+pub struct JsCodeSearchResult {
+    pub path: String,
+    pub name: String,
+    pub sha: Option<String>,
+    pub git_ref: Option<String>,
+    pub line: Option<f64>,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<CodeSearchResult> for JsCodeSearchResult {
+    fn from(r: CodeSearchResult) -> Self {
+        Self {
+            path: r.path,
+            name: r.name,
+            sha: r.sha,
+            git_ref: r.git_ref,
+            line: r.line.map(|l| l as f64),
+            snippet: r.snippet,
+            url: r.url,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSearchIssuesOptions {
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSearchCodeOptions {
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
+    pub extension: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsUploadReleaseAssetInput {
+    pub tag_name: String,
+    pub name: String,
+    pub data: Buffer,
+    pub label: Option<String>,
+    pub content_type: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsUploadReleaseAssetFileInput {
+    pub tag_name: String,
+    pub file_path: String,
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub content_type: Option<String>,
 }
 
 #[napi(object)]
@@ -1463,6 +1530,91 @@ impl JsRepository {
             .await
             .map(Into::into)
             .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn upload_release_asset(
+        &self,
+        input: JsUploadReleaseAssetInput,
+    ) -> NapiResult<JsAsset> {
+        self.inner
+            .upload_release_asset(&UploadReleaseAsset {
+                tag_name: input.tag_name,
+                name: input.name,
+                label: input.label,
+                content_type: input.content_type,
+                bytes: input.data.to_vec(),
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn upload_release_asset_file(
+        &self,
+        input: JsUploadReleaseAssetFileInput,
+    ) -> NapiResult<JsAsset> {
+        self.inner
+            .upload_release_asset_file(
+                &input.tag_name,
+                &input.file_path,
+                input.name.as_deref(),
+                input.label.as_deref(),
+                input.content_type.as_deref(),
+            )
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn search_issues(
+        &self,
+        query: String,
+        options: Option<JsSearchIssuesOptions>,
+    ) -> NapiResult<Vec<JsIssue>> {
+        let o = options.unwrap_or_default();
+        let state = match o.state.as_deref() {
+            Some(s) => Some(s.parse::<IssueStateFilter>().map_err(to_napi_err)?),
+            None => None,
+        };
+        let items = self
+            .inner
+            .search_issues(
+                &query,
+                &SearchIssuesOpts {
+                    state,
+                    labels: o.labels.unwrap_or_default(),
+                    limit: o.limit.map(|v| v as usize),
+                },
+            )
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn search_code(
+        &self,
+        query: String,
+        options: Option<JsSearchCodeOptions>,
+    ) -> NapiResult<Vec<JsCodeSearchResult>> {
+        let o = options.unwrap_or_default();
+        let items = self
+            .inner
+            .search_code(
+                &query,
+                &SearchCodeOpts {
+                    git_ref: o.git_ref,
+                    path: o.path,
+                    extension: o.extension,
+                    limit: o.limit.map(|v| v as usize),
+                },
+            )
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
     }
 
     #[napi]

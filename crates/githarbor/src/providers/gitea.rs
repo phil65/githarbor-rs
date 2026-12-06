@@ -10,15 +10,16 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
-    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, FileContent,
-    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
-    PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
+    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
+    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -31,7 +32,12 @@ pub struct GiteaRepository {
 
 impl GiteaRepository {
     pub fn new(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::Gitea, repo_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::Gitea,
+            &repo_ref.host,
+            repo_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &repo_ref.api_base_url,
             AuthScheme::Token,
@@ -73,6 +79,7 @@ impl ForgeRepository for GiteaRepository {
         Capabilities {
             workflows: false,
             commit_search: true,
+            code_search: false,
             review_comments: true,
             releases: true,
             languages: true,
@@ -453,6 +460,17 @@ impl ForgeRepository for GiteaRepository {
             .collect())
     }
 
+    async fn search_code(
+        &self,
+        _query: &str,
+        _opts: &SearchCodeOpts,
+    ) -> Result<Vec<CodeSearchResult>> {
+        Err(Error::NotSupported {
+            feature: "code_search",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
     async fn get_issue(&self, number: u64) -> Result<Issue> {
         let path = self.repo_path(&format!("/issues/{number}"));
         let raw: GtIssue = self.http.get_json(&path, &[]).await?;
@@ -476,6 +494,28 @@ impl ForgeRepository for GiteaRepository {
         let raw: Vec<GtIssue> = self
             .http
             .paginate_link(&self.repo_path("/issues"), &query, opts.limit)
+            .await?;
+        Ok(raw.into_iter().map(GtIssue::into_model).collect())
+    }
+
+    async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
+        let state = match opts.state.unwrap_or(IssueStateFilter::All) {
+            IssueStateFilter::Open => "open",
+            IssueStateFilter::Closed => "closed",
+            IssueStateFilter::All => "all",
+        };
+        let mut params = vec![
+            ("type", "issues".to_string()),
+            ("q", query.trim().to_string()),
+            ("state", state.to_string()),
+            ("limit", "50".to_string()),
+        ];
+        if !opts.labels.is_empty() {
+            params.push(("labels", opts.labels.join(",")));
+        }
+        let raw: Vec<GtIssue> = self
+            .http
+            .paginate_link(&self.repo_path("/issues"), &params, opts.limit)
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -841,6 +881,33 @@ impl ForgeRepository for GiteaRepository {
         Ok(raw.into_model())
     }
 
+    async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
+        let rel_path = self.repo_path(&format!("/releases/tags/{}", encode_segment(&req.tag_name)));
+        let release: GtRelease = self.http.get_json(&rel_path, &[]).await?;
+        let id = release.id.ok_or_else(|| Error::Decode {
+            context: rel_path,
+            message: "release response missing numeric id".into(),
+        })?;
+        let upload_path = self.repo_path(&format!("/releases/{id}/assets"));
+        let ct = req
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let query = vec![("name", req.name.clone())];
+        let raw: GtAsset = self
+            .http
+            .post_multipart_file(
+                &upload_path,
+                &query,
+                "attachment",
+                &req.name,
+                ct,
+                &req.bytes,
+            )
+            .await?;
+        Ok(raw.into_model())
+    }
+
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         Err(Error::NotSupported {
             feature: "workflows",
@@ -945,7 +1012,12 @@ pub struct GiteaOwner {
 
 impl GiteaOwner {
     pub fn new(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::Gitea, owner_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::Gitea,
+            &owner_ref.host,
+            owner_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &owner_ref.api_base_url,
             AuthScheme::Token,
@@ -1544,8 +1616,23 @@ struct GtAsset {
     created_at: Option<DateTime<Utc>>,
 }
 
+impl GtAsset {
+    fn into_model(self) -> Asset {
+        Asset {
+            name: self.name,
+            url: self.browser_download_url,
+            size: self.size,
+            download_count: self.download_count.unwrap_or(0),
+            content_type: None,
+            created_at: self.created_at,
+            updated_at: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct GtRelease {
+    id: Option<u64>,
     tag_name: String,
     name: Option<String>,
     body: Option<String>,
@@ -1574,15 +1661,7 @@ impl GtRelease {
                 .assets
                 .unwrap_or_default()
                 .into_iter()
-                .map(|a| Asset {
-                    name: a.name,
-                    url: a.browser_download_url,
-                    size: a.size,
-                    download_count: a.download_count.unwrap_or(0),
-                    content_type: None,
-                    created_at: a.created_at,
-                    updated_at: None,
-                })
+                .map(GtAsset::into_model)
                 .collect(),
             created_at: self.created_at,
             published_at: self.published_at,
@@ -1669,5 +1748,86 @@ mod tests {
         let cmp = repo.compare_branches("main", "feat").await.unwrap();
         assert_eq!(cmp.total_additions, 3);
         assert_eq!(cmp.commits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn gitea_upload_release_asset_and_search() {
+        use wiremock::matchers::query_param;
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/forgejo/forgejo/releases/tags/v1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 77,
+                "tag_name": "v1.0.0",
+                "name": "v1.0.0",
+                "draft": false,
+                "prerelease": false
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/forgejo/forgejo/releases/77/assets"))
+            .and(query_param("name", "forgejo.bin"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "forgejo.bin",
+                "browser_download_url": "https://codeberg.org/forgejo/forgejo/releases/download/v1.0.0/forgejo.bin",
+                "size": 5,
+                "download_count": 0
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/forgejo/forgejo/issues"))
+            .and(query_param("type", "issues"))
+            .and(query_param("q", "sync"))
+            .and(query_param("state", "all"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "number": 21,
+                    "title": "Mirror sync fails",
+                    "body": "details",
+                    "state": "closed"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("gt_tok");
+        let repo = open_url("https://codeberg.org/forgejo/forgejo", opts).unwrap();
+
+        assert!(!repo.capabilities().code_search);
+        assert!(matches!(
+            repo.search_code("main", &SearchCodeOpts::default()).await,
+            Err(Error::NotSupported {
+                feature: "code_search",
+                forge: ForgeKind::Gitea
+            })
+        ));
+
+        let asset = repo
+            .upload_release_asset(&UploadReleaseAsset {
+                tag_name: "v1.0.0".into(),
+                name: "forgejo.bin".into(),
+                label: None,
+                content_type: None,
+                bytes: b"hello".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(asset.name, "forgejo.bin");
+        assert_eq!(asset.size, 5);
+
+        let issues = repo
+            .search_issues("sync", &SearchIssuesOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 21);
     }
 }

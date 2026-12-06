@@ -67,6 +67,10 @@ export declare class Repository {
   submitPrReview(number: number, event: string, body?: string | undefined | null): Promise<NapiResult<JsComment>>
   mergePullRequest(number: number, options?: JsMergePullRequestInput | undefined | null): Promise<NapiResult<undefined>>
   createRelease(input: JsCreateReleaseInput): Promise<NapiResult<JsRelease>>
+  uploadReleaseAsset(input: JsUploadReleaseAssetInput): Promise<NapiResult<JsAsset>>
+  uploadReleaseAssetFile(input: JsUploadReleaseAssetFileInput): Promise<NapiResult<JsAsset>>
+  searchIssues(query: string, options?: JsSearchIssuesOptions | undefined | null): Promise<NapiResult<Array<JsIssue>>>
+  searchCode(query: string, options?: JsSearchCodeOptions | undefined | null): Promise<NapiResult<Array<JsCodeSearchResult>>>
   requestJson(method: string, path: string, body?: any | undefined | null): Promise<NapiResult<any>>
 }
 export type JsRepository = Repository
@@ -113,6 +117,7 @@ export interface JsBranch {
 export interface JsCapabilities {
   workflows: boolean
   commitSearch: boolean
+  codeSearch: boolean
   reviewComments: boolean
   releases: boolean
   languages: boolean
@@ -123,6 +128,17 @@ export interface JsClientOptions {
   token?: string
   forge?: string
   baseUrl?: string
+  cliCredentials?: boolean
+}
+
+export interface JsCodeSearchResult {
+  path: string
+  name: string
+  sha?: string
+  gitRef?: string
+  line?: number
+  snippet?: string
+  url?: string
 }
 
 export interface JsComment {
@@ -390,6 +406,19 @@ export interface JsRepoInfo {
   pushedAt?: string
 }
 
+export interface JsSearchCodeOptions {
+  gitRef?: string
+  path?: string
+  extension?: string
+  limit?: number
+}
+
+export interface JsSearchIssuesOptions {
+  state?: string
+  labels?: Array<string>
+  limit?: number
+}
+
 export interface JsStatusCheck {
   context: string
   state: string
@@ -422,6 +451,22 @@ export interface JsUpdatePullRequestInput {
   body?: string
   state?: string
   baseBranch?: string
+}
+
+export interface JsUploadReleaseAssetFileInput {
+  tagName: string
+  filePath: string
+  name?: string
+  label?: string
+  contentType?: string
+}
+
+export interface JsUploadReleaseAssetInput {
+  tagName: string
+  name: string
+  data: Buffer
+  label?: string
+  contentType?: string
 }
 
 export interface JsUser {

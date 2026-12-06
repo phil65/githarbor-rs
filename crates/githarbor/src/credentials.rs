@@ -1,0 +1,653 @@
+//! Host-scoped CLI credential discovery for `gh`, `glab`, and `tea`.
+//!
+//! Reads standard CLI configuration files strictly keyed by hostname so tokens are
+//! never leaked across hosts:
+//! - GitHub CLI (`gh`): `$GH_CONFIG_DIR/hosts.yml` or `$XDG_CONFIG_HOME/gh/hosts.yml` or `~/.config/gh/hosts.yml`
+//! - GitLab CLI (`glab`): `$GLAB_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/glab-cli/config.yml` or `~/.config/glab-cli/config.yml`
+//! - Gitea/Forgejo CLI (`tea`): `$TEA_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/tea/config.yml` or `~/.config/tea/config.yml`
+
+use std::collections::HashMap;
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+
+use secrecy::SecretString;
+use url::Url;
+
+use crate::model::ForgeKind;
+
+/// Discover an API token for `(forge, host)` from the corresponding CLI tool's local
+/// configuration file (`gh`, `glab`, or `tea`), strictly matching `host`.
+pub fn discover_cli_token(forge: ForgeKind, host: &str) -> Option<SecretString> {
+    let target_host = normalize_host(host);
+    if target_host.is_empty() {
+        return None;
+    }
+
+    for path in candidate_config_paths(forge) {
+        if let Ok(content) = std::fs::read_to_string(&path)
+            && let Some(token) = parse_cli_config(forge, &content, &target_host)
+        {
+            return Some(SecretString::from(token));
+        }
+    }
+    None
+}
+
+/// Parse a CLI config file's contents for a token matching `(forge, host)`.
+pub(crate) fn parse_cli_config(forge: ForgeKind, content: &str, host: &str) -> Option<String> {
+    let target = normalize_host(host);
+    if target.is_empty() {
+        return None;
+    }
+    match forge {
+        ForgeKind::GitHub => parse_gh_hosts_yml(content, &target),
+        ForgeKind::GitLab => parse_glab_config_yml(content, &target),
+        ForgeKind::Gitea => parse_tea_config_yml(content, &target),
+    }
+}
+
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    match trimmed.as_str() {
+        "www.github.com" => "github.com".to_string(),
+        "www.gitlab.com" => "gitlab.com".to_string(),
+        "www.codeberg.org" => "codeberg.org".to_string(),
+        _ => trimmed,
+    }
+}
+
+fn host_from_url_or_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).ok()?;
+        return parsed.host_str().map(normalize_host);
+    }
+    // Strip optional path or port from bare hostname
+    let before_path = trimmed.split('/').next().unwrap_or(trimmed);
+    let host_only = before_path.split(':').next().unwrap_or(before_path);
+    let normalized = normalize_host(host_only);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn candidate_config_paths(forge: ForgeKind) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    match forge {
+        ForgeKind::GitHub => {
+            if let Some(dir) = non_empty_env("GH_CONFIG_DIR") {
+                paths.push(PathBuf::from(dir).join("hosts.yml"));
+                return paths;
+            }
+            if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+                paths.push(PathBuf::from(xdg).join("gh").join("hosts.yml"));
+            }
+            if let Some(home) = home_dir() {
+                paths.push(home.join(".config").join("gh").join("hosts.yml"));
+            }
+            if let Some(appdata) = non_empty_env("APPDATA") {
+                paths.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
+            }
+        }
+        ForgeKind::GitLab => {
+            if let Some(dir) = non_empty_env("GLAB_CONFIG_DIR") {
+                paths.push(PathBuf::from(dir).join("config.yml"));
+                return paths;
+            }
+            if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+                paths.push(PathBuf::from(xdg).join("glab-cli").join("config.yml"));
+            }
+            if let Some(home) = home_dir() {
+                paths.push(home.join(".config").join("glab-cli").join("config.yml"));
+            }
+            if let Some(appdata) = non_empty_env("APPDATA") {
+                paths.push(PathBuf::from(appdata).join("glab-cli").join("config.yml"));
+            }
+        }
+        ForgeKind::Gitea => {
+            if let Some(dir) = non_empty_env("TEA_CONFIG_DIR") {
+                paths.push(PathBuf::from(dir).join("config.yml"));
+                return paths;
+            }
+            if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+                paths.push(PathBuf::from(xdg).join("tea").join("config.yml"));
+            }
+            if let Some(home) = home_dir() {
+                paths.push(home.join(".config").join("tea").join("config.yml"));
+                #[cfg(target_os = "macos")]
+                paths.push(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("tea")
+                        .join("config.yml"),
+                );
+            }
+            if let Some(appdata) = non_empty_env("APPDATA") {
+                paths.push(PathBuf::from(appdata).join("tea").join("config.yml"));
+            }
+        }
+    }
+    paths
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn home_dir() -> Option<PathBuf> {
+    non_empty_env("HOME")
+        .or_else(|| non_empty_env("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Strip YAML comments outside quotes, returning the line's indent width and trimmed content.
+fn preprocess_yaml_line(raw: &str) -> Option<(usize, &str)> {
+    let line = raw.trim_end_matches('\r');
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    let rest = &line[indent..];
+    if rest.is_empty() || rest.starts_with('#') || rest == "---" || rest == "..." {
+        return None;
+    }
+    let stripped = strip_inline_comment(rest).trim_end();
+    if stripped.is_empty() {
+        return None;
+    }
+    Some((indent, stripped))
+}
+
+fn strip_inline_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_escape = false;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if prev_escape {
+            prev_escape = false;
+            continue;
+        }
+        if in_double && b == b'\\' {
+            prev_escape = true;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+            continue;
+        }
+        if !in_single && b == b'"' {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// Split a `key: value` YAML mapping line into `(unquoted_key, optional_unquoted_value)`.
+fn split_yaml_kv(line: &str) -> Option<(String, Option<String>)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut colon_idx = None;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if !in_double && b == b'\'' {
+            in_single = !in_single;
+        } else if !in_single && b == b'"' {
+            in_double = !in_double;
+        } else if !in_single
+            && !in_double
+            && b == b':'
+            && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace())
+        {
+            colon_idx = Some(i);
+            break;
+        }
+    }
+    let idx = colon_idx?;
+    let key = unquote_yaml(line[..idx].trim())?;
+    let raw_val = line[idx + 1..].trim();
+    let val = if raw_val.is_empty() {
+        None
+    } else {
+        unquote_yaml(raw_val)
+    };
+    Some((key, val))
+}
+
+fn unquote_yaml(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return (!out.trim().is_empty()).then_some(out);
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        let inner = s[1..s.len() - 1].replace("''", "'");
+        return (!inner.trim().is_empty()).then_some(inner);
+    }
+    if matches!(s, "~" | "null" | "NULL" | "Null" | "{}" | "[]") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Parse GitHub CLI `hosts.yml`:
+/// ```yaml
+/// github.com:
+///     user: alice
+///     oauth_token: gho_xxx
+///     users:
+///         alice:
+///             oauth_token: gho_xxx
+/// ```
+fn parse_gh_hosts_yml(content: &str, target_host: &str) -> Option<String> {
+    let mut in_target_host = false;
+    let mut host_child_indent: Option<usize> = None;
+    let mut in_users = false;
+    let mut users_indent: Option<usize> = None;
+    let mut current_user_entry: Option<String> = None;
+    let mut user_entry_indent: Option<usize> = None;
+
+    let mut direct_token: Option<String> = None;
+    let mut active_user: Option<String> = None;
+    let mut user_tokens: HashMap<String, String> = HashMap::new();
+
+    for raw_line in content.lines() {
+        let Some((indent, line)) = preprocess_yaml_line(raw_line) else {
+            continue;
+        };
+
+        if indent == 0 {
+            if in_target_host {
+                break;
+            }
+            if let Some((host_key, None)) = split_yaml_kv(line)
+                && host_from_url_or_host(&host_key).as_deref() == Some(target_host)
+            {
+                in_target_host = true;
+            }
+            continue;
+        }
+
+        if !in_target_host {
+            continue;
+        }
+
+        let child_indent = *host_child_indent.get_or_insert(indent);
+
+        if indent == child_indent {
+            in_users = false;
+            users_indent = None;
+            current_user_entry = None;
+            user_entry_indent = None;
+
+            if let Some((key, val)) = split_yaml_kv(line) {
+                match key.as_str() {
+                    "oauth_token" => {
+                        if let Some(t) = val {
+                            direct_token = Some(t);
+                        }
+                    }
+                    "user" => {
+                        active_user = val;
+                    }
+                    "users" => {
+                        in_users = true;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if in_users && indent > child_indent {
+            let u_indent = *users_indent.get_or_insert(indent);
+            if indent == u_indent {
+                current_user_entry = split_yaml_kv(line).map(|(k, _)| k);
+                user_entry_indent = None;
+            } else if indent > u_indent
+                && let Some(ref uname) = current_user_entry
+            {
+                let field_indent = *user_entry_indent.get_or_insert(indent);
+                if indent == field_indent
+                    && let Some((key, Some(val))) = split_yaml_kv(line)
+                    && key == "oauth_token"
+                {
+                    user_tokens.insert(uname.clone(), val);
+                }
+            }
+        }
+    }
+
+    if let Some(token) = direct_token {
+        return Some(token);
+    }
+    if let Some(ref user) = active_user
+        && let Some(token) = user_tokens.get(user)
+    {
+        return Some(token.clone());
+    }
+    if user_tokens.len() == 1 {
+        return user_tokens.into_values().next();
+    }
+    None
+}
+
+/// Parse GitLab CLI (`glab-cli/config.yml`):
+/// ```yaml
+/// hosts:
+///     gitlab.com:
+///         token: glpat-xxx
+///         api_host: gitlab.com
+/// ```
+fn parse_glab_config_yml(content: &str, target_host: &str) -> Option<String> {
+    let mut in_hosts = false;
+    let mut host_entry_indent: Option<usize> = None;
+    let mut current_host_key: Option<String> = None;
+    let mut current_api_host: Option<String> = None;
+    let mut current_token: Option<String> = None;
+
+    let check_match = |host_key: &Option<String>,
+                       api_host: &Option<String>,
+                       token: &Option<String>|
+     -> Option<String> {
+        let tok = token.as_ref()?;
+        let key_matches = host_key
+            .as_deref()
+            .and_then(host_from_url_or_host)
+            .as_deref()
+            == Some(target_host);
+        let api_matches = api_host
+            .as_deref()
+            .and_then(host_from_url_or_host)
+            .as_deref()
+            == Some(target_host);
+        (key_matches || api_matches).then(|| tok.clone())
+    };
+
+    for raw_line in content.lines() {
+        let Some((indent, line)) = preprocess_yaml_line(raw_line) else {
+            continue;
+        };
+
+        if indent == 0 {
+            if in_hosts {
+                if let Some(tok) = check_match(&current_host_key, &current_api_host, &current_token)
+                {
+                    return Some(tok);
+                }
+                in_hosts = false;
+                host_entry_indent = None;
+                current_host_key = None;
+                current_api_host = None;
+                current_token = None;
+            }
+            if let Some((key, None)) = split_yaml_kv(line)
+                && key == "hosts"
+            {
+                in_hosts = true;
+            }
+            continue;
+        }
+
+        if !in_hosts {
+            continue;
+        }
+
+        let entry_indent = *host_entry_indent.get_or_insert(indent);
+        if indent == entry_indent {
+            if let Some(tok) = check_match(&current_host_key, &current_api_host, &current_token) {
+                return Some(tok);
+            }
+            current_host_key = split_yaml_kv(line).map(|(k, _)| k);
+            current_api_host = None;
+            current_token = None;
+        } else if indent > entry_indent
+            && current_host_key.is_some()
+            && let Some((key, val)) = split_yaml_kv(line)
+        {
+            match key.as_str() {
+                "token" => current_token = val,
+                "api_host" => current_api_host = val,
+                _ => {}
+            }
+        }
+    }
+
+    check_match(&current_host_key, &current_api_host, &current_token)
+}
+
+/// Parse Gitea / Forgejo CLI (`tea/config.yml`):
+/// ```yaml
+/// logins:
+/// - name: codeberg
+///   url: https://codeberg.org
+///   token: abc123
+///   default: true
+/// ```
+fn parse_tea_config_yml(content: &str, target_host: &str) -> Option<String> {
+    #[derive(Default)]
+    struct TeaLogin {
+        url: Option<String>,
+        token: Option<String>,
+        is_default: bool,
+    }
+
+    let mut in_logins = false;
+    let mut logins: Vec<TeaLogin> = Vec::new();
+
+    for raw_line in content.lines() {
+        let Some((indent, line)) = preprocess_yaml_line(raw_line) else {
+            continue;
+        };
+
+        if indent == 0 && !line.starts_with("- ") && line != "-" {
+            if let Some((key, val)) = split_yaml_kv(line) {
+                in_logins = key == "logins" && val.is_none();
+            } else {
+                in_logins = false;
+            }
+            continue;
+        }
+
+        if !in_logins {
+            continue;
+        }
+
+        let kv_part = if let Some(after_dash) = line.strip_prefix("- ") {
+            logins.push(TeaLogin::default());
+            after_dash.trim_start()
+        } else if line == "-" {
+            logins.push(TeaLogin::default());
+            continue;
+        } else {
+            line
+        };
+
+        if let Some(cur) = logins.last_mut()
+            && let Some((key, val)) = split_yaml_kv(kv_part)
+        {
+            match key.as_str() {
+                "url" => cur.url = val,
+                "token" => cur.token = val,
+                "default" => {
+                    cur.is_default = val
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut first_match: Option<String> = None;
+    for login in logins {
+        let Some(token) = login.token else {
+            continue;
+        };
+        let host_matches = login
+            .url
+            .as_deref()
+            .and_then(host_from_url_or_host)
+            .as_deref()
+            == Some(target_host);
+        if !host_matches {
+            continue;
+        }
+        if login.is_default {
+            return Some(token);
+        }
+        if first_match.is_none() {
+            first_match = Some(token);
+        }
+    }
+    first_match
+}
+
+/// Discover a CLI token from an explicit file path (primarily for tests).
+#[cfg(test)]
+pub(crate) fn discover_cli_token_from_file(
+    forge: ForgeKind,
+    host: &str,
+    path: &Path,
+) -> Option<SecretString> {
+    let content = std::fs::read_to_string(path).ok()?;
+    parse_cli_config(forge, &content, host).map(SecretString::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::ExposeSecret;
+
+    #[test]
+    fn parses_gh_hosts_direct_and_multi_user() {
+        let yaml = r#"
+github.com:
+    git_protocol: https
+    user: alice
+    users:
+        bob:
+            oauth_token: gho_bob_token
+        alice:
+            oauth_token: gho_alice_token
+ghe.corp.internal:
+    oauth_token: "ghp_corp_secret" # inline comment
+    user: dev
+empty.example.com:
+    oauth_token: ""
+    user: nobody
+"#;
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitHub, yaml, "github.com").as_deref(),
+            Some("gho_alice_token")
+        );
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitHub, yaml, "WWW.GITHUB.COM").as_deref(),
+            Some("gho_alice_token")
+        );
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitHub, yaml, "ghe.corp.internal").as_deref(),
+            Some("ghp_corp_secret")
+        );
+        // Never leaks github.com credentials to another host
+        assert!(parse_cli_config(ForgeKind::GitHub, yaml, "other.example.com").is_none());
+        assert!(parse_cli_config(ForgeKind::GitHub, yaml, "empty.example.com").is_none());
+    }
+
+    #[test]
+    fn parses_glab_config_strictly_by_host() {
+        let yaml = r#"
+git_protocol: ssh
+hosts:
+    gitlab.com:
+        token: glpat-public-123
+        api_host: gitlab.com
+    git.corp.local:
+        token: 'glpat-corp-456'
+        api_host: api.git.corp.local
+    invent.kde.org:
+        token: ""
+"#;
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitLab, yaml, "gitlab.com").as_deref(),
+            Some("glpat-public-123")
+        );
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitLab, yaml, "git.corp.local").as_deref(),
+            Some("glpat-corp-456")
+        );
+        assert_eq!(
+            parse_cli_config(ForgeKind::GitLab, yaml, "api.git.corp.local").as_deref(),
+            Some("glpat-corp-456")
+        );
+        assert!(parse_cli_config(ForgeKind::GitLab, yaml, "invent.kde.org").is_none());
+        assert!(parse_cli_config(ForgeKind::GitLab, yaml, "salsa.debian.org").is_none());
+    }
+
+    #[test]
+    fn parses_tea_config_and_prefers_default_login() {
+        let yaml = r#"
+logins:
+- name: codeberg-secondary
+  url: https://codeberg.org/
+  token: tea_secondary
+  default: false
+- name: codeberg-main
+  url: https://codeberg.org
+  token: tea_primary
+  default: true
+- name: corp-forgejo
+  url: https://git.corp.internal:3000
+  token: tea_corp
+  default: false
+preferences:
+  editor: true
+"#;
+        assert_eq!(
+            parse_cli_config(ForgeKind::Gitea, yaml, "codeberg.org").as_deref(),
+            Some("tea_primary")
+        );
+        assert_eq!(
+            parse_cli_config(ForgeKind::Gitea, yaml, "git.corp.internal").as_deref(),
+            Some("tea_corp")
+        );
+        assert!(parse_cli_config(ForgeKind::Gitea, yaml, "projects.blender.org").is_none());
+    }
+
+    #[test]
+    fn reads_config_from_disk_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("hosts.yml");
+        std::fs::write(&file, "github.com:\n  oauth_token: gho_disk_token\n").unwrap();
+
+        let tok = discover_cli_token_from_file(ForgeKind::GitHub, "github.com", &file).unwrap();
+        assert_eq!(tok.expose_secret(), "gho_disk_token");
+        assert!(discover_cli_token_from_file(ForgeKind::GitHub, "127.0.0.1", &file).is_none());
+    }
+}

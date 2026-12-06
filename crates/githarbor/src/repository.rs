@@ -1,14 +1,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::{
-    Branch, Capabilities, Comment, Commit, CommitStatus, CompareResult, CreateIssue,
-    CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease,
-    DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
-    Issue, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest, RateLimit, Release,
-    RepoInfo, SearchCommitsOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, User, Workflow,
+    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
+    CreateIssue, CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment,
+    CreateRelease, DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, LanguageStats, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest,
+    RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
     WorkflowRun,
 };
 use crate::traits::ForgeRepository;
@@ -129,6 +130,14 @@ impl Repository {
         self.inner.list_tree(path, git_ref, recursive).await
     }
 
+    pub async fn search_code(
+        &self,
+        query: &str,
+        opts: &SearchCodeOpts,
+    ) -> Result<Vec<CodeSearchResult>> {
+        self.inner.search_code(query, opts).await
+    }
+
     /// Download a single file or directory from the repository to a local destination path.
     pub async fn download(
         &self,
@@ -189,6 +198,10 @@ impl Repository {
 
     pub async fn list_issues(&self, opts: &ListIssuesOpts) -> Result<Vec<Issue>> {
         self.inner.list_issues(opts).await
+    }
+
+    pub async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
+        self.inner.search_issues(query, opts).await
     }
 
     pub async fn create_issue(&self, req: &CreateIssue) -> Result<Issue> {
@@ -297,6 +310,48 @@ impl Repository {
         self.inner.create_release(req).await
     }
 
+    pub async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
+        self.inner.upload_release_asset(req).await
+    }
+
+    /// Read a local file from disk and upload it as an asset to an existing release.
+    pub async fn upload_release_asset_file(
+        &self,
+        tag_name: &str,
+        file_path: impl AsRef<Path>,
+        name: Option<&str>,
+        label: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Result<Asset> {
+        let path = file_path.as_ref();
+        let asset_name = match name {
+            Some(n) if !n.trim().is_empty() => n.to_string(),
+            _ => path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    Error::Validation(format!(
+                        "cannot determine asset filename from path '{}'",
+                        path.display()
+                    ))
+                })?,
+        };
+        let bytes = tokio::fs::read(path).await?;
+        let guessed_ct = content_type
+            .map(str::to_string)
+            .or_else(|| Some(guess_content_type(&asset_name).to_string()));
+        self.upload_release_asset(&UploadReleaseAsset {
+            tag_name: tag_name.to_string(),
+            name: asset_name,
+            label: label.map(str::to_string),
+            content_type: guessed_ct,
+            bytes,
+        })
+        .await
+    }
+
     pub async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         self.inner.list_workflows().await
     }
@@ -317,5 +372,30 @@ impl Repository {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         self.inner.request_json(method, path, body).await
+    }
+}
+
+fn guess_content_type(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".gz") {
+        "application/gzip"
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".xz") {
+        "application/x-xz"
+    } else if lower.ends_with(".tar.zst") || lower.ends_with(".zst") {
+        "application/zstd"
+    } else if lower.ends_with(".zip") || lower.ends_with(".whl") {
+        "application/zip"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".sha256")
+        || lower.ends_with(".sha512")
+        || lower.ends_with(".asc")
+        || lower.ends_with(".sig")
+    {
+        "text/plain"
+    } else {
+        "application/octet-stream"
     }
 }

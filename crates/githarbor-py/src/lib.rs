@@ -9,25 +9,26 @@ use githarbor::{
     CreateRepoRequest, DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueState, IssueStateFilter,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest, Owner,
-    PullRequestStateFilter, Repository, ReviewEvent, SearchCommitsOpts, SubmitReview, UpdateIssue,
-    UpdatePullRequest, Workspace,
+    PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, Workspace,
 };
 use pyo3::prelude::*;
 
 use crate::error::{err_to_py, register_exceptions};
 use crate::model::{
-    PyBranch, PyCapabilities, PyComment, PyCommit, PyCommitStatus, PyCompareResult, PyDiffFile,
-    PyFileContent, PyFileEntry, PyIssue, PyLanguageStats, PyPullRequest, PyRateLimit, PyRelease,
-    PyRepoInfo, PyTag, PyUser, PyWorkflow, PyWorkflowRun, PyWorkspaceStatus, json_to_py,
-    register_models,
+    PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
+    PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLanguageStats,
+    PyPullRequest, PyRateLimit, PyRelease, PyRepoInfo, PyTag, PyUser, PyWorkflow, PyWorkflowRun,
+    PyWorkspaceStatus, json_to_py, register_models,
 };
 
 fn build_opts(
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<ClientOptions> {
-    let mut opts = ClientOptions::default();
+    let mut opts = ClientOptions::default().with_cli_credentials(cli_credentials);
     if let Some(t) = token {
         opts = opts.with_token(t);
     }
@@ -805,6 +806,108 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (tag_name, name, data, *, label = None, content_type = None))]
+    fn upload_release_asset<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: String,
+        name: String,
+        data: Vec<u8>,
+        label: Option<String>,
+        content_type: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let req = UploadReleaseAsset {
+            tag_name,
+            name,
+            label,
+            content_type,
+            bytes: data,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.upload_release_asset(&req)
+                .await
+                .map(PyAsset::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (tag_name, file_path, *, name = None, label = None, content_type = None))]
+    fn upload_release_asset_file<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: String,
+        file_path: PathBuf,
+        name: Option<String>,
+        label: Option<String>,
+        content_type: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.upload_release_asset_file(
+                &tag_name,
+                file_path,
+                name.as_deref(),
+                label.as_deref(),
+                content_type.as_deref(),
+            )
+            .await
+            .map(PyAsset::from)
+            .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (query, *, state = None, labels = None, limit = None))]
+    fn search_issues<'py>(
+        &self,
+        py: Python<'py>,
+        query: String,
+        state: Option<&str>,
+        labels: Option<Vec<String>>,
+        limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = match state {
+            Some(s) => Some(s.parse::<IssueStateFilter>().map_err(err_to_py)?),
+            None => None,
+        };
+        let repo = self.inner.clone();
+        let opts = SearchIssuesOpts {
+            state,
+            labels: labels.unwrap_or_default(),
+            limit,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.search_issues(&query, &opts).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyIssue::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (query, *, git_ref = None, path = None, extension = None, limit = None))]
+    fn search_code<'py>(
+        &self,
+        py: Python<'py>,
+        query: String,
+        git_ref: Option<String>,
+        path: Option<String>,
+        extension: Option<String>,
+        limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let opts = SearchCodeOpts {
+            git_ref,
+            path,
+            extension,
+            limit,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.search_code(&query, &opts).await.map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyCodeSearchResult::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
     #[pyo3(signature = (method, path, *, body_json = None))]
     fn request_json<'py>(
         &self,
@@ -905,55 +1008,59 @@ impl PyOwner {
 }
 
 #[pyfunction]
-#[pyo3(signature = (target, *, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (target, *, token = None, forge = None, base_url = None, cli_credentials = true))]
 fn open(
     target: &str,
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<PyRepository> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     let repo = githarbor::open(target, opts).map_err(err_to_py)?;
     Ok(PyRepository { inner: repo })
 }
 
 #[pyfunction]
-#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None, cli_credentials = true))]
 fn open_local(
     path: &str,
     remote: Option<&str>,
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<PyRepository> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     let repo = githarbor::open_local(path, remote, opts).map_err(err_to_py)?;
     Ok(PyRepository { inner: repo })
 }
 
 #[pyfunction]
-#[pyo3(signature = (url, *, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (url, *, token = None, forge = None, base_url = None, cli_credentials = true))]
 fn open_owner(
     url: &str,
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<PyOwner> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     let owner = githarbor::open_owner(url, opts).map_err(err_to_py)?;
     Ok(PyOwner { inner: owner })
 }
 
 #[pyfunction]
-#[pyo3(signature = (target, *, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (target, *, token = None, forge = None, base_url = None, cli_credentials = true))]
 fn open_auto<'py>(
     py: Python<'py>,
     target: String,
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let repo = githarbor::open_auto(&target, opts)
             .await
@@ -1099,21 +1206,23 @@ impl PyWorkspace {
 }
 
 #[pyfunction]
-#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None, cli_credentials = true))]
 fn open_workspace(
     path: &str,
     remote: Option<&str>,
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<PyWorkspace> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     let ws = githarbor::open_workspace(path, remote, opts).map_err(err_to_py)?;
     Ok(PyWorkspace { inner: ws })
 }
 
 #[pyfunction]
-#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None))]
+#[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None, cli_credentials = true))]
+#[allow(clippy::too_many_arguments)]
 fn open_workspace_auto<'py>(
     py: Python<'py>,
     path: &str,
@@ -1121,8 +1230,9 @@ fn open_workspace_auto<'py>(
     token: Option<String>,
     forge: Option<String>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let opts = build_opts(token, forge, base_url)?;
+    let opts = build_opts(token, forge, base_url, cli_credentials)?;
     let path = path.to_string();
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let ws = githarbor::open_workspace_auto(&path, remote.as_deref(), opts)

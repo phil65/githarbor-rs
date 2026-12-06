@@ -2,8 +2,8 @@ use githarbor::{
     ClientOptions, CreateIssue, CreatePrFromLocalDiff, CreatePullRequest, CreateRelease, ForgeKind,
     GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
     ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
-    PullRequestStateFilter, Repository, ReviewEvent, SubmitReview, UpdateIssue, Workspace,
-    open_auto, open_workspace_auto,
+    PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchIssuesOpts,
+    SubmitReview, UpdateIssue, Workspace, open_auto, open_workspace_auto,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
@@ -194,6 +194,40 @@ pub struct CreateReleaseParam {
     pub target_commitish: Option<String>,
     pub draft: Option<bool>,
     pub prerelease: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UploadReleaseAssetParam {
+    pub repo: Option<String>,
+    pub tag_name: String,
+    /// Local path to the file to upload as a release asset.
+    pub file_path: String,
+    /// Optional asset name override (defaults to the file's basename).
+    pub name: Option<String>,
+    /// Optional human-readable label (GitHub).
+    pub label: Option<String>,
+    /// Optional MIME content type (guessed from filename if omitted).
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchIssuesParam {
+    pub repo: Option<String>,
+    pub query: String,
+    /// Optional state filter: "open", "closed", or "all" (defaults to all).
+    pub state: Option<String>,
+    pub labels: Option<Vec<String>>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchCodeParam {
+    pub repo: Option<String>,
+    pub query: String,
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
+    pub extension: Option<String>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -682,6 +716,76 @@ impl GitHarborMcp {
         to_json_text(&rel)
     }
 
+    /// Upload a local file as an asset attached to an existing release.
+    #[tool]
+    pub async fn upload_release_asset(
+        &self,
+        Parameters(p): Parameters<UploadReleaseAssetParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let asset = repo
+            .upload_release_asset_file(
+                &p.tag_name,
+                &p.file_path,
+                p.name.as_deref(),
+                p.label.as_deref(),
+                p.content_type.as_deref(),
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&asset)
+    }
+
+    /// Search issues within a repository by query, optional state, and labels.
+    #[tool]
+    pub async fn search_issues(
+        &self,
+        Parameters(p): Parameters<SearchIssuesParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let state = match p.state.as_deref() {
+            Some(s) => Some(
+                s.parse::<IssueStateFilter>()
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+            ),
+            None => None,
+        };
+        let issues = repo
+            .search_issues(
+                &p.query,
+                &SearchIssuesOpts {
+                    state,
+                    labels: p.labels.unwrap_or_default(),
+                    limit: p.limit.or(Some(30)),
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&issues)
+    }
+
+    /// Search code within a repository by query with optional ref, path, and extension filters.
+    #[tool]
+    pub async fn search_code(
+        &self,
+        Parameters(p): Parameters<SearchCodeParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let hits = repo
+            .search_code(
+                &p.query,
+                &SearchCodeOpts {
+                    git_ref: p.git_ref,
+                    path: p.path,
+                    extension: p.extension,
+                    limit: p.limit.or(Some(30)),
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        to_json_text(&hits)
+    }
+
     /// Raw authenticated REST API escape hatch against the forge base URL.
     #[tool]
     pub async fn request_json(
@@ -778,8 +882,9 @@ pub async fn serve_stdio(
     token: Option<String>,
     forge: Option<ForgeKind>,
     base_url: Option<String>,
+    cli_credentials: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut opts = ClientOptions::default();
+    let mut opts = ClientOptions::default().with_cli_credentials(cli_credentials);
     if let Some(t) = token {
         opts = opts.with_token(t);
     }

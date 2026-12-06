@@ -1,5 +1,6 @@
 //! Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories.
 
+pub mod credentials;
 #[cfg(feature = "diff")]
 pub mod diff;
 pub mod error;
@@ -18,6 +19,7 @@ use std::path::Path;
 #[cfg(any(feature = "github", feature = "gitlab", feature = "gitea"))]
 use std::sync::Arc;
 
+pub use credentials::discover_cli_token;
 pub use error::{Error, Result};
 pub use local::resolve_local_remote;
 pub use model::*;

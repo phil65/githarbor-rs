@@ -48,6 +48,46 @@ beforeAll(() => {
       if (url.pathname === "/repos/phil65/githarbor/pulls/7") {
         return new Response("--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n");
       }
+      if (url.pathname === "/search/issues") {
+        return Response.json({
+          items: [{ number: 11, title: "Bun search hit", body: "found", state: "open" }],
+        });
+      }
+      if (url.pathname === "/search/code") {
+        return Response.json({
+          items: [
+            {
+              name: "index.ts",
+              path: "src/index.ts",
+              sha: "xyz",
+              text_matches: [{ fragment: "export function open" }],
+            },
+          ],
+        });
+      }
+      if (url.pathname === "/repos/phil65/githarbor/releases/tags/v0.2.0") {
+        return Response.json({
+          id: 55,
+          upload_url: `${baseUrl}/uploads/releases/55/assets{?name,label}`,
+          tag_name: "v0.2.0",
+          draft: false,
+          prerelease: false,
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/uploads/releases/55/assets") {
+        return req.arrayBuffer().then((buf) =>
+          Response.json(
+            {
+              name: "bun.bin",
+              browser_download_url:
+                "https://github.com/phil65/githarbor/releases/download/v0.2.0/bun.bin",
+              size: buf.byteLength,
+              download_count: 0,
+            },
+            { status: 201 },
+          ),
+        );
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -95,6 +135,24 @@ describe("githarbor-napi", () => {
       stargazers_count: number;
     };
     expect(raw.stargazers_count).toBe(77);
+
+    expect(repo.capabilities.codeSearch).toBe(true);
+    const foundIssues = await repo.searchIssues("Bun", { state: "open" });
+    expect(foundIssues.length).toBe(1);
+    expect(foundIssues[0]!.number).toBe(11);
+
+    const codeHits = await repo.searchCode("open", { extension: "ts" });
+    expect(codeHits.length).toBe(1);
+    expect(codeHits[0]!.path).toBe("src/index.ts");
+    expect(codeHits[0]!.snippet).toBe("export function open");
+
+    const asset = await repo.uploadReleaseAsset({
+      tagName: "v0.2.0",
+      name: "bun.bin",
+      data: Buffer.from("hello-bun"),
+    });
+    expect(asset.name).toBe("bun.bin");
+    expect(asset.size).toBe(9);
   });
 
   test("resolves local .git/config remote", () => {

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use githarbor::{
-    Asset, Branch, Capabilities, Comment, Commit, CommitStats, CommitStatus, CommitStatusState,
-    CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue, IssueState, Label,
-    LanguageStats, LanguageUnit, PullRequest, PullRequestState, RateLimit, Release, RepoInfo,
-    StatusCheck, Tag, User, Workflow, WorkflowRun, WorkspaceChange, WorkspaceChangeKind,
-    WorkspaceStatus,
+    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStats, CommitStatus,
+    CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
+    IssueState, Label, LanguageStats, LanguageUnit, PullRequest, PullRequestState, RateLimit,
+    Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowRun, WorkspaceChange,
+    WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -59,6 +59,7 @@ fn serialize_to_py<'py, T: serde::Serialize>(
 pub struct PyCapabilities {
     pub workflows: bool,
     pub commit_search: bool,
+    pub code_search: bool,
     pub review_comments: bool,
     pub releases: bool,
     pub languages: bool,
@@ -70,6 +71,7 @@ impl From<Capabilities> for PyCapabilities {
         Self {
             workflows: c.workflows,
             commit_search: c.commit_search,
+            code_search: c.code_search,
             review_comments: c.review_comments,
             releases: c.releases,
             languages: c.languages,
@@ -888,8 +890,49 @@ impl From<WorkspaceStatus> for PyWorkspaceStatus {
     }
 }
 
+#[pyclass(name = "CodeSearchResult", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyCodeSearchResult {
+    pub path: String,
+    pub name: String,
+    pub sha: Option<String>,
+    pub git_ref: Option<String>,
+    pub line: Option<u64>,
+    pub snippet: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyCodeSearchResult {
+    fn __repr__(&self) -> String {
+        format!(
+            "CodeSearchResult(path={:?}, line={:?})",
+            self.path, self.line
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<CodeSearchResult> for PyCodeSearchResult {
+    fn from(r: CodeSearchResult) -> Self {
+        Self {
+            path: r.path,
+            name: r.name,
+            sha: r.sha,
+            git_ref: r.git_ref,
+            line: r.line,
+            snippet: r.snippet,
+            url: r.url,
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
+    m.add_class::<PyCodeSearchResult>()?;
     m.add_class::<PyRepoInfo>()?;
     m.add_class::<PyUser>()?;
     m.add_class::<PyLabel>()?;

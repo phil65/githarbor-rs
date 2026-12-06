@@ -17,10 +17,21 @@ class ValidationError(GitHarborError): ...
 class Capabilities:
     workflows: bool
     commit_search: bool
+    code_search: bool
     review_comments: bool
     releases: bool
     languages: bool
     diff_to_pr: bool
+
+class CodeSearchResult:
+    path: str
+    name: str
+    sha: str | None
+    git_ref: str | None
+    line: int | None
+    snippet: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
 
 class RepoInfo:
     owner: str
@@ -431,6 +442,41 @@ class Repository:
         draft: bool = False,
         prerelease: bool = False,
     ) -> Release: ...
+    async def upload_release_asset(
+        self,
+        tag_name: str,
+        name: str,
+        data: bytes,
+        *,
+        label: str | None = None,
+        content_type: str | None = None,
+    ) -> Asset: ...
+    async def upload_release_asset_file(
+        self,
+        tag_name: str,
+        file_path: str | Path,
+        *,
+        name: str | None = None,
+        label: str | None = None,
+        content_type: str | None = None,
+    ) -> Asset: ...
+    async def search_issues(
+        self,
+        query: str,
+        *,
+        state: IssueState | None = None,
+        labels: list[str] | None = None,
+        limit: int | None = None,
+    ) -> list[Issue]: ...
+    async def search_code(
+        self,
+        query: str,
+        *,
+        git_ref: str | None = None,
+        path: str | None = None,
+        extension: str | None = None,
+        limit: int | None = None,
+    ) -> list[CodeSearchResult]: ...
     async def request_json(
         self, method: str, path: str, *, body_json: str | None = None
     ) -> Any: ...
@@ -453,6 +499,7 @@ def open(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Repository: ...
 
 async def open_auto(
@@ -461,6 +508,7 @@ async def open_auto(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Repository: ...
 
 def open_local(
@@ -470,6 +518,7 @@ def open_local(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Repository: ...
 
 def open_owner(
@@ -478,6 +527,7 @@ def open_owner(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Owner: ...
 
 class Workspace:
@@ -526,6 +576,7 @@ def open_workspace(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Workspace: ...
 
 async def open_workspace_auto(
@@ -535,6 +586,7 @@ async def open_workspace_auto(
     token: str | None = None,
     forge: ForgeKind | None = None,
     base_url: str | None = None,
+    cli_credentials: bool = True,
 ) -> Workspace: ...
 
 def resolve_local_remote(path: str = ".", *, remote: str | None = None) -> str: ...

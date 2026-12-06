@@ -11,15 +11,16 @@ use crate::http::{
     AuthScheme, HttpClient, encode_file_path, encode_segment, header_map, resolve_token,
 };
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
-    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, FileContent,
-    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
-    PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
-    ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    User, Workflow, WorkflowRun,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
+    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
+    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
+    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -39,7 +40,12 @@ pub struct GitHubRepository {
 
 impl GitHubRepository {
     pub fn new(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::GitHub, repo_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::GitHub,
+            &repo_ref.host,
+            repo_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &repo_ref.api_base_url,
             AuthScheme::Bearer,
@@ -81,6 +87,7 @@ impl ForgeRepository for GitHubRepository {
         Capabilities {
             workflows: true,
             commit_search: true,
+            code_search: true,
             review_comments: true,
             releases: true,
             languages: true,
@@ -449,6 +456,63 @@ impl ForgeRepository for GitHubRepository {
             .collect())
     }
 
+    async fn search_code(
+        &self,
+        query: &str,
+        opts: &SearchCodeOpts,
+    ) -> Result<Vec<CodeSearchResult>> {
+        let mut q = format!(
+            "{} repo:{}/{}",
+            query.trim(),
+            self.repo_ref.owner,
+            self.repo_ref.name
+        );
+        if let Some(ref p) = opts.path {
+            let p = p.trim();
+            if !p.is_empty() {
+                q.push_str(&format!(" path:{p}"));
+            }
+        }
+        if let Some(ref ext) = opts.extension {
+            let ext = ext.trim().trim_start_matches('.');
+            if !ext.is_empty() {
+                q.push_str(&format!(" extension:{ext}"));
+            }
+        }
+        let per_page = opts.limit.unwrap_or(30).min(100);
+        let params = vec![("q", q), ("per_page", per_page.to_string())];
+        let resp: GhCodeSearchResp = self
+            .http
+            .get_json_with_accept(
+                "/search/code",
+                &params,
+                "application/vnd.github.text-match+json",
+            )
+            .await?;
+        let mut results: Vec<CodeSearchResult> = resp
+            .items
+            .into_iter()
+            .map(|item| {
+                let snippet = item
+                    .text_matches
+                    .and_then(|ms| ms.into_iter().find_map(|m| m.fragment));
+                CodeSearchResult {
+                    path: item.path,
+                    name: item.name,
+                    sha: item.sha,
+                    git_ref: opts.git_ref.clone(),
+                    line: None,
+                    snippet,
+                    url: item.html_url,
+                }
+            })
+            .collect();
+        if let Some(max) = opts.limit {
+            results.truncate(max);
+        }
+        Ok(results)
+    }
+
     async fn get_issue(&self, number: u64) -> Result<Issue> {
         let path = self.repo_path(&format!("/issues/{number}"));
         let raw: GhIssue = self.http.get_json(&path, &[]).await?;
@@ -475,6 +539,43 @@ impl ForgeRepository for GitHubRepository {
             .paginate_link(&self.repo_path("/issues"), &query, None)
             .await?;
         let mut issues: Vec<Issue> = raw
+            .into_iter()
+            .filter(|i| i.pull_request.is_none())
+            .map(GhIssue::into_model)
+            .collect();
+        if let Some(max) = opts.limit {
+            issues.truncate(max);
+        }
+        Ok(issues)
+    }
+
+    async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
+        let mut q = format!(
+            "{} repo:{}/{} is:issue",
+            query.trim(),
+            self.repo_ref.owner,
+            self.repo_ref.name
+        );
+        match opts.state {
+            Some(IssueStateFilter::Open) => q.push_str(" is:open"),
+            Some(IssueStateFilter::Closed) => q.push_str(" is:closed"),
+            Some(IssueStateFilter::All) | None => {}
+        }
+        for label in &opts.labels {
+            let l = label.trim();
+            if !l.is_empty() {
+                if l.contains(' ') {
+                    q.push_str(&format!(" label:\"{l}\""));
+                } else {
+                    q.push_str(&format!(" label:{l}"));
+                }
+            }
+        }
+        let per_page = opts.limit.unwrap_or(30).min(100);
+        let params = vec![("q", q), ("per_page", per_page.to_string())];
+        let resp: GhIssueSearchResp = self.http.get_json("/search/issues", &params).await?;
+        let mut issues: Vec<Issue> = resp
+            .items
             .into_iter()
             .filter(|i| i.pull_request.is_none())
             .map(GhIssue::into_model)
@@ -827,6 +928,39 @@ impl ForgeRepository for GitHubRepository {
         Ok(raw.into_model())
     }
 
+    async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
+        let rel_path = self.repo_path(&format!("/releases/tags/{}", encode_segment(&req.tag_name)));
+        let release: GhRelease = self.http.get_json(&rel_path, &[]).await?;
+        let upload_base = if let Some(ref tpl) = release.upload_url
+            && !tpl.trim().is_empty()
+        {
+            tpl.split('{').next().unwrap_or(tpl).to_string()
+        } else if let Some(id) = release.id {
+            self.repo_path(&format!("/releases/{id}/assets"))
+        } else {
+            return Err(Error::Decode {
+                context: rel_path,
+                message: "release response missing both upload_url and id".into(),
+            });
+        };
+
+        let mut query = vec![("name", req.name.clone())];
+        if let Some(ref label) = req.label
+            && !label.trim().is_empty()
+        {
+            query.push(("label", label.clone()));
+        }
+        let ct = req
+            .content_type
+            .as_deref()
+            .unwrap_or("application/octet-stream");
+        let raw: GhAsset = self
+            .http
+            .post_bytes(&upload_base, &query, ct, req.bytes.clone())
+            .await?;
+        Ok(raw.into_model())
+    }
+
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
         let resp: GhWorkflowsResp = self
             .http
@@ -933,7 +1067,12 @@ pub struct GitHubOwner {
 
 impl GitHubOwner {
     pub fn new(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Self> {
-        let token = resolve_token(ForgeKind::GitHub, owner_ref.is_default_host, opts);
+        let token = resolve_token(
+            ForgeKind::GitHub,
+            &owner_ref.host,
+            owner_ref.is_default_host,
+            opts,
+        );
         let http = HttpClient::new(
             &owner_ref.api_base_url,
             AuthScheme::Bearer,
@@ -1597,8 +1736,24 @@ struct GhAsset {
     updated_at: Option<DateTime<Utc>>,
 }
 
+impl GhAsset {
+    fn into_model(self) -> Asset {
+        Asset {
+            name: self.name,
+            url: self.browser_download_url,
+            size: self.size,
+            download_count: self.download_count.unwrap_or(0),
+            content_type: self.content_type,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct GhRelease {
+    id: Option<u64>,
+    upload_url: Option<String>,
     tag_name: String,
     name: Option<String>,
     body: Option<String>,
@@ -1627,21 +1782,37 @@ impl GhRelease {
                 .assets
                 .unwrap_or_default()
                 .into_iter()
-                .map(|a| Asset {
-                    name: a.name,
-                    url: a.browser_download_url,
-                    size: a.size,
-                    download_count: a.download_count.unwrap_or(0),
-                    content_type: a.content_type,
-                    created_at: a.created_at,
-                    updated_at: a.updated_at,
-                })
+                .map(GhAsset::into_model)
                 .collect(),
             created_at: self.created_at,
             published_at: self.published_at,
             url: self.html_url,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct GhIssueSearchResp {
+    items: Vec<GhIssue>,
+}
+
+#[derive(Deserialize)]
+struct GhTextMatch {
+    fragment: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GhCodeSearchItem {
+    name: String,
+    path: String,
+    sha: Option<String>,
+    html_url: Option<String>,
+    text_matches: Option<Vec<GhTextMatch>>,
+}
+
+#[derive(Deserialize)]
+struct GhCodeSearchResp {
+    items: Vec<GhCodeSearchItem>,
 }
 
 #[derive(Deserialize)]
@@ -1822,5 +1993,134 @@ mod tests {
             .unwrap();
         assert_eq!(rel.tag_name, "v1.0.0");
         assert_eq!(rel.assets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn github_upload_release_asset_and_search() {
+        let server = MockServer::start().await;
+        let upload_url = format!(
+            "{}/uploads/repos/phil65/githarbor/releases/42/assets{{?name,label}}",
+            server.uri()
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/releases/tags/v0.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 42,
+                "upload_url": upload_url,
+                "tag_name": "v0.2.0",
+                "name": "v0.2.0",
+                "draft": false,
+                "prerelease": false
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/uploads/repos/phil65/githarbor/releases/42/assets"))
+            .and(query_param("name", "githarbor.tar.gz"))
+            .and(query_param("label", "Linux binary"))
+            .and(header("content-type", "application/gzip"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "githarbor.tar.gz",
+                "browser_download_url": "https://github.com/phil65/githarbor/releases/download/v0.2.0/githarbor.tar.gz",
+                "size": 11,
+                "download_count": 0,
+                "content_type": "application/gzip"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/search/issues"))
+            .and(query_param(
+                "q",
+                "timeout repo:phil65/githarbor is:issue is:open label:bug",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "items": [{
+                    "number": 15,
+                    "title": "Fix request timeout",
+                    "body": "Details",
+                    "state": "open",
+                    "user": {"login": "alice"},
+                    "labels": [{"name": "bug", "color": "d73a4a"}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/search/code"))
+            .and(header("accept", "application/vnd.github.text-match+json"))
+            .and(query_param(
+                "q",
+                "resolve_token repo:phil65/githarbor path:src extension:rs",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "total_count": 1,
+                "items": [{
+                    "name": "http.rs",
+                    "path": "crates/githarbor/src/http.rs",
+                    "sha": "abc123",
+                    "html_url": "https://github.com/phil65/githarbor/blob/main/crates/githarbor/src/http.rs",
+                    "text_matches": [{"fragment": "pub fn resolve_token(...)"}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test");
+        let repo = open_url("https://github.com/phil65/githarbor", opts).unwrap();
+        assert!(repo.capabilities().code_search);
+
+        let asset = repo
+            .upload_release_asset(&UploadReleaseAsset {
+                tag_name: "v0.2.0".into(),
+                name: "githarbor.tar.gz".into(),
+                label: Some("Linux binary".into()),
+                content_type: Some("application/gzip".into()),
+                bytes: b"binary-data".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(asset.name, "githarbor.tar.gz");
+        assert_eq!(asset.size, 11);
+
+        let issues = repo
+            .search_issues(
+                "timeout",
+                &SearchIssuesOpts {
+                    state: Some(IssueStateFilter::Open),
+                    labels: vec!["bug".into()],
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].number, 15);
+
+        let hits = repo
+            .search_code(
+                "resolve_token",
+                &SearchCodeOpts {
+                    git_ref: None,
+                    path: Some("src".into()),
+                    extension: Some("rs".into()),
+                    limit: Some(10),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "crates/githarbor/src/http.rs");
+        assert_eq!(
+            hits[0].snippet.as_deref(),
+            Some("pub fn resolve_token(...)")
+        );
     }
 }
