@@ -49,7 +49,7 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.6" # optional features: "gitly", "local", "schema"
+  githarbor = "0.7" # optional features: "gitly", "local", "schema"
   ```
 
 ## Workspace layout

@@ -5,6 +5,21 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-06
+
+### Added
+- **Optional Gitly provider (`feature = "gitly"`, included in `all`)**:
+  - Adds `ForgeKind::Gitly`, `GitlyRepository`, and `GitlyOwner` targeting `gitlylabs/gitly@5caafe986aa6`
+    (`/api/v1/`, Bearer auth, `application/x-www-form-urlencoded` writes via `HttpClient::post_form`).
+  - Supports repo info, owner user & repo listing, branches (`list`, `get`, `create`), issues
+    (`list`, `get`, `create` with labels, `update` title/body/close/reopen/labels, comments),
+    pull requests (`list`, `get`, `list_pr_comments`, `submit_pr_review` approve), labels
+    (`list`, `create`, `delete`), milestones (`list`, `create`), and raw `request_json`.
+  - Adds `gitly.*` host detection, `open_auto()` probing via `/api/v1/me`, CLI `--forge gitly`,
+    Python `ForgeKind` stub literal, and CI feature-matrix coverage.
+- **Pinned upstream API & protocol versions** in `AGENTS.md` (GitHub REST `2022-11-28`, GitLab
+  REST `v4`, Gitea `v28.4.0` / Forgejo `17.0.0`, Gitly `5caafe986aa6`, MCP `2026-07-28` / `rmcp 3.12.1`).
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
