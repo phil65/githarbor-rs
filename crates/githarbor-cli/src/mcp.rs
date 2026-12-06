@@ -1,8 +1,9 @@
 use githarbor::{
-    ClientOptions, CreateIssue, CreatePullRequest, CreateRelease, ForgeKind, GetLatestReleaseOpts,
-    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest, PullRequestStateFilter,
-    Repository, ReviewEvent, SubmitReview, UpdateIssue, open_auto,
+    ClientOptions, CreateIssue, CreatePrFromLocalDiff, CreatePullRequest, CreateRelease, ForgeKind,
+    GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
+    PullRequestStateFilter, Repository, ReviewEvent, SubmitReview, UpdateIssue, Workspace,
+    open_auto, open_workspace_auto,
 };
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::{ErrorData as McpError, ServiceExt, tool, tool_router};
@@ -27,6 +28,17 @@ impl GitHarborMcp {
     async fn resolve_repo(&self, repo_arg: Option<&str>) -> Result<Repository, McpError> {
         let target = repo_arg.or(self.default_repo.as_deref()).unwrap_or(".");
         open_auto(target, self.base_opts.clone())
+            .await
+            .map_err(|e| McpError::invalid_params(e.to_string(), None))
+    }
+
+    async fn resolve_workspace(
+        &self,
+        path_arg: Option<&str>,
+        remote: Option<&str>,
+    ) -> Result<Workspace, McpError> {
+        let path = path_arg.unwrap_or(".");
+        open_workspace_auto(path, remote, self.base_opts.clone())
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))
     }
@@ -193,6 +205,35 @@ pub struct RawRequestParam {
     pub path: String,
     /// Optional JSON body.
     pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WorkspaceParam {
+    /// Local checkout path (defaults to ".").
+    pub path: Option<String>,
+    /// Optional remote name (defaults to "origin").
+    pub remote: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WorkspaceDiffParam {
+    pub path: Option<String>,
+    /// Optional base ref (e.g. "main"); omit to diff HEAD vs working tree.
+    pub base_ref: Option<String>,
+    pub include_untracked: Option<bool>,
+    pub remote: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PrFromLocalDiffParam {
+    pub title: String,
+    pub body: Option<String>,
+    pub path: Option<String>,
+    pub base_branch: Option<String>,
+    pub head_branch: Option<String>,
+    pub draft: Option<bool>,
+    pub include_untracked: Option<bool>,
+    pub remote: Option<String>,
 }
 
 #[tool_router(server_handler)]
@@ -653,6 +694,81 @@ impl GitHarborMcp {
             .await
             .map_err(map_err)?;
         to_json_text(&val)
+    }
+
+    /// Inspect local Git checkout status (branch, HEAD SHA, changed files) paired with remote forge metadata.
+    #[tool]
+    pub async fn workspace_status(
+        &self,
+        Parameters(p): Parameters<WorkspaceParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let status = ws.status().map_err(map_err)?;
+        to_json_text(&status)
+    }
+
+    /// Compute a pure-Rust unified diff of local workspace changes (or between a base ref and HEAD).
+    #[tool]
+    pub async fn workspace_diff(
+        &self,
+        Parameters(p): Parameters<WorkspaceDiffParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        ws.local_diff(p.base_ref.as_deref(), p.include_untracked.unwrap_or(false))
+            .map_err(map_err)
+    }
+
+    /// Find the open remote pull / merge request matching the local checkout's current branch.
+    #[tool]
+    pub async fn workspace_current_pr(
+        &self,
+        Parameters(p): Parameters<WorkspaceParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let pr = ws.current_pr().await.map_err(map_err)?;
+        to_json_text(&pr)
+    }
+
+    /// Fetch remote CI / commit status checks for the local checkout's HEAD commit.
+    #[tool]
+    pub async fn workspace_current_status(
+        &self,
+        Parameters(p): Parameters<WorkspaceParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let st = ws.current_status().await.map_err(map_err)?;
+        to_json_text(&st)
+    }
+
+    /// Turn uncommitted local workspace edits directly into a remote pull / merge request.
+    #[tool]
+    pub async fn create_pr_from_local_diff(
+        &self,
+        Parameters(p): Parameters<PrFromLocalDiffParam>,
+    ) -> Result<String, McpError> {
+        let ws = self
+            .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
+            .await?;
+        let pr = ws
+            .create_pr_from_local_diff(&CreatePrFromLocalDiff {
+                title: p.title,
+                body: p.body.unwrap_or_default(),
+                base_branch: p.base_branch,
+                head_branch: p.head_branch,
+                draft: p.draft.unwrap_or(false),
+                include_untracked: p.include_untracked.unwrap_or(false),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&pr)
     }
 }
 

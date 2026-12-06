@@ -11,6 +11,8 @@ pub mod providers;
 pub mod repository;
 pub mod traits;
 pub mod url;
+#[cfg(feature = "local")]
+pub mod workspace;
 
 use std::path::Path;
 #[cfg(any(feature = "github", feature = "gitlab", feature = "gitea"))]
@@ -22,6 +24,8 @@ pub use model::*;
 pub use owner::Owner;
 pub use repository::Repository;
 pub use url::{OwnerRef, RepoRef, parse_owner_url, parse_repo_url};
+#[cfg(feature = "local")]
+pub use workspace::{Workspace, open_workspace, open_workspace_auto};
 
 /// Open a remote repository from either a URL (HTTPS/SSH) or a local Git checkout path (e.g. `"."`).
 pub fn open(target: &str, opts: ClientOptions) -> Result<Repository> {

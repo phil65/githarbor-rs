@@ -122,3 +122,13 @@ def test_resolve_local_remote(tmp_path: Path) -> None:
         '[remote "origin"]\n\turl = git@github.com:phil65/githarbor-rs.git\n'
     )
     assert githarbor_rs.resolve_local_remote(str(tmp_path)) == "git@github.com:phil65/githarbor-rs.git"
+
+
+def test_open_workspace_on_current_repo() -> None:
+    ws = githarbor_rs.open_workspace("../..")
+    assert ws.remote.forge == "github"
+    assert ws.remote.name == "githarbor-rs"
+    st = ws.status()
+    assert st.branch == "main"
+    assert st.head_sha is not None
+    assert "main" in ws.local_branches()

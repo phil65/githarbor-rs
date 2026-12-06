@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { open, resolveLocalRemote, version } from "../index.js";
+import { open, openWorkspace, resolveLocalRemote, version } from "../index.js";
 
 let server: ReturnType<typeof Bun.serve>;
 let baseUrl: string;
@@ -109,5 +109,15 @@ describe("githarbor-napi", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("opens gix-backed workspace on this checkout", () => {
+    const ws = openWorkspace("../..");
+    expect(ws.remote.forge).toBe("github");
+    expect(ws.remote.name).toBe("githarbor-rs");
+    const st = ws.status();
+    expect(st.branch).toBe("main");
+    expect(st.headSha).toBeTruthy();
+    expect(ws.localBranches()).toContain("main");
   });
 });

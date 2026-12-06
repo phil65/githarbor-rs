@@ -108,34 +108,48 @@ fn parse_remote_header(header: &str) -> Option<String> {
     }
 }
 
-/// Resolve a remote URL from a local Git checkout (directory, nested subdirectory, worktree,
-/// submodule, or bare repo).
+/// Resolve `(remote_name, remote_url)` from a local Git checkout.
 ///
 /// If `remote` is `None`, prefers `"origin"` and falls back to the first configured remote.
-pub fn resolve_local_remote(path: impl AsRef<Path>, remote: Option<&str>) -> Result<String> {
+pub fn resolve_local_remote_with_name(
+    path: impl AsRef<Path>,
+    remote: Option<&str>,
+) -> Result<(String, String)> {
     let cfg_path = find_git_config(path.as_ref())?;
     let text = fs::read_to_string(&cfg_path)?;
     let remotes = parse_remotes(&text);
 
     if let Some(name) = remote {
-        return remotes.get(name).cloned().ok_or_else(|| {
-            Error::LocalGit(format!(
-                "remote '{name}' not found in '{}'",
-                cfg_path.display()
-            ))
-        });
+        return remotes
+            .get(name)
+            .cloned()
+            .map(|url| (name.to_string(), url))
+            .ok_or_else(|| {
+                Error::LocalGit(format!(
+                    "remote '{name}' not found in '{}'",
+                    cfg_path.display()
+                ))
+            });
     }
 
     if let Some(origin) = remotes.get("origin") {
-        return Ok(origin.clone());
+        return Ok(("origin".to_string(), origin.clone()));
     }
 
-    remotes.into_values().next().ok_or_else(|| {
+    remotes.into_iter().next().ok_or_else(|| {
         Error::LocalGit(format!(
             "no git remotes configured in '{}'",
             cfg_path.display()
         ))
     })
+}
+
+/// Resolve a remote URL from a local Git checkout (directory, nested subdirectory, worktree,
+/// submodule, or bare repo).
+///
+/// If `remote` is `None`, prefers `"origin"` and falls back to the first configured remote.
+pub fn resolve_local_remote(path: impl AsRef<Path>, remote: Option<&str>) -> Result<String> {
+    resolve_local_remote_with_name(path, remote).map(|(_, url)| url)
 }
 
 /// Heuristic: does `target` look like a local path rather than a remote URL?

@@ -4,7 +4,8 @@ use githarbor::{
     Asset, Branch, Capabilities, Comment, Commit, CommitStats, CommitStatus, CommitStatusState,
     CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue, IssueState, Label,
     LanguageStats, LanguageUnit, PullRequest, PullRequestState, RateLimit, Release, RepoInfo,
-    StatusCheck, Tag, User, Workflow, WorkflowRun,
+    StatusCheck, Tag, User, Workflow, WorkflowRun, WorkspaceChange, WorkspaceChangeKind,
+    WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -814,6 +815,79 @@ impl From<CommitStatus> for PyCommitStatus {
     }
 }
 
+#[pyclass(name = "WorkspaceChange", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyWorkspaceChange {
+    pub path: String,
+    pub kind: String,
+    pub staged: bool,
+}
+
+impl From<WorkspaceChange> for PyWorkspaceChange {
+    fn from(c: WorkspaceChange) -> Self {
+        let kind = match c.kind {
+            WorkspaceChangeKind::Added => "added",
+            WorkspaceChangeKind::Modified => "modified",
+            WorkspaceChangeKind::Deleted => "deleted",
+            WorkspaceChangeKind::Renamed => "renamed",
+            WorkspaceChangeKind::Untracked => "untracked",
+        };
+        Self {
+            path: c.path,
+            kind: kind.to_string(),
+            staged: c.staged,
+        }
+    }
+}
+
+#[pyclass(name = "WorkspaceStatus", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyWorkspaceStatus {
+    pub root: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub dirty: bool,
+    pub changes: Vec<PyWorkspaceChange>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub forge: String,
+    pub owner: String,
+    pub name: String,
+}
+
+#[pymethods]
+impl PyWorkspaceStatus {
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkspaceStatus(branch={:?}, dirty={}, changes={})",
+            self.branch,
+            self.dirty,
+            self.changes.len()
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<WorkspaceStatus> for PyWorkspaceStatus {
+    fn from(s: WorkspaceStatus) -> Self {
+        Self {
+            root: s.root,
+            branch: s.branch,
+            head_sha: s.head_sha,
+            dirty: s.dirty,
+            changes: s.changes.into_iter().map(Into::into).collect(),
+            remote_name: s.remote_name,
+            remote_url: s.remote_url,
+            forge: s.forge.to_string(),
+            owner: s.owner,
+            name: s.name,
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyRepoInfo>()?;
@@ -838,5 +912,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRateLimit>()?;
     m.add_class::<PyStatusCheck>()?;
     m.add_class::<PyCommitStatus>()?;
+    m.add_class::<PyWorkspaceChange>()?;
+    m.add_class::<PyWorkspaceStatus>()?;
     Ok(())
 }

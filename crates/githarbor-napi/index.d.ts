@@ -71,6 +71,25 @@ export declare class Repository {
 }
 export type JsRepository = Repository
 
+export declare class Workspace {
+  get root(): string
+  get remoteName(): string
+  get remoteUrl(): string
+  get remote(): Repository
+  currentBranch(): NapiResult<string | undefined | null>
+  headSha(): NapiResult<string | undefined | null>
+  localBranches(): NapiResult<Array<string>>
+  localTags(): NapiResult<Array<string>>
+  isDirty(): NapiResult<boolean>
+  status(): NapiResult<JsWorkspaceStatus>
+  localDiff(baseRef?: string | undefined | null, includeUntracked?: boolean | undefined | null): NapiResult<string>
+  currentPr(): Promise<NapiResult<JsPullRequest | undefined | null>>
+  currentStatus(): Promise<NapiResult<JsCommitStatus>>
+  createPrFromCurrentBranch(input: JsCreatePrFromCurrentBranchInput): Promise<NapiResult<JsPullRequest>>
+  createPrFromLocalDiff(input: JsCreatePrFromLocalDiffInput): Promise<NapiResult<JsPullRequest>>
+}
+export type JsWorkspace = Workspace
+
 export interface JsAsset {
   name: string
   url: string
@@ -157,6 +176,22 @@ export interface JsCreateIssueInput {
   body?: string
   labels?: Array<string>
   assignees?: Array<string>
+}
+
+export interface JsCreatePrFromCurrentBranchInput {
+  title: string
+  body?: string
+  baseBranch?: string
+  draft?: boolean
+}
+
+export interface JsCreatePrFromLocalDiffInput {
+  title: string
+  body?: string
+  baseBranch?: string
+  headBranch?: string
+  draft?: boolean
+  includeUntracked?: boolean
 }
 
 export interface JsCreatePullRequestFromDiffInput {
@@ -433,6 +468,25 @@ export interface JsWorkflowRun {
   completedAt?: string
 }
 
+export interface JsWorkspaceChange {
+  path: string
+  kind: string
+  staged: boolean
+}
+
+export interface JsWorkspaceStatus {
+  root: string
+  branch?: string
+  headSha?: string
+  dirty: boolean
+  changes: Array<JsWorkspaceChange>
+  remoteName: string
+  remoteUrl: string
+  forge: string
+  owner: string
+  name: string
+}
+
 export declare function open(target: string, options?: JsClientOptions | undefined | null): NapiResult<Repository>
 
 export declare function openAuto(target: string, options?: JsClientOptions | undefined | null): Promise<NapiResult<Repository>>
@@ -440,6 +494,10 @@ export declare function openAuto(target: string, options?: JsClientOptions | und
 export declare function openLocal(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): NapiResult<Repository>
 
 export declare function openOwner(url: string, options?: JsClientOptions | undefined | null): NapiResult<Owner>
+
+export declare function openWorkspace(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): NapiResult<Workspace>
+
+export declare function openWorkspaceAuto(path?: string | undefined | null, remote?: string | undefined | null, options?: JsClientOptions | undefined | null): Promise<NapiResult<Workspace>>
 
 export declare function resolveLocalRemote(path?: string | undefined | null, remote?: string | undefined | null): NapiResult<string>
 

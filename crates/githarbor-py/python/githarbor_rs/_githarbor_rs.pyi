@@ -255,6 +255,24 @@ class CommitStatus:
     state: Literal["success", "pending", "failure", "error", "unknown"]
     checks: list[StatusCheck]
 
+class WorkspaceChange:
+    path: str
+    kind: Literal["added", "modified", "deleted", "renamed", "untracked"]
+    staged: bool
+
+class WorkspaceStatus:
+    root: str
+    branch: str | None
+    head_sha: str | None
+    dirty: bool
+    changes: list[WorkspaceChange]
+    remote_name: str
+    remote_url: str
+    forge: ForgeKind
+    owner: str
+    name: str
+    def to_dict(self) -> dict[str, Any]: ...
+
 class Repository:
     @property
     def forge(self) -> ForgeKind: ...
@@ -461,5 +479,62 @@ def open_owner(
     forge: ForgeKind | None = None,
     base_url: str | None = None,
 ) -> Owner: ...
+
+class Workspace:
+    @property
+    def root(self) -> str: ...
+    @property
+    def remote_name(self) -> str: ...
+    @property
+    def remote_url(self) -> str: ...
+    @property
+    def remote(self) -> Repository: ...
+    def current_branch(self) -> str | None: ...
+    def head_sha(self) -> str | None: ...
+    def local_branches(self) -> list[str]: ...
+    def local_tags(self) -> list[str]: ...
+    def is_dirty(self) -> bool: ...
+    def status(self) -> WorkspaceStatus: ...
+    def local_diff(
+        self, *, base_ref: str | None = None, include_untracked: bool = False
+    ) -> str: ...
+    async def current_pr(self) -> PullRequest | None: ...
+    async def current_status(self) -> CommitStatus: ...
+    async def create_pr_from_current_branch(
+        self,
+        title: str,
+        body: str = "",
+        *,
+        base_branch: str | None = None,
+        draft: bool = False,
+    ) -> PullRequest: ...
+    async def create_pr_from_local_diff(
+        self,
+        title: str,
+        body: str = "",
+        *,
+        base_branch: str | None = None,
+        head_branch: str | None = None,
+        draft: bool = False,
+        include_untracked: bool = False,
+    ) -> PullRequest: ...
+
+def open_workspace(
+    path: str = ".",
+    *,
+    remote: str | None = None,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Workspace: ...
+
+async def open_workspace_auto(
+    path: str = ".",
+    *,
+    remote: str | None = None,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Workspace: ...
 
 def resolve_local_remote(path: str = ".", *, remote: str | None = None) -> str: ...

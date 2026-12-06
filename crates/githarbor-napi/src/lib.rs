@@ -3,15 +3,16 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use githarbor::{
     Asset, Branch, Capabilities, ClientOptions, Comment, Commit, CommitStats, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePullRequest,
-    CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
-    DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts,
-    Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, MergeMethod, MergePullRequest, Owner, PullRequest, PullRequestState,
-    PullRequestStateFilter, RateLimit, Release, RepoInfo, Repository, ReviewEvent,
-    SearchCommitsOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, User,
-    Workflow, WorkflowRun,
+    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreatePrFromCurrentBranch,
+    CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DownloadOpts,
+    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
+    MergePullRequest, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
+    Release, RepoInfo, Repository, ReviewEvent, SearchCommitsOpts, StatusCheck, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, User, Workflow, WorkflowRun, Workspace, WorkspaceChange,
+    WorkspaceChangeKind, WorkspaceStatus,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
 use napi_derive::napi;
@@ -1579,6 +1580,227 @@ pub fn open_owner(url: String, options: Option<JsClientOptions>) -> NapiResult<J
     let opts = build_opts(options)?;
     let inner = githarbor::open_owner(&url, opts).map_err(to_napi_err)?;
     Ok(JsOwner { inner })
+}
+
+#[napi(object)]
+pub struct JsWorkspaceChange {
+    pub path: String,
+    pub kind: String,
+    pub staged: bool,
+}
+
+impl From<WorkspaceChange> for JsWorkspaceChange {
+    fn from(c: WorkspaceChange) -> Self {
+        let kind = match c.kind {
+            WorkspaceChangeKind::Added => "added",
+            WorkspaceChangeKind::Modified => "modified",
+            WorkspaceChangeKind::Deleted => "deleted",
+            WorkspaceChangeKind::Renamed => "renamed",
+            WorkspaceChangeKind::Untracked => "untracked",
+        };
+        Self {
+            path: c.path,
+            kind: kind.to_string(),
+            staged: c.staged,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsWorkspaceStatus {
+    pub root: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub dirty: bool,
+    pub changes: Vec<JsWorkspaceChange>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub forge: String,
+    pub owner: String,
+    pub name: String,
+}
+
+impl From<WorkspaceStatus> for JsWorkspaceStatus {
+    fn from(s: WorkspaceStatus) -> Self {
+        Self {
+            root: s.root,
+            branch: s.branch,
+            head_sha: s.head_sha,
+            dirty: s.dirty,
+            changes: s.changes.into_iter().map(Into::into).collect(),
+            remote_name: s.remote_name,
+            remote_url: s.remote_url,
+            forge: s.forge.to_string(),
+            owner: s.owner,
+            name: s.name,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCreatePrFromCurrentBranchInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub base_branch: Option<String>,
+    pub draft: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCreatePrFromLocalDiffInput {
+    pub title: String,
+    pub body: Option<String>,
+    pub base_branch: Option<String>,
+    pub head_branch: Option<String>,
+    pub draft: Option<bool>,
+    pub include_untracked: Option<bool>,
+}
+
+#[napi(js_name = "Workspace")]
+pub struct JsWorkspace {
+    inner: Workspace,
+}
+
+#[napi]
+impl JsWorkspace {
+    #[napi(getter)]
+    pub fn root(&self) -> String {
+        self.inner.root().display().to_string()
+    }
+
+    #[napi(getter)]
+    pub fn remote_name(&self) -> String {
+        self.inner.remote_name().to_string()
+    }
+
+    #[napi(getter)]
+    pub fn remote_url(&self) -> String {
+        self.inner.remote_url().to_string()
+    }
+
+    #[napi(getter)]
+    pub fn remote(&self) -> JsRepository {
+        JsRepository {
+            inner: self.inner.remote().clone(),
+        }
+    }
+
+    #[napi]
+    pub fn current_branch(&self) -> NapiResult<Option<String>> {
+        self.inner.current_branch().map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn head_sha(&self) -> NapiResult<Option<String>> {
+        self.inner.head_sha().map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn local_branches(&self) -> NapiResult<Vec<String>> {
+        self.inner.local_branches().map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn local_tags(&self) -> NapiResult<Vec<String>> {
+        self.inner.local_tags().map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn is_dirty(&self) -> NapiResult<bool> {
+        self.inner.is_dirty().map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn status(&self) -> NapiResult<JsWorkspaceStatus> {
+        self.inner.status().map(Into::into).map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub fn local_diff(
+        &self,
+        base_ref: Option<String>,
+        include_untracked: Option<bool>,
+    ) -> NapiResult<String> {
+        self.inner
+            .local_diff(base_ref.as_deref(), include_untracked.unwrap_or(false))
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn current_pr(&self) -> NapiResult<Option<JsPullRequest>> {
+        let pr = self.inner.current_pr().await.map_err(to_napi_err)?;
+        Ok(pr.map(Into::into))
+    }
+
+    #[napi]
+    pub async fn current_status(&self) -> NapiResult<JsCommitStatus> {
+        self.inner
+            .current_status()
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn create_pr_from_current_branch(
+        &self,
+        input: JsCreatePrFromCurrentBranchInput,
+    ) -> NapiResult<JsPullRequest> {
+        self.inner
+            .create_pr_from_current_branch(&CreatePrFromCurrentBranch {
+                title: input.title,
+                body: input.body.unwrap_or_default(),
+                base_branch: input.base_branch,
+                draft: input.draft.unwrap_or(false),
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn create_pr_from_local_diff(
+        &self,
+        input: JsCreatePrFromLocalDiffInput,
+    ) -> NapiResult<JsPullRequest> {
+        self.inner
+            .create_pr_from_local_diff(&CreatePrFromLocalDiff {
+                title: input.title,
+                body: input.body.unwrap_or_default(),
+                base_branch: input.base_branch,
+                head_branch: input.head_branch,
+                draft: input.draft.unwrap_or(false),
+                include_untracked: input.include_untracked.unwrap_or(false),
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+}
+
+#[napi]
+pub fn open_workspace(
+    path: Option<String>,
+    remote: Option<String>,
+    options: Option<JsClientOptions>,
+) -> NapiResult<JsWorkspace> {
+    let opts = build_opts(options)?;
+    let inner = githarbor::open_workspace(path.as_deref().unwrap_or("."), remote.as_deref(), opts)
+        .map_err(to_napi_err)?;
+    Ok(JsWorkspace { inner })
+}
+
+#[napi]
+pub async fn open_workspace_auto(
+    path: Option<String>,
+    remote: Option<String>,
+    options: Option<JsClientOptions>,
+) -> NapiResult<JsWorkspace> {
+    let opts = build_opts(options)?;
+    let inner =
+        githarbor::open_workspace_auto(path.as_deref().unwrap_or("."), remote.as_deref(), opts)
+            .await
+            .map_err(to_napi_err)?;
+    Ok(JsWorkspace { inner })
 }
 
 #[napi]

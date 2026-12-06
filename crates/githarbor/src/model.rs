@@ -837,3 +837,62 @@ pub struct CreateRelease {
     pub draft: bool,
     pub prerelease: bool,
 }
+
+/// Kind of local change in a Git working tree or index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+/// Single changed path reported by a local Git checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkspaceChange {
+    pub path: String,
+    pub kind: WorkspaceChangeKind,
+    pub staged: bool,
+}
+
+/// Snapshot of a local Git workspace paired with its remote forge repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkspaceStatus {
+    pub root: String,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub dirty: bool,
+    pub changes: Vec<WorkspaceChange>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub forge: ForgeKind,
+    pub owner: String,
+    pub name: String,
+}
+
+/// Request to open a pull / merge request from the workspace's current local branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreatePrFromCurrentBranch {
+    pub title: String,
+    pub body: String,
+    pub base_branch: Option<String>,
+    pub draft: bool,
+}
+
+/// Request to turn uncommitted local workspace changes directly into a remote pull / merge request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreatePrFromLocalDiff {
+    pub title: String,
+    pub body: String,
+    pub base_branch: Option<String>,
+    pub head_branch: Option<String>,
+    pub draft: bool,
+    pub include_untracked: bool,
+}

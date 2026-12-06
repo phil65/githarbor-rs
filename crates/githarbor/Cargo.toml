@@ -14,13 +14,15 @@ github = ["dep:base64"]
 gitlab = ["dep:base64"]
 gitea = ["dep:base64"]
 diff = []
+local = ["dep:gix"]
 schema = ["dep:schemars"]
-all = ["github", "gitlab", "gitea", "diff", "schema"]
+all = ["github", "gitlab", "gitea", "diff", "local", "schema"]
 
 [dependencies]
 async-trait.workspace = true
 base64 = { workspace = true, optional = true }
 chrono.workspace = true
+gix = { workspace = true, optional = true }
 percent-encoding.workspace = true
 reqwest.workspace = true
 schemars = { workspace = true, optional = true }

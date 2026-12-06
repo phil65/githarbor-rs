@@ -161,9 +161,10 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
 
 ## Later (v0.2+)
 
-- [ ] Optional `feature = "local"` (`gix` / gitoxide) workspace augmentation: `open_workspace(".")`
+- [x] Optional `feature = "local"` (`gix` / gitoxide) workspace augmentation: `open_workspace(".")`
       pairing local branch / working-tree diff with remote `Repository` (`current_pr()`,
-      `create_pr_from_local_diff(...)`).
+      `current_status()`, `create_pr_from_current_branch(...)`, `create_pr_from_local_diff(...)`),
+      exposed across Rust, CLI/MCP, Python (`pyo3`), and TypeScript/Bun (`napi-rs`).
 - [ ] Host-scoped CLI credential discovery (`gh` / `glab` / `tea` auth configs, strictly keyed by
       hostname).
 - [ ] Release asset upload (`upload_release_asset`) and code/issue search (`search_code`,

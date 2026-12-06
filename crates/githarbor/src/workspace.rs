@@ -1,0 +1,763 @@
+//! Local Git workspace augmentation (backed by pure-Rust `gix` / gitoxide).
+//!
+//! Rather than pretending a local `.git` checkout is a half-implemented forge, [`Workspace`] pairs
+//! local repository state (branch, HEAD SHA, working-tree status, pure-Rust unified diffs) with the
+//! corresponding remote forge [`Repository`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use gix::bstr::{BString, ByteSlice};
+use gix::diff::blob::unified_diff::{ConsumeBinaryHunk, ContextSize};
+use gix::diff::blob::{Algorithm, InternedInput, UnifiedDiff, diff_with_slider_heuristics};
+use gix::status::index_worktree;
+
+use crate::error::{Error, Result};
+use crate::local::resolve_local_remote_with_name;
+use crate::model::{
+    ClientOptions, CommitStatus, CreatePrFromCurrentBranch, CreatePullRequest,
+    ListPullRequestsOpts, PullRequest, PullRequestStateFilter, WorkspaceChange,
+    WorkspaceChangeKind, WorkspaceStatus,
+};
+#[cfg(feature = "diff")]
+use crate::model::{CreatePrFromLocalDiff, CreatePullRequestFromDiff};
+use crate::repository::Repository;
+
+/// A local Git checkout paired with its remote forge [`Repository`].
+///
+/// Cheap to clone and `Send + Sync`. Each local inspection opens the checkout fresh via `gix`
+/// so external `git checkout` / `git commit` / index changes are observed immediately.
+#[derive(Clone)]
+pub struct Workspace {
+    git_dir: PathBuf,
+    root: PathBuf,
+    remote_name: String,
+    remote_url: String,
+    remote: Repository,
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Workspace")
+            .field("root", &self.root)
+            .field("remote_name", &self.remote_name)
+            .field("remote", &self.remote)
+            .finish()
+    }
+}
+
+/// Open a local Git checkout and pair it with its remote forge [`Repository`].
+pub fn open_workspace(
+    path: impl AsRef<Path>,
+    remote: Option<&str>,
+    opts: ClientOptions,
+) -> Result<Workspace> {
+    Workspace::open(path, remote, opts)
+}
+
+/// Like [`open_workspace`], but probes unknown self-hosted forge hosts asynchronously.
+pub async fn open_workspace_auto(
+    path: impl AsRef<Path>,
+    remote: Option<&str>,
+    opts: ClientOptions,
+) -> Result<Workspace> {
+    Workspace::open_auto(path, remote, opts).await
+}
+
+fn discover_local(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let local = gix::discover(path).map_err(|e| {
+        Error::LocalGit(format!(
+            "failed to open git repo at '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let git_dir = local.git_dir().to_path_buf();
+    let root = local
+        .workdir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| git_dir.clone());
+    Ok((git_dir, root))
+}
+
+impl Workspace {
+    /// Open a local Git checkout and connect to its remote forge repository.
+    pub fn open(path: impl AsRef<Path>, remote: Option<&str>, opts: ClientOptions) -> Result<Self> {
+        let (git_dir, root) = discover_local(path.as_ref())?;
+        let (remote_name, remote_url) = resolve_local_remote_with_name(&root, remote)?;
+        let remote_repo = crate::open_url(&remote_url, opts)?;
+        Ok(Self {
+            git_dir,
+            root,
+            remote_name,
+            remote_url,
+            remote: remote_repo,
+        })
+    }
+
+    /// Open a local Git checkout and auto-detect unknown self-hosted forges asynchronously.
+    pub async fn open_auto(
+        path: impl AsRef<Path>,
+        remote: Option<&str>,
+        opts: ClientOptions,
+    ) -> Result<Self> {
+        let (git_dir, root) = discover_local(path.as_ref())?;
+        let (remote_name, remote_url) = resolve_local_remote_with_name(&root, remote)?;
+        let remote_repo = crate::open_auto(&remote_url, opts).await?;
+        Ok(Self {
+            git_dir,
+            root,
+            remote_name,
+            remote_url,
+            remote: remote_repo,
+        })
+    }
+
+    fn open_gix(&self) -> Result<gix::Repository> {
+        gix::open(&self.root)
+            .or_else(|_| gix::open(&self.git_dir))
+            .map_err(|e| {
+                Error::LocalGit(format!(
+                    "failed to open git repo at '{}': {e}",
+                    self.root.display()
+                ))
+            })
+    }
+
+    /// Root working directory of the local checkout.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Name of the paired Git remote (e.g. `"origin"`).
+    pub fn remote_name(&self) -> &str {
+        &self.remote_name
+    }
+
+    /// URL of the paired Git remote.
+    pub fn remote_url(&self) -> &str {
+        &self.remote_url
+    }
+
+    /// Access the paired remote forge [`Repository`].
+    pub fn remote(&self) -> &Repository {
+        &self.remote
+    }
+
+    /// Current checked-out local branch name, or `None` if `HEAD` is detached.
+    pub fn current_branch(&self) -> Result<Option<String>> {
+        let repo = self.open_gix()?;
+        let name = repo
+            .head_name()
+            .map_err(|e| Error::LocalGit(format!("failed to read HEAD: {e}")))?;
+        Ok(name.map(|n| n.shorten().to_str_lossy().into_owned()))
+    }
+
+    /// Current `HEAD` commit SHA, or `None` for an unborn repository with no commits.
+    pub fn head_sha(&self) -> Result<Option<String>> {
+        let repo = self.open_gix()?;
+        match repo.head_id() {
+            Ok(id) => Ok(Some(id.to_string())),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// List local branch names (`refs/heads/*`).
+    pub fn local_branches(&self) -> Result<Vec<String>> {
+        let repo = self.open_gix()?;
+        let refs = repo
+            .references()
+            .map_err(|e| Error::LocalGit(format!("failed to read references: {e}")))?;
+        let iter = refs
+            .local_branches()
+            .map_err(|e| Error::LocalGit(format!("failed to list local branches: {e}")))?;
+        let mut out = Vec::new();
+        for r in iter.flatten() {
+            out.push(r.name().shorten().to_str_lossy().into_owned());
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// List local tag names (`refs/tags/*`).
+    pub fn local_tags(&self) -> Result<Vec<String>> {
+        let repo = self.open_gix()?;
+        let refs = repo
+            .references()
+            .map_err(|e| Error::LocalGit(format!("failed to read references: {e}")))?;
+        let iter = refs
+            .tags()
+            .map_err(|e| Error::LocalGit(format!("failed to list local tags: {e}")))?;
+        let mut out = Vec::new();
+        for r in iter.flatten() {
+            out.push(r.name().shorten().to_str_lossy().into_owned());
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Return whether the working tree or index has uncommitted changes.
+    pub fn is_dirty(&self) -> Result<bool> {
+        Ok(!self.collect_changes()?.is_empty())
+    }
+
+    /// Inspect local working-tree status combined with paired remote metadata.
+    pub fn status(&self) -> Result<WorkspaceStatus> {
+        let branch = self.current_branch()?;
+        let head_sha = self.head_sha()?;
+        let changes = self.collect_changes()?;
+        let dirty = !changes.is_empty();
+        Ok(WorkspaceStatus {
+            root: self.root.display().to_string(),
+            branch,
+            head_sha,
+            dirty,
+            changes,
+            remote_name: self.remote_name.clone(),
+            remote_url: self.remote_url.clone(),
+            forge: self.remote.forge(),
+            owner: self.remote.owner().to_string(),
+            name: self.remote.name().to_string(),
+        })
+    }
+
+    fn collect_changes(&self) -> Result<Vec<WorkspaceChange>> {
+        let repo = self.open_gix()?;
+        let iter = repo
+            .status(gix::progress::Discard)
+            .map_err(|e| Error::LocalGit(format!("failed to initialize status: {e}")))?
+            .untracked_files(gix::status::UntrackedFiles::Files)
+            .into_iter(Vec::<BString>::new())
+            .map_err(|e| Error::LocalGit(format!("failed to compute git status: {e}")))?;
+
+        let mut changes = Vec::new();
+        for item in iter {
+            let item =
+                item.map_err(|e| Error::LocalGit(format!("status iteration failed: {e}")))?;
+            match item {
+                gix::status::Item::TreeIndex(change) => {
+                    let (path, kind) = match change {
+                        gix::diff::index::Change::Addition { location, .. } => (
+                            location.to_str_lossy().into_owned(),
+                            WorkspaceChangeKind::Added,
+                        ),
+                        gix::diff::index::Change::Deletion { location, .. } => (
+                            location.to_str_lossy().into_owned(),
+                            WorkspaceChangeKind::Deleted,
+                        ),
+                        gix::diff::index::Change::Modification { location, .. } => (
+                            location.to_str_lossy().into_owned(),
+                            WorkspaceChangeKind::Modified,
+                        ),
+                        gix::diff::index::Change::Rewrite { location, .. } => (
+                            location.to_str_lossy().into_owned(),
+                            WorkspaceChangeKind::Renamed,
+                        ),
+                    };
+                    changes.push(WorkspaceChange {
+                        path,
+                        kind,
+                        staged: true,
+                    });
+                }
+                gix::status::Item::IndexWorktree(iw) => match iw {
+                    index_worktree::Item::Modification {
+                        rela_path, status, ..
+                    } => {
+                        let kind = match status {
+                            gix::status::plumbing::index_as_worktree::EntryStatus::Change(
+                                gix::status::plumbing::index_as_worktree::Change::Removed,
+                            ) => WorkspaceChangeKind::Deleted,
+                            _ => WorkspaceChangeKind::Modified,
+                        };
+                        changes.push(WorkspaceChange {
+                            path: rela_path.to_str_lossy().into_owned(),
+                            kind,
+                            staged: false,
+                        });
+                    }
+                    index_worktree::Item::DirectoryContents { entry, .. } => {
+                        if entry.status == gix::dir::entry::Status::Untracked {
+                            changes.push(WorkspaceChange {
+                                path: entry.rela_path.to_str_lossy().into_owned(),
+                                kind: WorkspaceChangeKind::Untracked,
+                                staged: false,
+                            });
+                        }
+                    }
+                    index_worktree::Item::Rewrite { dirwalk_entry, .. } => {
+                        changes.push(WorkspaceChange {
+                            path: dirwalk_entry.rela_path.to_str_lossy().into_owned(),
+                            kind: WorkspaceChangeKind::Renamed,
+                            staged: false,
+                        });
+                    }
+                },
+            }
+        }
+
+        changes.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| b.staged.cmp(&a.staged)));
+        Ok(changes)
+    }
+
+    /// Compute a unified diff in pure Rust using `gix` / `imara-diff`.
+    ///
+    /// - When `base_ref` is `None`, diffs `HEAD` against the current working tree (covering staged
+    ///   and unstaged changes, plus untracked files if `include_untracked` is `true`).
+    /// - When `base_ref` is `Some(spec)` (e.g. `"main"` or a commit SHA), diffs `base_ref` against
+    ///   `HEAD`.
+    pub fn local_diff(&self, base_ref: Option<&str>, include_untracked: bool) -> Result<String> {
+        let repo = self.open_gix()?;
+        let head_tree = repo.head_tree().ok();
+
+        if let Some(spec) = base_ref {
+            let base_id = repo
+                .rev_parse_single(spec)
+                .map_err(|e| Error::LocalGit(format!("failed to resolve ref '{spec}': {e}")))?;
+            let base_tree = base_id
+                .object()
+                .map_err(|e| Error::LocalGit(format!("failed to load '{spec}': {e}")))?
+                .peel_to_tree()
+                .map_err(|e| Error::LocalGit(format!("'{spec}' is not a commit/tree: {e}")))?;
+
+            let old_blobs = collect_tree_blobs(&repo, &base_tree)?;
+            let new_blobs = match head_tree {
+                Some(ref t) => collect_tree_blobs(&repo, t)?,
+                None => BTreeMap::new(),
+            };
+
+            let all_paths: BTreeSet<&str> = old_blobs
+                .keys()
+                .chain(new_blobs.keys())
+                .map(String::as_str)
+                .collect();
+
+            let mut out = String::new();
+            for path in all_paths {
+                let old_bytes = old_blobs.get(path).map(Vec::as_slice);
+                let new_bytes = new_blobs.get(path).map(Vec::as_slice);
+                if old_bytes == new_bytes {
+                    continue;
+                }
+                append_file_diff(&mut out, path, old_bytes, new_bytes)?;
+            }
+            return Ok(out);
+        }
+
+        // HEAD vs working tree
+        let changes = self.collect_changes()?;
+        let mut paths = BTreeSet::new();
+        for ch in changes {
+            if ch.kind == WorkspaceChangeKind::Untracked && !include_untracked {
+                continue;
+            }
+            paths.insert(ch.path);
+        }
+
+        let mut out = String::new();
+        for path in paths {
+            let old_bytes = match head_tree {
+                Some(ref tree) => read_blob_at_path(tree, &path)?,
+                None => None,
+            };
+            let full_path = self.root.join(&path);
+            let new_bytes = if full_path.is_file() {
+                Some(std::fs::read(&full_path)?)
+            } else {
+                None
+            };
+            if old_bytes.as_deref() == new_bytes.as_deref() {
+                continue;
+            }
+            append_file_diff(&mut out, &path, old_bytes.as_deref(), new_bytes.as_deref())?;
+        }
+        Ok(out)
+    }
+
+    /// Find the open pull / merge request on the remote forge matching the current local branch.
+    pub async fn current_pr(&self) -> Result<Option<PullRequest>> {
+        let branch = self
+            .current_branch()?
+            .ok_or_else(|| Error::LocalGit("HEAD is detached; cannot match a branch PR".into()))?;
+        let prs = self
+            .remote
+            .list_pull_requests(&ListPullRequestsOpts {
+                state: PullRequestStateFilter::Open,
+                limit: None,
+            })
+            .await?;
+        Ok(prs.into_iter().find(|pr| pr.source_branch == branch))
+    }
+
+    /// Fetch the remote CI / commit status checks for the local `HEAD` commit.
+    pub async fn current_status(&self) -> Result<CommitStatus> {
+        let sha = self
+            .head_sha()?
+            .ok_or_else(|| Error::LocalGit("repository has no commits yet".into()))?;
+        self.remote.get_commit_status(&sha).await
+    }
+
+    /// Open a pull / merge request on the remote forge from the current local branch.
+    ///
+    /// If `req.base_branch` is `None`, defaults to the remote repository's `default_branch`.
+    pub async fn create_pr_from_current_branch(
+        &self,
+        req: &CreatePrFromCurrentBranch,
+    ) -> Result<PullRequest> {
+        let head_branch = self.current_branch()?.ok_or_else(|| {
+            Error::LocalGit("HEAD is detached; cannot create PR from current branch".into())
+        })?;
+        let base_branch = match req.base_branch {
+            Some(ref b) => b.clone(),
+            None => self.remote.get_info().await?.default_branch,
+        };
+        if head_branch == base_branch {
+            return Err(Error::Validation(format!(
+                "current branch '{head_branch}' is the same as base branch '{base_branch}'"
+            )));
+        }
+        self.remote
+            .create_pull_request(&CreatePullRequest {
+                title: req.title.clone(),
+                body: req.body.clone(),
+                head_branch,
+                base_branch,
+                draft: req.draft,
+            })
+            .await
+    }
+
+    /// Compute the local working-tree unified diff and open a remote pull / merge request from it
+    /// (without requiring a local commit or push).
+    #[cfg(feature = "diff")]
+    pub async fn create_pr_from_local_diff(
+        &self,
+        req: &CreatePrFromLocalDiff,
+    ) -> Result<PullRequest> {
+        let diff = self.local_diff(None, req.include_untracked)?;
+        if diff.trim().is_empty() {
+            return Err(Error::Diff(
+                "no local changes found to create a pull request from".into(),
+            ));
+        }
+        let base_branch = match req.base_branch {
+            Some(ref b) => b.clone(),
+            None => self.remote.get_info().await?.default_branch,
+        };
+        self.remote
+            .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+                title: req.title.clone(),
+                body: req.body.clone(),
+                base_branch,
+                diff,
+                head_branch: req.head_branch.clone(),
+                draft: req.draft,
+            })
+            .await
+    }
+}
+
+fn read_blob_at_path(tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>> {
+    let Some(entry) = tree
+        .lookup_entry_by_path(path)
+        .map_err(|e| Error::LocalGit(format!("tree lookup failed for '{path}': {e}")))?
+    else {
+        return Ok(None);
+    };
+    if !entry.mode().is_blob() {
+        return Ok(None);
+    }
+    let obj = entry
+        .object()
+        .map_err(|e| Error::LocalGit(format!("failed to read blob for '{path}': {e}")))?;
+    Ok(Some(obj.data.to_vec()))
+}
+
+fn collect_tree_blobs(
+    repo: &gix::Repository,
+    tree: &gix::Tree<'_>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut stack: Vec<(String, gix::ObjectId)> = vec![(String::new(), tree.id)];
+
+    while let Some((prefix, tree_id)) = stack.pop() {
+        let t = repo
+            .find_tree(tree_id)
+            .map_err(|e| Error::LocalGit(format!("failed to read tree {tree_id}: {e}")))?;
+        for entry_res in t.iter() {
+            let entry =
+                entry_res.map_err(|e| Error::LocalGit(format!("tree iteration failed: {e}")))?;
+            let name = entry.filename().to_str_lossy();
+            let full = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if entry.mode().is_tree() {
+                stack.push((full, entry.oid().to_owned()));
+            } else if entry.mode().is_blob() {
+                let blob = repo
+                    .find_blob(entry.oid())
+                    .map_err(|e| Error::LocalGit(format!("failed to read blob '{full}': {e}")))?;
+                out.insert(full, blob.data.to_vec());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn append_file_diff(
+    out: &mut String,
+    path: &str,
+    old_bytes: Option<&[u8]>,
+    new_bytes: Option<&[u8]>,
+) -> Result<()> {
+    // Skip binary files cleanly
+    if old_bytes.is_some_and(|b| b.contains(&0)) || new_bytes.is_some_and(|b| b.contains(&0)) {
+        return Ok(());
+    }
+
+    let old_text = match old_bytes {
+        Some(b) => std::str::from_utf8(b)
+            .map_err(|e| Error::Diff(format!("non-UTF-8 file '{path}': {e}")))?,
+        None => "",
+    };
+    let new_text = match new_bytes {
+        Some(b) => std::str::from_utf8(b)
+            .map_err(|e| Error::Diff(format!("non-UTF-8 file '{path}': {e}")))?,
+        None => "",
+    };
+
+    let input = InternedInput::new(old_text, new_text);
+    let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
+    let printer = UnifiedDiff::new(
+        &diff,
+        &input,
+        ConsumeBinaryHunk::new(String::new(), "\n"),
+        ContextSize::default(),
+    );
+    let hunks = printer
+        .consume()
+        .map_err(|e| Error::Diff(format!("diff rendering failed for '{path}': {e}")))?;
+    if hunks.is_empty() {
+        return Ok(());
+    }
+
+    let old_header = if old_bytes.is_some() {
+        format!("a/{path}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_header = if new_bytes.is_some() {
+        format!("b/{path}")
+    } else {
+        "/dev/null".to_string()
+    };
+
+    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    out.push_str(&format!("--- {old_header}\n"));
+    out.push_str(&format!("+++ {new_header}\n"));
+    out.push_str(&hunks);
+    if !hunks.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("git command failed to spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_sample_repo(dir: &Path) {
+        git(dir, &["init", "-b", "main"]);
+        git(
+            dir,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        std::fs::write(dir.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+        git(dir, &["add", "hello.txt"]);
+        git(dir, &["commit", "-m", "initial"]);
+    }
+
+    #[test]
+    fn inspects_branch_status_and_generates_applicable_unified_diff() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+
+        // Modify tracked file and create an untracked file
+        std::fs::write(dir.path().join("hello.txt"), "line1\nline2-edited\nline3\n").unwrap();
+        std::fs::write(dir.path().join("extra.txt"), "new-file\n").unwrap();
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        assert_eq!(ws.current_branch().unwrap().as_deref(), Some("main"));
+        assert!(ws.head_sha().unwrap().is_some());
+        assert!(ws.is_dirty().unwrap());
+        assert_eq!(ws.local_branches().unwrap(), vec!["main"]);
+
+        let status = ws.status().unwrap();
+        assert_eq!(status.remote_name, "origin");
+        assert!(status.dirty);
+        assert!(
+            status
+                .changes
+                .iter()
+                .any(|c| c.path == "hello.txt" && c.kind == WorkspaceChangeKind::Modified)
+        );
+        assert!(
+            status
+                .changes
+                .iter()
+                .any(|c| c.path == "extra.txt" && c.kind == WorkspaceChangeKind::Untracked)
+        );
+
+        // Diff without untracked files
+        let diff = ws.local_diff(None, false).unwrap();
+        assert!(diff.contains("--- a/hello.txt"));
+        assert!(diff.contains("-line2"));
+        assert!(diff.contains("+line2-edited"));
+        assert!(!diff.contains("extra.txt"));
+
+        // Verify our own diff parser & applier round-trips the generated diff cleanly!
+        #[cfg(feature = "diff")]
+        {
+            let patches = crate::diff::parse_unified_diff(&diff).unwrap();
+            assert_eq!(patches.len(), 1);
+            let applied =
+                crate::diff::apply_hunks("line1\nline2\nline3\n", &patches[0].hunks).unwrap();
+            assert_eq!(applied, "line1\nline2-edited\nline3\n");
+        }
+
+        // Diff including untracked files
+        let diff_with_untracked = ws.local_diff(None, true).unwrap();
+        assert!(diff_with_untracked.contains("+++ b/extra.txt"));
+        assert!(diff_with_untracked.contains("+new-file"));
+    }
+
+    #[tokio::test]
+    async fn current_pr_and_create_pr_from_local_diff_against_mock() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        git(dir.path(), &["checkout", "-b", "feat/ws"]);
+        std::fs::write(dir.path().join("hello.txt"), "line1\nline2-ws\nline3\n").unwrap();
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "number": 11,
+                    "title": "Existing feature PR",
+                    "state": "open",
+                    "head": {"ref": "feat/ws"},
+                    "base": {"ref": "main"}
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        let ws = open_workspace(
+            dir.path(),
+            None,
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let pr = ws.current_pr().await.unwrap().unwrap();
+        assert_eq!(pr.number, 11);
+        assert_eq!(pr.source_branch, "feat/ws");
+
+        // Now test create_pr_from_local_diff end-to-end
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "r",
+                "full_name": "o/r",
+                "owner": {"login": "o"},
+                "default_branch": "main",
+                "html_url": "https://github.com/o/r"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/branches/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "main",
+                "commit": {"sha": "abc123", "commit": {"message": "init"}}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": {"sha": "abc123"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/hello.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": "hello.txt",
+                "sha": "fsha1",
+                "size": 18,
+                "content": "bGluZTEKbGluZTIKbGluZTMK"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/contents/hello.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commit": {"sha": "c2"}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/pulls"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "number": 12,
+                "title": "From local diff",
+                "state": "open",
+                "head": {"ref": "feat/from-diff"},
+                "base": {"ref": "main"}
+            })))
+            .mount(&server)
+            .await;
+
+        let created = ws
+            .create_pr_from_local_diff(&CreatePrFromLocalDiff {
+                title: "From local diff".into(),
+                body: "Generated directly from working tree".into(),
+                base_branch: None,
+                head_branch: Some("feat/from-diff".into()),
+                draft: false,
+                include_untracked: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.number, 12);
+        assert_eq!(created.source_branch, "feat/from-diff");
+    }
+}

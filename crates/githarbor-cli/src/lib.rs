@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use githarbor::{
-    ClientOptions, DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueStateFilter,
-    ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
-    MergePullRequest, PullRequestStateFilter, Repository, open_auto,
+    ClientOptions, CreatePrFromLocalDiff, DownloadOpts, ForgeKind, GetLatestReleaseOpts,
+    IssueStateFilter, ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
+    MergeMethod, MergePullRequest, PullRequestStateFilter, Repository, open_auto,
+    open_workspace_auto,
 };
 
 #[derive(Debug, Parser)]
@@ -189,6 +190,50 @@ pub enum Command {
         method: String,
         #[arg(long)]
         body: Option<String>,
+    },
+    /// Show local Git workspace status paired with its remote forge.
+    WsStatus {
+        #[arg(default_value = ".")]
+        path: String,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Print a pure-Rust unified diff of local workspace changes (or against a base ref).
+    WsDiff {
+        #[arg(default_value = ".")]
+        path: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        untracked: bool,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Find the open remote pull / merge request for the current local branch.
+    CurrentPr {
+        #[arg(default_value = ".")]
+        path: String,
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Turn uncommitted local workspace edits directly into a remote pull / merge request.
+    PrFromLocal {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        body: String,
+        #[arg(default_value = ".")]
+        path: String,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        head: Option<String>,
+        #[arg(long)]
+        draft: bool,
+        #[arg(long)]
+        untracked: bool,
+        #[arg(long)]
+        remote: Option<String>,
     },
     /// Run the stdio MCP server.
     Mcp {
@@ -569,6 +614,90 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .request_json(method, path, parsed_body.as_ref())
                 .await?;
             print_json(&resp)?;
+        }
+        Command::WsStatus { path, remote } => {
+            let ws = open_workspace_auto(path, remote.as_deref(), build_opts(&cli)).await?;
+            let st = ws.status()?;
+            if as_json {
+                print_json(&st)?;
+            } else {
+                println!(
+                    "{}/{} ({}) [branch={} dirty={}]",
+                    st.owner,
+                    st.name,
+                    st.forge,
+                    st.branch.as_deref().unwrap_or("(detached)"),
+                    st.dirty
+                );
+                for ch in st.changes {
+                    let stage = if ch.staged { "staged" } else { "worktree" };
+                    println!("  [{:?} / {stage}] {}", ch.kind, ch.path);
+                }
+            }
+        }
+        Command::WsDiff {
+            path,
+            base,
+            untracked,
+            remote,
+        } => {
+            let ws = open_workspace_auto(path, remote.as_deref(), build_opts(&cli)).await?;
+            let diff = ws.local_diff(base.as_deref(), *untracked)?;
+            if as_json {
+                print_json(&diff)?;
+            } else {
+                print!("{diff}");
+            }
+        }
+        Command::CurrentPr { path, remote } => {
+            let ws = open_workspace_auto(path, remote.as_deref(), build_opts(&cli)).await?;
+            let pr = ws.current_pr().await?;
+            if as_json {
+                print_json(&pr)?;
+            } else if let Some(pr) = pr {
+                println!(
+                    "#{} [{}] {} ({} -> {})",
+                    pr.number,
+                    format!("{:?}", pr.state).to_lowercase(),
+                    pr.title,
+                    pr.source_branch,
+                    pr.target_branch
+                );
+            } else {
+                println!("no open pull request for current branch");
+            }
+        }
+        Command::PrFromLocal {
+            title,
+            body,
+            path,
+            base,
+            head,
+            draft,
+            untracked,
+            remote,
+        } => {
+            let ws = open_workspace_auto(path, remote.as_deref(), build_opts(&cli)).await?;
+            let pr = ws
+                .create_pr_from_local_diff(&CreatePrFromLocalDiff {
+                    title: title.clone(),
+                    body: body.clone(),
+                    base_branch: base.clone(),
+                    head_branch: head.clone(),
+                    draft: *draft,
+                    include_untracked: *untracked,
+                })
+                .await?;
+            if as_json {
+                print_json(&pr)?;
+            } else {
+                println!(
+                    "created PR #{}: {} ({})",
+                    pr.number,
+                    pr.title,
+                    pr.url.as_deref().unwrap_or("")
+                );
+            }
         }
         Command::Mcp { repo } => {
             mcp::serve_stdio(
