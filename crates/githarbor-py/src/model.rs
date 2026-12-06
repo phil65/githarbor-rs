@@ -1,0 +1,783 @@
+use std::collections::HashMap;
+
+use githarbor::{
+    Asset, Branch, Capabilities, Comment, Commit, CommitStats, CompareResult, DiffFile,
+    FileContent, FileEntry, FileKind, Issue, IssueState, Label, LanguageStats, LanguageUnit,
+    PullRequest, PullRequestState, RateLimit, Release, RepoInfo, Tag, User, Workflow, WorkflowRun,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
+fn dt_opt(dt: Option<chrono::DateTime<chrono::Utc>>) -> Option<String> {
+    dt.map(|d| d.to_rfc3339())
+}
+
+fn json_to_py<'py>(py: Python<'py>, value: &serde_json::Value) -> PyResult<Bound<'py, PyAny>> {
+    match value {
+        serde_json::Value::Null => Ok(py.None().into_bound(py)),
+        serde_json::Value::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any()),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(i.into_pyobject(py)?.into_any())
+            } else if let Some(u) = n.as_u64() {
+                Ok(u.into_pyobject(py)?.into_any())
+            } else {
+                Ok(n.as_f64().unwrap_or(0.0).into_pyobject(py)?.into_any())
+            }
+        }
+        serde_json::Value::String(s) => Ok(s.into_pyobject(py)?.into_any()),
+        serde_json::Value::Array(arr) => {
+            let items: PyResult<Vec<_>> = arr.iter().map(|v| json_to_py(py, v)).collect();
+            Ok(PyList::new(py, items?)?.into_any())
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (k, v) in map {
+                dict.set_item(k, json_to_py(py, v)?)?;
+            }
+            Ok(dict.into_any())
+        }
+    }
+}
+
+fn serialize_to_py<'py, T: serde::Serialize>(
+    py: Python<'py>,
+    val: &T,
+) -> PyResult<Bound<'py, PyAny>> {
+    let json = serde_json::to_value(val)
+        .map_err(|e| crate::error::GitHarborError::new_err(e.to_string()))?;
+    json_to_py(py, &json)
+}
+
+#[pyclass(name = "Capabilities", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyCapabilities {
+    pub workflows: bool,
+    pub commit_search: bool,
+    pub review_comments: bool,
+    pub releases: bool,
+    pub languages: bool,
+    pub diff_to_pr: bool,
+}
+
+impl From<Capabilities> for PyCapabilities {
+    fn from(c: Capabilities) -> Self {
+        Self {
+            workflows: c.workflows,
+            commit_search: c.commit_search,
+            review_comments: c.review_comments,
+            releases: c.releases,
+            languages: c.languages,
+            diff_to_pr: c.diff_to_pr,
+        }
+    }
+}
+
+#[pyclass(name = "RepoInfo", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyRepoInfo {
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub default_branch: String,
+    pub private: bool,
+    pub archived: bool,
+    pub fork: bool,
+    pub stars: u64,
+    pub forks: u64,
+    pub open_issues_count: u64,
+    pub language: Option<String>,
+    pub topics: Vec<String>,
+    pub license: Option<String>,
+    pub html_url: String,
+    pub clone_url: Option<String>,
+    pub edit_base_uri: String,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub pushed_at: Option<String>,
+}
+
+#[pymethods]
+impl PyRepoInfo {
+    fn __repr__(&self) -> String {
+        format!(
+            "RepoInfo(full_name={:?}, stars={})",
+            self.full_name, self.stars
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<RepoInfo> for PyRepoInfo {
+    fn from(r: RepoInfo) -> Self {
+        Self {
+            owner: r.owner,
+            name: r.name,
+            full_name: r.full_name,
+            description: r.description,
+            default_branch: r.default_branch,
+            private: r.private,
+            archived: r.archived,
+            fork: r.fork,
+            stars: r.stars,
+            forks: r.forks,
+            open_issues_count: r.open_issues_count,
+            language: r.language,
+            topics: r.topics,
+            license: r.license,
+            html_url: r.html_url,
+            clone_url: r.clone_url,
+            edit_base_uri: r.edit_base_uri,
+            created_at: dt_opt(r.created_at),
+            updated_at: dt_opt(r.updated_at),
+            pushed_at: dt_opt(r.pushed_at),
+        }
+    }
+}
+
+#[pyclass(name = "User", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyUser {
+    pub username: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub company: Option<String>,
+    pub blog: Option<String>,
+    pub url: Option<String>,
+    pub is_admin: Option<bool>,
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    pub public_repos: Option<u64>,
+    pub created_at: Option<String>,
+}
+
+#[pymethods]
+impl PyUser {
+    fn __repr__(&self) -> String {
+        format!("User(username={:?})", self.username)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<User> for PyUser {
+    fn from(u: User) -> Self {
+        Self {
+            username: u.username,
+            name: u.name,
+            email: u.email,
+            avatar_url: u.avatar_url,
+            bio: u.bio,
+            location: u.location,
+            company: u.company,
+            blog: u.blog,
+            url: u.url,
+            is_admin: u.is_admin,
+            followers: u.followers,
+            following: u.following,
+            public_repos: u.public_repos,
+            created_at: dt_opt(u.created_at),
+        }
+    }
+}
+
+#[pyclass(name = "Label", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyLabel {
+    pub name: String,
+    pub color: String,
+    pub description: String,
+    pub url: Option<String>,
+}
+
+impl From<Label> for PyLabel {
+    fn from(l: Label) -> Self {
+        Self {
+            name: l.name,
+            color: l.color,
+            description: l.description,
+            url: l.url,
+        }
+    }
+}
+
+#[pyclass(name = "Comment", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyComment {
+    pub id: String,
+    pub body: String,
+    pub author: PyUser,
+    pub created_at: String,
+    pub updated_at: Option<String>,
+    pub reply_to: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Comment> for PyComment {
+    fn from(c: Comment) -> Self {
+        Self {
+            id: c.id,
+            body: c.body,
+            author: c.author.into(),
+            created_at: c.created_at.to_rfc3339(),
+            updated_at: dt_opt(c.updated_at),
+            reply_to: c.reply_to,
+            url: c.url,
+        }
+    }
+}
+
+#[pyclass(name = "Branch", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyBranch {
+    pub name: String,
+    pub sha: String,
+    pub protected: bool,
+    pub default: bool,
+    pub last_commit_date: Option<String>,
+    pub last_commit_message: Option<String>,
+    pub last_commit_author: Option<PyUser>,
+}
+
+#[pymethods]
+impl PyBranch {
+    fn __repr__(&self) -> String {
+        format!("Branch(name={:?}, sha={:?})", self.name, self.sha)
+    }
+}
+
+impl From<Branch> for PyBranch {
+    fn from(b: Branch) -> Self {
+        Self {
+            name: b.name,
+            sha: b.sha,
+            protected: b.protected,
+            default: b.default,
+            last_commit_date: dt_opt(b.last_commit_date),
+            last_commit_message: b.last_commit_message,
+            last_commit_author: b.last_commit_author.map(Into::into),
+        }
+    }
+}
+
+#[pyclass(name = "Tag", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyTag {
+    pub name: String,
+    pub sha: String,
+    pub message: Option<String>,
+    pub created_at: Option<String>,
+    pub author: Option<PyUser>,
+    pub url: Option<String>,
+    pub verified: bool,
+}
+
+impl From<Tag> for PyTag {
+    fn from(t: Tag) -> Self {
+        Self {
+            name: t.name,
+            sha: t.sha,
+            message: t.message,
+            created_at: dt_opt(t.created_at),
+            author: t.author.map(Into::into),
+            url: t.url,
+            verified: t.verified,
+        }
+    }
+}
+
+#[pyclass(name = "CommitStats", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyCommitStats {
+    pub additions: u64,
+    pub deletions: u64,
+    pub total: u64,
+}
+
+impl From<CommitStats> for PyCommitStats {
+    fn from(s: CommitStats) -> Self {
+        Self {
+            additions: s.additions,
+            deletions: s.deletions,
+            total: s.total,
+        }
+    }
+}
+
+#[pyclass(name = "Commit", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyCommit {
+    pub sha: String,
+    pub message: String,
+    pub author: Option<PyUser>,
+    pub committer: Option<PyUser>,
+    pub created_at: Option<String>,
+    pub parents: Vec<String>,
+    pub url: Option<String>,
+    pub verified: bool,
+    pub stats: Option<PyCommitStats>,
+    pub files_changed: Vec<String>,
+}
+
+#[pymethods]
+impl PyCommit {
+    fn __repr__(&self) -> String {
+        format!("Commit(sha={:?})", &self.sha[..self.sha.len().min(8)])
+    }
+}
+
+impl From<Commit> for PyCommit {
+    fn from(c: Commit) -> Self {
+        Self {
+            sha: c.sha,
+            message: c.message,
+            author: c.author.map(Into::into),
+            committer: c.committer.map(Into::into),
+            created_at: dt_opt(c.created_at),
+            parents: c.parents,
+            url: c.url,
+            verified: c.verified,
+            stats: c.stats.map(Into::into),
+            files_changed: c.files_changed,
+        }
+    }
+}
+
+#[pyclass(name = "DiffFile", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyDiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: Option<String>,
+}
+
+impl From<DiffFile> for PyDiffFile {
+    fn from(f: DiffFile) -> Self {
+        Self {
+            path: f.path,
+            status: f.status,
+            additions: f.additions,
+            deletions: f.deletions,
+            patch: f.patch,
+        }
+    }
+}
+
+#[pyclass(name = "CompareResult", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyCompareResult {
+    pub base: String,
+    pub head: String,
+    pub ahead_by: Option<u64>,
+    pub behind_by: Option<u64>,
+    pub commits: Vec<PyCommit>,
+    pub files: Vec<PyDiffFile>,
+    pub total_additions: u64,
+    pub total_deletions: u64,
+}
+
+impl From<CompareResult> for PyCompareResult {
+    fn from(c: CompareResult) -> Self {
+        Self {
+            base: c.base,
+            head: c.head,
+            ahead_by: c.ahead_by,
+            behind_by: c.behind_by,
+            commits: c.commits.into_iter().map(Into::into).collect(),
+            files: c.files.into_iter().map(Into::into).collect(),
+            total_additions: c.total_additions,
+            total_deletions: c.total_deletions,
+        }
+    }
+}
+
+#[pyclass(name = "FileEntry", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyFileEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub sha: Option<String>,
+    pub size: Option<u64>,
+    pub download_url: Option<String>,
+}
+
+impl From<FileEntry> for PyFileEntry {
+    fn from(e: FileEntry) -> Self {
+        let kind = match e.kind {
+            FileKind::File => "file",
+            FileKind::Dir => "dir",
+            FileKind::Symlink => "symlink",
+            FileKind::Submodule => "submodule",
+        };
+        Self {
+            path: e.path,
+            name: e.name,
+            kind: kind.to_string(),
+            sha: e.sha,
+            size: e.size,
+            download_url: e.download_url,
+        }
+    }
+}
+
+#[pyclass(name = "FileContent", frozen)]
+#[derive(Clone)]
+pub struct PyFileContent {
+    #[pyo3(get)]
+    pub path: String,
+    #[pyo3(get)]
+    pub sha: Option<String>,
+    #[pyo3(get)]
+    pub size: u64,
+    bytes: Vec<u8>,
+}
+
+#[pymethods]
+impl PyFileContent {
+    #[getter]
+    fn content<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.bytes)
+    }
+
+    fn text(&self) -> PyResult<String> {
+        String::from_utf8(self.bytes.clone())
+            .map_err(|e| crate::error::GitHarborError::new_err(e.to_string()))
+    }
+}
+
+impl From<FileContent> for PyFileContent {
+    fn from(f: FileContent) -> Self {
+        Self {
+            path: f.path,
+            sha: f.sha,
+            size: f.size,
+            bytes: f.bytes,
+        }
+    }
+}
+
+#[pyclass(name = "Issue", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyIssue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub author: Option<PyUser>,
+    pub assignees: Vec<PyUser>,
+    pub labels: Vec<PyLabel>,
+    pub milestone: Option<String>,
+    pub comments_count: u64,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyIssue {
+    fn __repr__(&self) -> String {
+        format!("Issue(number={}, title={:?})", self.number, self.title)
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<Issue> for PyIssue {
+    fn from(i: Issue) -> Self {
+        let state = match i.state {
+            IssueState::Open => "open",
+            IssueState::Closed => "closed",
+        };
+        Self {
+            number: i.number,
+            title: i.title,
+            body: i.body,
+            state: state.to_string(),
+            author: i.author.map(Into::into),
+            assignees: i.assignees.into_iter().map(Into::into).collect(),
+            labels: i.labels.into_iter().map(Into::into).collect(),
+            milestone: i.milestone,
+            comments_count: i.comments_count,
+            created_at: dt_opt(i.created_at),
+            updated_at: dt_opt(i.updated_at),
+            closed_at: dt_opt(i.closed_at),
+            url: i.url,
+        }
+    }
+}
+
+#[pyclass(name = "PullRequest", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyPullRequest {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: String,
+    pub draft: bool,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author: Option<PyUser>,
+    pub assignees: Vec<PyUser>,
+    pub labels: Vec<PyLabel>,
+    pub merged_by: Option<PyUser>,
+    pub mergeable: Option<bool>,
+    pub commits_count: Option<u64>,
+    pub review_comments_count: Option<u64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub changed_files: Option<u64>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub merged_at: Option<String>,
+    pub closed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyPullRequest {
+    fn __repr__(&self) -> String {
+        format!(
+            "PullRequest(number={}, title={:?})",
+            self.number, self.title
+        )
+    }
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<PullRequest> for PyPullRequest {
+    fn from(pr: PullRequest) -> Self {
+        let state = match pr.state {
+            PullRequestState::Open => "open",
+            PullRequestState::Closed => "closed",
+            PullRequestState::Merged => "merged",
+        };
+        Self {
+            number: pr.number,
+            title: pr.title,
+            body: pr.body,
+            state: state.to_string(),
+            draft: pr.draft,
+            source_branch: pr.source_branch,
+            target_branch: pr.target_branch,
+            author: pr.author.map(Into::into),
+            assignees: pr.assignees.into_iter().map(Into::into).collect(),
+            labels: pr.labels.into_iter().map(Into::into).collect(),
+            merged_by: pr.merged_by.map(Into::into),
+            mergeable: pr.mergeable,
+            commits_count: pr.commits_count,
+            review_comments_count: pr.review_comments_count,
+            additions: pr.additions,
+            deletions: pr.deletions,
+            changed_files: pr.changed_files,
+            created_at: dt_opt(pr.created_at),
+            updated_at: dt_opt(pr.updated_at),
+            merged_at: dt_opt(pr.merged_at),
+            closed_at: dt_opt(pr.closed_at),
+            url: pr.url,
+        }
+    }
+}
+
+#[pyclass(name = "Asset", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyAsset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub download_count: u64,
+    pub content_type: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<Asset> for PyAsset {
+    fn from(a: Asset) -> Self {
+        Self {
+            name: a.name,
+            url: a.url,
+            size: a.size,
+            download_count: a.download_count,
+            content_type: a.content_type,
+            created_at: dt_opt(a.created_at),
+            updated_at: dt_opt(a.updated_at),
+        }
+    }
+}
+
+#[pyclass(name = "Release", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyRelease {
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub target_commitish: Option<String>,
+    pub author: Option<PyUser>,
+    pub assets: Vec<PyAsset>,
+    pub created_at: Option<String>,
+    pub published_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Release> for PyRelease {
+    fn from(r: Release) -> Self {
+        Self {
+            tag_name: r.tag_name,
+            name: r.name,
+            body: r.body,
+            draft: r.draft,
+            prerelease: r.prerelease,
+            target_commitish: r.target_commitish,
+            author: r.author.map(Into::into),
+            assets: r.assets.into_iter().map(Into::into).collect(),
+            created_at: dt_opt(r.created_at),
+            published_at: dt_opt(r.published_at),
+            url: r.url,
+        }
+    }
+}
+
+#[pyclass(name = "Workflow", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyWorkflow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub state: String,
+    pub badge_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+impl From<Workflow> for PyWorkflow {
+    fn from(w: Workflow) -> Self {
+        Self {
+            id: w.id,
+            name: w.name,
+            path: w.path,
+            state: w.state,
+            badge_url: w.badge_url,
+            created_at: dt_opt(w.created_at),
+            updated_at: dt_opt(w.updated_at),
+        }
+    }
+}
+
+#[pyclass(name = "WorkflowRun", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyWorkflowRun {
+    pub id: String,
+    pub workflow_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub run_number: Option<u64>,
+    pub url: Option<String>,
+    pub logs_url: Option<String>,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+}
+
+impl From<WorkflowRun> for PyWorkflowRun {
+    fn from(w: WorkflowRun) -> Self {
+        Self {
+            id: w.id,
+            workflow_id: w.workflow_id,
+            name: w.name,
+            status: w.status,
+            conclusion: w.conclusion,
+            branch: w.branch,
+            commit_sha: w.commit_sha,
+            run_number: w.run_number,
+            url: w.url,
+            logs_url: w.logs_url,
+            created_at: dt_opt(w.created_at),
+            updated_at: dt_opt(w.updated_at),
+            started_at: dt_opt(w.started_at),
+            completed_at: dt_opt(w.completed_at),
+        }
+    }
+}
+
+#[pyclass(name = "LanguageStats", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyLanguageStats {
+    pub unit: String,
+    pub languages: HashMap<String, f64>,
+}
+
+impl From<LanguageStats> for PyLanguageStats {
+    fn from(l: LanguageStats) -> Self {
+        let unit = match l.unit {
+            LanguageUnit::Bytes => "bytes",
+            LanguageUnit::Percent => "percent",
+        };
+        Self {
+            unit: unit.to_string(),
+            languages: l.languages.into_iter().collect(),
+        }
+    }
+}
+
+#[pyclass(name = "RateLimit", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyRateLimit {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_at: Option<String>,
+}
+
+impl From<RateLimit> for PyRateLimit {
+    fn from(r: RateLimit) -> Self {
+        Self {
+            limit: r.limit,
+            remaining: r.remaining,
+            reset_at: dt_opt(r.reset_at),
+        }
+    }
+}
+
+pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyCapabilities>()?;
+    m.add_class::<PyRepoInfo>()?;
+    m.add_class::<PyUser>()?;
+    m.add_class::<PyLabel>()?;
+    m.add_class::<PyComment>()?;
+    m.add_class::<PyBranch>()?;
+    m.add_class::<PyTag>()?;
+    m.add_class::<PyCommitStats>()?;
+    m.add_class::<PyCommit>()?;
+    m.add_class::<PyDiffFile>()?;
+    m.add_class::<PyCompareResult>()?;
+    m.add_class::<PyFileEntry>()?;
+    m.add_class::<PyFileContent>()?;
+    m.add_class::<PyIssue>()?;
+    m.add_class::<PyPullRequest>()?;
+    m.add_class::<PyAsset>()?;
+    m.add_class::<PyRelease>()?;
+    m.add_class::<PyWorkflow>()?;
+    m.add_class::<PyWorkflowRun>()?;
+    m.add_class::<PyLanguageStats>()?;
+    m.add_class::<PyRateLimit>()?;
+    Ok(())
+}

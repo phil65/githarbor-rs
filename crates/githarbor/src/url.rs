@@ -1,0 +1,310 @@
+use url::Url;
+
+use crate::error::{Error, Result};
+use crate::model::{ClientOptions, ForgeKind};
+
+/// Parsed reference to a remote repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRef {
+    pub forge: ForgeKind,
+    pub host: String,
+    pub api_base_url: String,
+    pub web_base_url: String,
+    pub owner: String,
+    pub name: String,
+    pub is_default_host: bool,
+}
+
+/// Parsed reference to a remote owner (user, organization, or group).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerRef {
+    pub forge: ForgeKind,
+    pub host: String,
+    pub api_base_url: String,
+    pub web_base_url: String,
+    pub name: String,
+    pub is_default_host: bool,
+}
+
+/// Normalize SCP-style SSH URLs (`git@host:owner/repo.git`) into a parseable `Url`.
+fn parse_git_url(raw: &str) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidUrl("empty URL".into()));
+    }
+
+    // Handle SCP-style `git@host:path` (no `://`, has `@` before `:`)
+    if !trimmed.contains("://")
+        && let Some((user_host, path)) = trimmed.split_once(':')
+        && let Some((_, host)) = user_host.split_once('@')
+        && !host.is_empty()
+        && !path.is_empty()
+    {
+        let normalized = format!("https://{host}/{}", path.trim_start_matches('/'));
+        return Url::parse(&normalized)
+            .map_err(|e| Error::InvalidUrl(format!("invalid SSH URL '{trimmed}': {e}")));
+    }
+
+    let url = Url::parse(trimmed)
+        .map_err(|e| Error::InvalidUrl(format!("invalid URL '{trimmed}': {e}")))?;
+
+    match url.scheme() {
+        "http" | "https" | "ssh" | "git" => Ok(url),
+        scheme => Err(Error::InvalidUrl(format!(
+            "unsupported URL scheme '{scheme}' in '{trimmed}'"
+        ))),
+    }
+}
+
+fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeKind, bool)> {
+    let lower = host.to_ascii_lowercase();
+    let default_host = match lower.as_str() {
+        "github.com" | "www.github.com" => Some(ForgeKind::GitHub),
+        "gitlab.com" | "www.gitlab.com" => Some(ForgeKind::GitLab),
+        "codeberg.org" | "www.codeberg.org" | "gitea.com" => Some(ForgeKind::Gitea),
+        _ => None,
+    };
+
+    if let Some(forge) = override_forge {
+        let is_default = default_host == Some(forge);
+        return Ok((forge, is_default));
+    }
+
+    if let Some(forge) = default_host {
+        return Ok((forge, true));
+    }
+
+    // Best-effort heuristic for self-hosted subdomains when no explicit forge is supplied
+    if lower.starts_with("gitlab.") {
+        return Ok((ForgeKind::GitLab, false));
+    }
+    if lower.starts_with("gitea.") || lower.starts_with("forgejo.") {
+        return Ok((ForgeKind::Gitea, false));
+    }
+
+    Err(Error::InvalidUrl(format!(
+        "cannot infer forge for host '{host}'; pass ClientOptions::with_forge(...)"
+    )))
+}
+
+fn default_api_base(
+    forge: ForgeKind,
+    scheme: &str,
+    host_with_port: &str,
+    is_default: bool,
+) -> String {
+    match forge {
+        ForgeKind::GitHub => {
+            if is_default {
+                "https://api.github.com".into()
+            } else {
+                format!("{scheme}://{host_with_port}/api/v3")
+            }
+        }
+        ForgeKind::GitLab => format!("{scheme}://{host_with_port}/api/v4"),
+        ForgeKind::Gitea => format!("{scheme}://{host_with_port}/api/v1"),
+    }
+}
+
+fn host_with_port(url: &Url) -> Result<(String, String)> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::InvalidUrl(format!("URL missing host: '{url}'")))?
+        .to_string();
+    let hwp = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.clone(),
+    };
+    Ok((host, hwp))
+}
+
+fn web_scheme(url: &Url) -> &str {
+    match url.scheme() {
+        "http" => "http",
+        _ => "https",
+    }
+}
+
+/// Parse a repository URL (HTTPS or SSH) into a [`RepoRef`].
+pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
+    let url = parse_git_url(raw)?;
+    let (host, hwp) = host_with_port(&url)?;
+    let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
+    let scheme = web_scheme(&url);
+
+    let raw_path = url.path().trim_matches('/');
+    let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if segments.len() < 2 {
+        return Err(Error::InvalidUrl(format!(
+            "repository URL must contain owner and repo name: '{raw}'"
+        )));
+    }
+
+    // GitLab supports nested subgroups (`group/sub/repo`); GitHub & Gitea are `owner/repo`
+    // (strip trailing web UI suffixes like `/tree/main` if present).
+    let (owner, name_raw) = match forge {
+        ForgeKind::GitLab => {
+            // Stop before GitLab's `/-/` web route separator if present.
+            let clean: Vec<&str> = segments.iter().copied().take_while(|s| *s != "-").collect();
+            if clean.len() < 2 {
+                return Err(Error::InvalidUrl(format!(
+                    "invalid GitLab repository path: '{raw}'"
+                )));
+            }
+            let name = *clean.last().unwrap();
+            let owner = clean[..clean.len() - 1].join("/");
+            (owner, name)
+        }
+        ForgeKind::GitHub | ForgeKind::Gitea => (segments[0].to_string(), segments[1]),
+    };
+
+    let name = name_raw
+        .strip_suffix(".git")
+        .unwrap_or(name_raw)
+        .to_string();
+    if owner.is_empty() || name.is_empty() {
+        return Err(Error::InvalidUrl(format!(
+            "empty owner or repository name in '{raw}'"
+        )));
+    }
+
+    let web_base_url = format!("{scheme}://{hwp}");
+    let api_base_url = opts
+        .base_url
+        .as_deref()
+        .map(|b| b.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| default_api_base(forge, scheme, &hwp, is_default_host));
+
+    Ok(RepoRef {
+        forge,
+        host,
+        api_base_url,
+        web_base_url,
+        owner,
+        name,
+        is_default_host: is_default_host && opts.base_url.is_none(),
+    })
+}
+
+/// Parse an owner (user / organization / group) URL into an [`OwnerRef`].
+pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
+    let url = parse_git_url(raw)?;
+    let (host, hwp) = host_with_port(&url)?;
+    let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
+    let scheme = web_scheme(&url);
+
+    let raw_path = url.path().trim_matches('/');
+    let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return Err(Error::InvalidUrl(format!(
+            "owner URL missing user/org/group name: '{raw}'"
+        )));
+    }
+
+    let name = match forge {
+        ForgeKind::GitLab => segments.join("/"),
+        ForgeKind::GitHub | ForgeKind::Gitea => segments[0].to_string(),
+    };
+
+    let web_base_url = format!("{scheme}://{hwp}");
+    let api_base_url = opts
+        .base_url
+        .as_deref()
+        .map(|b| b.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| default_api_base(forge, scheme, &hwp, is_default_host));
+
+    Ok(OwnerRef {
+        forge,
+        host,
+        api_base_url,
+        web_base_url,
+        name,
+        is_default_host: is_default_host && opts.base_url.is_none(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_https_and_ssh() {
+        let opts = ClientOptions::default();
+
+        let https = parse_repo_url("https://github.com/phil65/githarbor.git", &opts).unwrap();
+        assert_eq!(https.forge, ForgeKind::GitHub);
+        assert_eq!(https.owner, "phil65");
+        assert_eq!(https.name, "githarbor");
+        assert_eq!(https.api_base_url, "https://api.github.com");
+        assert!(https.is_default_host);
+
+        let ssh = parse_repo_url("git@github.com:phil65/githarbor.git", &opts).unwrap();
+        assert_eq!(ssh.forge, ForgeKind::GitHub);
+        assert_eq!(ssh.owner, "phil65");
+        assert_eq!(ssh.name, "githarbor");
+        assert!(ssh.is_default_host);
+
+        let ssh_scheme = parse_repo_url("ssh://git@github.com/phil65/githarbor", &opts).unwrap();
+        assert_eq!(ssh_scheme.owner, "phil65");
+        assert_eq!(ssh_scheme.name, "githarbor");
+    }
+
+    #[test]
+    fn parses_gitlab_nested_subgroups() {
+        let opts = ClientOptions::default();
+        let r = parse_repo_url(
+            "https://gitlab.com/org/team/subteam/project/-/issues",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(r.forge, ForgeKind::GitLab);
+        assert_eq!(r.owner, "org/team/subteam");
+        assert_eq!(r.name, "project");
+        assert_eq!(r.api_base_url, "https://gitlab.com/api/v4");
+        assert!(r.is_default_host);
+    }
+
+    #[test]
+    fn parses_codeberg_as_gitea() {
+        let opts = ClientOptions::default();
+        let r = parse_repo_url("https://codeberg.org/forgejo/forgejo", &opts).unwrap();
+        assert_eq!(r.forge, ForgeKind::Gitea);
+        assert_eq!(r.owner, "forgejo");
+        assert_eq!(r.name, "forgejo");
+        assert_eq!(r.api_base_url, "https://codeberg.org/api/v1");
+        assert!(r.is_default_host);
+    }
+
+    #[test]
+    fn custom_host_requires_or_uses_override_and_disables_default_host() {
+        let err = parse_repo_url(
+            "https://git.corp.internal/team/app",
+            &ClientOptions::default(),
+        );
+        assert!(err.is_err());
+
+        let opts = ClientOptions::default().with_forge(ForgeKind::Gitea);
+        let r = parse_repo_url("https://git.corp.internal/team/app", &opts).unwrap();
+        assert_eq!(r.forge, ForgeKind::Gitea);
+        assert_eq!(r.api_base_url, "https://git.corp.internal/api/v1");
+        assert!(!r.is_default_host);
+
+        let mock_opts = ClientOptions::default().with_base_url("http://127.0.0.1:9999");
+        let r2 = parse_repo_url("https://github.com/a/b", &mock_opts).unwrap();
+        assert_eq!(r2.api_base_url, "http://127.0.0.1:9999");
+        assert!(!r2.is_default_host);
+    }
+
+    #[test]
+    fn parses_owner_urls() {
+        let opts = ClientOptions::default();
+        let gh = parse_owner_url("https://github.com/phil65", &opts).unwrap();
+        assert_eq!(gh.forge, ForgeKind::GitHub);
+        assert_eq!(gh.name, "phil65");
+
+        let gl = parse_owner_url("https://gitlab.com/org/sub", &opts).unwrap();
+        assert_eq!(gl.forge, ForgeKind::GitLab);
+        assert_eq!(gl.name, "org/sub");
+    }
+}

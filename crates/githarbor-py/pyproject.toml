@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.10,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "githarbor-rs"
+description = "Async Python bindings for githarbor (GitHub, GitLab, Gitea/Forgejo)"
+license = "MIT"
+requires-python = ">=3.14"
+dynamic = ["version"]
+dependencies = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Typing :: Typed",
+]
+
+[dependency-groups]
+dev = ["pytest>=9.0", "pytest-asyncio>=0.25"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "python"
+module-name = "githarbor_rs._githarbor_rs"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

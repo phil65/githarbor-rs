@@ -1,0 +1,430 @@
+use chrono::Utc;
+
+use crate::error::{Error, Result};
+use crate::model::{CreatePullRequest, CreatePullRequestFromDiff, PullRequest};
+use crate::traits::ForgeRepository;
+
+/// Kind of file change represented by a unified diff entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Single line inside a unified diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkLine {
+    Context(String),
+    Remove(String),
+    Add(String),
+}
+
+/// A single `@@ -a,b +c,d @@` hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub lines: Vec<HunkLine>,
+}
+
+/// Parsed unified diff for a single file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePatch {
+    pub path: String,
+    pub kind: FileChangeKind,
+    pub hunks: Vec<Hunk>,
+}
+
+fn strip_diff_prefix(raw: &str) -> String {
+    let trimmed = raw.split('\t').next().unwrap_or(raw).trim();
+    if trimmed == "/dev/null" {
+        return "/dev/null".to_string();
+    }
+    trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn parse_range(part: &str) -> Result<(usize, usize)> {
+    let part = part.trim_start_matches(['-', '+']);
+    if let Some((start_s, count_s)) = part.split_once(',') {
+        let start = start_s
+            .parse::<usize>()
+            .map_err(|_| Error::Diff(format!("invalid hunk start '{part}'")))?;
+        let count = count_s
+            .parse::<usize>()
+            .map_err(|_| Error::Diff(format!("invalid hunk count '{part}'")))?;
+        Ok((start, count))
+    } else {
+        let start = part
+            .parse::<usize>()
+            .map_err(|_| Error::Diff(format!("invalid hunk start '{part}'")))?;
+        Ok((start, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize)> {
+    let inner = line
+        .strip_prefix("@@ ")
+        .and_then(|rest| rest.split(" @@").next())
+        .ok_or_else(|| Error::Diff(format!("malformed hunk header: '{line}'")))?;
+    let mut parts = inner.split_whitespace();
+    let old_part = parts
+        .next()
+        .ok_or_else(|| Error::Diff(format!("missing old range in '{line}'")))?;
+    let new_part = parts
+        .next()
+        .ok_or_else(|| Error::Diff(format!("missing new range in '{line}'")))?;
+    let (old_start, old_count) = parse_range(old_part)?;
+    let (new_start, new_count) = parse_range(new_part)?;
+    Ok((old_start, old_count, new_start, new_count))
+}
+
+/// Parse a unified diff string into per-file patches.
+pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
+    let lines: Vec<&str> = diff.lines().collect();
+    let mut patches = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if !line.starts_with("--- ") {
+            i += 1;
+            continue;
+        }
+        let old_path = strip_diff_prefix(&line[4..]);
+        i += 1;
+        if i >= lines.len() || !lines[i].starts_with("+++ ") {
+            return Err(Error::Diff(format!(
+                "expected '+++ ' header after '--- {old_path}'"
+            )));
+        }
+        let new_path = strip_diff_prefix(&lines[i][4..]);
+        i += 1;
+
+        let (kind, path) = if old_path == "/dev/null" {
+            (FileChangeKind::Added, new_path)
+        } else if new_path == "/dev/null" {
+            (FileChangeKind::Deleted, old_path)
+        } else {
+            (FileChangeKind::Modified, new_path)
+        };
+
+        let mut hunks = Vec::new();
+        while i < lines.len() && lines[i].starts_with("@@ ") {
+            let (old_start, old_count, new_start, new_count) = parse_hunk_header(lines[i])?;
+            i += 1;
+            let mut hunk_lines = Vec::new();
+            while i < lines.len() {
+                let l = lines[i];
+                if l.starts_with("@@ ") || l.starts_with("diff --git ") || l.starts_with("--- ") {
+                    break;
+                }
+                if l.starts_with('\\') {
+                    // "\ No newline at end of file"
+                    i += 1;
+                    continue;
+                }
+                if let Some(rest) = l.strip_prefix(' ') {
+                    hunk_lines.push(HunkLine::Context(rest.to_string()));
+                } else if let Some(rest) = l.strip_prefix('-') {
+                    hunk_lines.push(HunkLine::Remove(rest.to_string()));
+                } else if let Some(rest) = l.strip_prefix('+') {
+                    hunk_lines.push(HunkLine::Add(rest.to_string()));
+                } else if l.is_empty() {
+                    hunk_lines.push(HunkLine::Context(String::new()));
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+            hunks.push(Hunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                lines: hunk_lines,
+            });
+        }
+
+        patches.push(FilePatch { path, kind, hunks });
+    }
+
+    if patches.is_empty() {
+        return Err(Error::Diff("no file patches found in diff".into()));
+    }
+    Ok(patches)
+}
+
+/// Apply parsed hunks to the original text of a file, returning the updated text.
+pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
+    let orig_lines: Vec<String> = if original.is_empty() {
+        Vec::new()
+    } else {
+        original.lines().map(ToString::to_string).collect()
+    };
+    let had_trailing_newline = original.ends_with('\n');
+
+    let mut out: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut orig_idx: usize = 0; // 0-based index into orig_lines
+
+    for hunk in hunks {
+        let target_idx = hunk.old_start.saturating_sub(1);
+        if target_idx < orig_idx {
+            return Err(Error::Diff("overlapping hunks in patch".into()));
+        }
+        if target_idx > orig_lines.len() {
+            return Err(Error::Diff(format!(
+                "hunk start line {} exceeds file length {}",
+                hunk.old_start,
+                orig_lines.len()
+            )));
+        }
+
+        out.extend_from_slice(&orig_lines[orig_idx..target_idx]);
+        orig_idx = target_idx;
+
+        for hl in &hunk.lines {
+            match hl {
+                HunkLine::Context(expected) => {
+                    let actual = orig_lines.get(orig_idx).ok_or_else(|| {
+                        Error::Diff(format!(
+                            "unexpected EOF while matching context line '{expected}'"
+                        ))
+                    })?;
+                    if actual != expected {
+                        return Err(Error::Diff(format!(
+                            "context mismatch at line {}: expected '{}', found '{}'",
+                            orig_idx + 1,
+                            expected,
+                            actual
+                        )));
+                    }
+                    out.push(actual.clone());
+                    orig_idx += 1;
+                }
+                HunkLine::Remove(expected) => {
+                    let actual = orig_lines.get(orig_idx).ok_or_else(|| {
+                        Error::Diff(format!("unexpected EOF while removing line '{expected}'"))
+                    })?;
+                    if actual != expected {
+                        return Err(Error::Diff(format!(
+                            "deletion mismatch at line {}: expected '{}', found '{}'",
+                            orig_idx + 1,
+                            expected,
+                            actual
+                        )));
+                    }
+                    orig_idx += 1;
+                }
+                HunkLine::Add(added) => {
+                    out.push(added.clone());
+                }
+            }
+        }
+    }
+
+    if orig_idx < orig_lines.len() {
+        out.extend_from_slice(&orig_lines[orig_idx..]);
+    }
+
+    let mut result = out.join("\n");
+    if (had_trailing_newline || original.is_empty()) && !out.is_empty() {
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+/// Orchestrate creating a branch, applying a unified diff via forge file APIs, and opening a PR.
+pub(crate) async fn create_pr_from_diff(
+    repo: &dyn ForgeRepository,
+    req: &CreatePullRequestFromDiff,
+) -> Result<PullRequest> {
+    let patches = parse_unified_diff(&req.diff)?;
+    let base = repo.get_branch(&req.base_branch).await?;
+    let head_branch = req
+        .head_branch
+        .clone()
+        .unwrap_or_else(|| format!("githarbor/pr-{}", Utc::now().timestamp()));
+
+    repo.create_branch(&head_branch, &base.sha).await?;
+
+    for patch in &patches {
+        match patch.kind {
+            FileChangeKind::Added => {
+                let content = apply_hunks("", &patch.hunks)?;
+                let msg = format!("Add {}", patch.path);
+                repo.upsert_file(&patch.path, &head_branch, content.as_bytes(), &msg, None)
+                    .await?;
+            }
+            FileChangeKind::Deleted => {
+                let existing = repo.get_file(&patch.path, Some(&head_branch)).await?;
+                let msg = format!("Delete {}", patch.path);
+                repo.delete_file(&patch.path, &head_branch, &msg, existing.sha.as_deref())
+                    .await?;
+            }
+            FileChangeKind::Modified => {
+                let existing = repo.get_file(&patch.path, Some(&head_branch)).await?;
+                let orig_text = existing.text().map_err(|e| {
+                    Error::Diff(format!("file '{}' is not valid UTF-8: {e}", patch.path))
+                })?;
+                let updated = apply_hunks(orig_text, &patch.hunks)?;
+                let msg = format!("Update {}", patch.path);
+                repo.upsert_file(
+                    &patch.path,
+                    &head_branch,
+                    updated.as_bytes(),
+                    &msg,
+                    existing.sha.as_deref(),
+                )
+                .await?;
+            }
+        }
+    }
+
+    repo.create_pull_request(&CreatePullRequest {
+        title: req.title.clone(),
+        body: req.body.clone(),
+        head_branch,
+        base_branch: req.base_branch.clone(),
+        draft: req.draft,
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_applies_modify_add_delete_diffs() {
+        let diff = r#"diff --git a/hello.txt b/hello.txt
+--- a/hello.txt
++++ b/hello.txt
+@@ -1,3 +1,3 @@
+ line1
+-line2
++line2-edited
+ line3
+diff --git a/new.txt b/new.txt
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++alpha
++beta
+diff --git a/old.txt b/old.txt
+--- a/old.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-gone
+"#;
+
+        let patches = parse_unified_diff(diff).unwrap();
+        assert_eq!(patches.len(), 3);
+        assert_eq!(patches[0].kind, FileChangeKind::Modified);
+        assert_eq!(patches[1].kind, FileChangeKind::Added);
+        assert_eq!(patches[2].kind, FileChangeKind::Deleted);
+
+        let updated = apply_hunks("line1\nline2\nline3\n", &patches[0].hunks).unwrap();
+        assert_eq!(updated, "line1\nline2-edited\nline3\n");
+
+        let added = apply_hunks("", &patches[1].hunks).unwrap();
+        assert_eq!(added, "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn detects_context_mismatch() {
+        let diff = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n wrong\n-old\n+new\n";
+        let patches = parse_unified_diff(diff).unwrap();
+        let err = apply_hunks("actual\nold\n", &patches[0].hunks).unwrap_err();
+        assert!(matches!(err, Error::Diff(_)));
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn end_to_end_pr_from_diff_on_github() {
+        use crate::{ClientOptions, open_url};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/branches/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "main",
+                "commit": {"sha": "base123", "commit": {"message": "init"}}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": {"sha": "base123"}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/hello.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": "hello.txt",
+                "sha": "file_sha_1",
+                "size": 12,
+                "content": "b2xkMQpvbGQyCg=="
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/contents/hello.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commit": {"sha": "newcommit"}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/pulls"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "number": 42,
+                "title": "Fix greeting",
+                "body": "Automated",
+                "state": "open",
+                "head": {"ref": "feat/diff"},
+                "base": {"ref": "main"}
+            })))
+            .mount(&server)
+            .await;
+
+        let repo = open_url(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let pr = repo
+            .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+                title: "Fix greeting".into(),
+                body: "Automated".into(),
+                base_branch: "main".into(),
+                diff: "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n old1\n-old2\n+new2\n"
+                    .into(),
+                head_branch: Some("feat/diff".into()),
+                draft: false,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(pr.number, 42);
+        assert_eq!(pr.source_branch, "feat/diff");
+    }
+}

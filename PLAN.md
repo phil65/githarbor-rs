@@ -1,0 +1,147 @@
+# `githarbor-rs` — Implementation Plan
+
+Phased milestones for v0.1 (see [SPEC.md](SPEC.md)). Each phase ends green on:
+- `mbx fmt --all --check`
+- `mbx clippy --workspace --all-targets -- -D warnings`
+- `mbx test --workspace`
+
+Order: core models + URL/local-remote resolution + shared HTTP layer first (tested with `wiremock`),
+then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) and TypeScript
+(`napi-rs`) bindings.
+
+---
+
+## Phase 0: Workspace Bootstrap
+
+- [x] Initialize git repo, MIT `LICENSE`, `.gitignore`, `AGENTS.md` (with `## Specs` table for
+      GitHub REST v3, GitLab REST v4, Gitea/Forgejo REST v1, MCP).
+- [x] Create root `Cargo.toml` (`edition = "2024"`, `resolver = "3"`, `rust-version = "1.95"`) with
+      workspace members: `crates/githarbor`, `crates/githarbor-cli`, `crates/githarbor-py`,
+      `crates/githarbor-napi`.
+- [x] Add GitHub Actions CI workflow (fmt, clippy, workspace tests, per-feature compile matrix).
+
+**Exit:** empty workspace builds cleanly under `mbx`.
+
+---
+
+## Phase 1: Core Model, URL Parser, Local Resolver & Shared HTTP Layer
+
+- [x] `error.rs`: `Error` enum (`thiserror`) with `Auth`, `RateLimited`, `NotFound`, `Validation`,
+      `NotSupported`, `InvalidUrl`, `LocalGit`, `Diff`, `Http`, `Decode`, `Io`.
+- [x] `model.rs`: normalized structs (`RepoInfo`, `User`, `Label`, `Comment`, `Branch`, `Tag`,
+      `Commit`, `CompareResult`, `FileEntry`, `FileContent`, `Issue`, `PullRequest`, `Release`,
+      `Asset`, `Workflow`, `WorkflowRun`, `RateLimit`, `Capabilities`, `LanguageStats`) + request /
+      filter option structs.
+- [x] `url.rs`: parse HTTPS & SSH URLs (`github.com`, `gitlab.com` incl. nested subgroups,
+      `codeberg.org`, self-hosted with explicit `ForgeKind`), `RepoRef`, `OwnerRef`.
+- [x] `local.rs`: zero-dep `.git/config` parser (handles standard repos, `.git` worktree/submodule
+      files, `origin` fallback) → `resolve_local_remote(path, remote)`.
+- [x] `http.rs`: shared `HttpClient` on `reqwest 0.13` (`rustls`), auth injection, custom-host env
+      token guard, retry on `429`/`5xx` honoring `Retry-After`, rate-limit header parsing,
+      `Link` + `x-next-page` pagination helper, uniform HTTP status → `Error` mapping.
+- [x] `traits.rs` & `repository.rs` / `owner.rs`: internal `ForgeRepository` / `ForgeOwner` traits
+      + public `Repository` / `Owner` handles and `open()` / `open_local()` / `open_owner()`.
+- [x] Unit + `wiremock` tests for URL parsing, `.git/config` resolution, retries, pagination, and
+      error mapping.
+
+**Exit:** core contract and HTTP layer pass all unit and `wiremock` tests.
+
+---
+
+## Phase 2: GitHub Provider (`feature = "github"`)
+
+- [x] Implement `GitHubRepository` & `GitHubOwner` over REST v3 (custom `base_url` supported for
+      GHE).
+- [x] Cover full API surface: repo info, branches/create/compare, tags, commits/search,
+      files/tree/download, issues (filtering out PRs from `/issues`), PRs + comments + review
+      comments, releases/assets, languages, contributors, Actions workflows & runs, rate limit,
+      owner repos (list/create/delete).
+- [x] `wiremock` tests covering info, issue PR filtering, file decoding, and releases.
+- [ ] Optional `#[ignore]` live smoke test against a public repo (`phil65/githarbor`).
+
+**Exit:** `--no-default-features --features github` compiles and passes all mock tests.
+
+---
+
+## Phase 3: GitLab Provider (`feature = "gitlab"`)
+
+- [x] Implement `GitLabRepository` & `GitLabOwner` over REST v4 (URL-encoded nested namespaces,
+      self-hosted support).
+- [x] Map GitLab specifics cleanly: MRs ↔ `PullRequest`, discussions ↔ review comments,
+      pipelines ↔ `Workflow` / `WorkflowRun`, `x-next-page` pagination, percentage language stats,
+      users/groups ↔ `Owner`.
+- [x] `wiremock` tests covering nested subgroups, percentage language stats, and MRs.
+
+**Exit:** `--no-default-features --features gitlab` compiles and passes all mock tests.
+
+---
+
+## Phase 4: Gitea / Forgejo Provider (`feature = "gitea"`)
+
+- [x] Implement `GiteaRepository` & `GiteaOwner` over `/api/v1` (works for Gitea, Forgejo, and
+      Codeberg).
+- [x] Cover repo info, branches/create/compare, tags, commits (with client-side search),
+      files/tree/download, issues (`type=issues`), PRs + comments + reviews, releases/assets,
+      languages, contributors, owner repos. Report `workflows: false` in `Capabilities`.
+- [x] `wiremock` tests covering Codeberg info, languages, compare, and `NotSupported` workflows.
+
+**Exit:** `--no-default-features --features gitea` compiles and passes all mock tests.
+
+---
+
+## Phase 5: Cross-Forge Unified Diff → PR (`feature = "diff"`)
+
+- [x] Pure-Rust unified diff parser & in-memory hunk applier (create/modify/delete files, clear
+      context-mismatch errors).
+- [x] Wire internal `upsert_file` / `delete_file` hooks on GitHub, GitLab, and Gitea so
+      `create_pull_request_from_diff` works uniformly across all three forges.
+- [x] Unit tests for diff application + `wiremock` end-to-end PR-from-diff test.
+
+**Exit:** `create_pull_request_from_diff` tested end-to-end.
+
+---
+
+## Phase 6: CLI & MCP Server (`crates/githarbor-cli`)
+
+- [x] `clap` CLI: `info`, `branches`, `tags`, `commits`, `compare`, `issues`, `prs`, `releases`,
+      `languages`, `file`, `tree`, `download`, `rate-limit` — defaulting `<repo>` to `.` via local
+      remote resolution, with human-readable and `--json` output.
+- [x] `githarbor mcp [--repo <url-or-path>]` stdio MCP server using `rmcp 3` + `schemars`.
+- [x] CLI mock test verifying parsing and `--json` execution.
+
+**Exit:** `githarbor` binary compiles cleanly and passes tests.
+
+---
+
+## Phase 7: Python Bindings (`crates/githarbor-py`)
+
+- [x] PyO3 (`abi3-py314`) + `pyo3-async-runtimes` async-only bindings wrapping `Repository`,
+      `Owner`, `open()`, `open_local()`, `open_owner()`, `resolve_local_remote()`.
+- [x] Lightweight `#[pyclass(frozen, get_all)]` model wrappers + exception hierarchy (zero
+      Pydantic dependency).
+- [x] Complete `.pyi` type stubs + `py.typed` + `pyproject.toml` (`maturin`).
+- [x] `pytest` async test suite + import-time benchmark verified at **0.84 ms** (`< 1 ms`).
+
+**Exit:** `uv sync && uv run pytest -q` green; `import githarbor_rs` < 1 ms.
+
+---
+
+## Phase 8: TypeScript / Bun Bindings (`crates/githarbor-napi`)
+
+- [x] `napi-rs` crate exposing async `open`, `openLocal`, `openOwner`, `resolveLocalRemote`,
+      `Repository`, `Owner`, and camelCase object types.
+- [x] Auto-generated `index.d.ts` + `index.js` + `package.json` configured for Bun / Node.
+- [x] `bun test` suite running against a local mock HTTP server (`Bun.serve`).
+
+**Exit:** `bun run build && bun test` green.
+
+---
+
+## Later (v0.2+)
+
+- [ ] Optional `feature = "local"` (`gix` / gitoxide) local checkout augmentation: read current
+      branch, generate unified diff from working tree / commit range directly into
+      `repo.create_pull_request_from_local_diff(...)`, offline commit/tag helpers.
+- [ ] Optional CLI credential discovery fallback (`gh` / `glab` / `tea` auth configs).
+- [ ] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
+      binaries (GitHub Releases).

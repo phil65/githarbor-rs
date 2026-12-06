@@ -1,0 +1,681 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+
+use crate::error::Error;
+
+/// Supported Git hosting forges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeKind {
+    GitHub,
+    GitLab,
+    Gitea,
+}
+
+impl fmt::Display for ForgeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitHub => f.write_str("github"),
+            Self::GitLab => f.write_str("gitlab"),
+            Self::Gitea => f.write_str("gitea"),
+        }
+    }
+}
+
+impl FromStr for ForgeKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "github" | "gh" => Ok(Self::GitHub),
+            "gitlab" | "gl" => Ok(Self::GitLab),
+            "gitea" | "forgejo" | "codeberg" => Ok(Self::Gitea),
+            other => Err(Error::InvalidUrl(format!("unknown forge kind: '{other}'"))),
+        }
+    }
+}
+
+/// Capabilities declared by a forge provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Capabilities {
+    pub workflows: bool,
+    pub commit_search: bool,
+    pub review_comments: bool,
+    pub releases: bool,
+    pub languages: bool,
+    pub diff_to_pr: bool,
+}
+
+/// Client construction options.
+#[derive(Clone)]
+pub struct ClientOptions {
+    pub token: Option<SecretString>,
+    pub forge: Option<ForgeKind>,
+    pub base_url: Option<String>,
+    pub timeout: Duration,
+    pub max_retries: u32,
+    pub user_agent: Option<String>,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            token: None,
+            forge: None,
+            base_url: None,
+            timeout: Duration::from_secs(30),
+            max_retries: 3,
+            user_agent: None,
+        }
+    }
+}
+
+impl fmt::Debug for ClientOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientOptions")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("forge", &self.forge)
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
+impl ClientOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(SecretString::from(token.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn with_secret_token(mut self, token: SecretString) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    #[must_use]
+    pub fn with_forge(mut self, forge: ForgeKind) -> Self {
+        self.forge = Some(forge);
+        self
+    }
+
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    #[must_use]
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+}
+
+/// Repository metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RepoInfo {
+    pub owner: String,
+    pub name: String,
+    pub full_name: String,
+    pub description: Option<String>,
+    pub default_branch: String,
+    pub private: bool,
+    pub archived: bool,
+    pub fork: bool,
+    pub stars: u64,
+    pub forks: u64,
+    pub open_issues_count: u64,
+    pub language: Option<String>,
+    pub topics: Vec<String>,
+    pub license: Option<String>,
+    pub html_url: String,
+    pub clone_url: Option<String>,
+    pub edit_base_uri: String,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub pushed_at: Option<DateTime<Utc>>,
+}
+
+/// User or organization account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct User {
+    pub username: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub avatar_url: Option<String>,
+    pub bio: Option<String>,
+    pub location: Option<String>,
+    pub company: Option<String>,
+    pub blog: Option<String>,
+    pub url: Option<String>,
+    pub is_admin: Option<bool>,
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    pub public_repos: Option<u64>,
+    pub created_at: Option<DateTime<Utc>>,
+}
+
+/// Issue / pull request label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Label {
+    pub name: String,
+    pub color: String,
+    pub description: String,
+    pub url: Option<String>,
+}
+
+/// Comment on an issue or pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Comment {
+    pub id: String,
+    pub body: String,
+    pub author: User,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub reply_to: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Repository branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Branch {
+    pub name: String,
+    pub sha: String,
+    pub protected: bool,
+    pub default: bool,
+    pub last_commit_date: Option<DateTime<Utc>>,
+    pub last_commit_message: Option<String>,
+    pub last_commit_author: Option<User>,
+}
+
+/// Repository tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Tag {
+    pub name: String,
+    pub sha: String,
+    pub message: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub author: Option<User>,
+    pub url: Option<String>,
+    pub verified: bool,
+}
+
+/// Diff statistics for a single commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CommitStats {
+    pub additions: u64,
+    pub deletions: u64,
+    pub total: u64,
+}
+
+/// Git commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Commit {
+    pub sha: String,
+    pub message: String,
+    pub author: Option<User>,
+    pub committer: Option<User>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub parents: Vec<String>,
+    pub url: Option<String>,
+    pub verified: bool,
+    pub stats: Option<CommitStats>,
+    pub files_changed: Vec<String>,
+}
+
+/// Single file entry in a branch comparison diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: Option<String>,
+}
+
+/// Result of comparing two branches or commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CompareResult {
+    pub base: String,
+    pub head: String,
+    pub ahead_by: Option<u64>,
+    pub behind_by: Option<u64>,
+    pub commits: Vec<Commit>,
+    pub files: Vec<DiffFile>,
+    pub total_additions: u64,
+    pub total_deletions: u64,
+}
+
+/// Kind of entry in a repository tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Submodule,
+}
+
+/// Entry in a repository file tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FileEntry {
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    pub sha: Option<String>,
+    pub size: Option<u64>,
+    pub download_url: Option<String>,
+}
+
+/// Raw file content fetched from a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct FileContent {
+    pub path: String,
+    pub sha: Option<String>,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl FileContent {
+    /// Interpret the file bytes as UTF-8 text.
+    pub fn text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.bytes)
+    }
+}
+
+/// State of an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum IssueState {
+    Open,
+    Closed,
+}
+
+/// State filter for listing issues.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum IssueStateFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl FromStr for IssueStateFilter {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" | "opened" => Ok(Self::Open),
+            "closed" => Ok(Self::Closed),
+            "all" => Ok(Self::All),
+            other => Err(Error::Validation(format!("invalid issue state: '{other}'"))),
+        }
+    }
+}
+
+/// Repository issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: IssueState,
+    pub author: Option<User>,
+    pub assignees: Vec<User>,
+    pub labels: Vec<Label>,
+    pub milestone: Option<String>,
+    pub comments_count: u64,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// State of a pull / merge request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestState {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// State filter for listing pull / merge requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum PullRequestStateFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl FromStr for PullRequestStateFilter {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" | "opened" => Ok(Self::Open),
+            "closed" => Ok(Self::Closed),
+            "all" => Ok(Self::All),
+            other => Err(Error::Validation(format!("invalid PR state: '{other}'"))),
+        }
+    }
+}
+
+/// Pull request / merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub state: PullRequestState,
+    pub draft: bool,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub author: Option<User>,
+    pub assignees: Vec<User>,
+    pub labels: Vec<Label>,
+    pub merged_by: Option<User>,
+    pub mergeable: Option<bool>,
+    pub commits_count: Option<u64>,
+    pub review_comments_count: Option<u64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub changed_files: Option<u64>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Release asset attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub download_count: u64,
+    pub content_type: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Repository release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Release {
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub target_commitish: Option<String>,
+    pub author: Option<User>,
+    pub assets: Vec<Asset>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// CI/CD workflow or pipeline definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Workflow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub state: String,
+    pub badge_url: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Single CI/CD workflow or pipeline run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkflowRun {
+    pub id: String,
+    pub workflow_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub run_number: Option<u64>,
+    pub url: Option<String>,
+    pub logs_url: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Unit for language breakdown values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageUnit {
+    Bytes,
+    Percent,
+}
+
+/// Repository language statistics with explicit measurement unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LanguageStats {
+    pub unit: LanguageUnit,
+    pub languages: BTreeMap<String, f64>,
+}
+
+/// Forge API rate-limit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RateLimit {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// Sort order for repository contributors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum ContributorSort {
+    #[default]
+    Commits,
+    Name,
+}
+
+/// Options for listing commits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListCommitsOpts {
+    pub branch: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub author: Option<String>,
+    pub path: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Options for searching commits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SearchCommitsOpts {
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Options for listing issues.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListIssuesOpts {
+    pub state: IssueStateFilter,
+    pub labels: Vec<String>,
+    pub limit: Option<usize>,
+}
+
+/// Request to create an issue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateIssue {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+}
+
+impl CreateIssue {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            labels: Vec::new(),
+            assignees: Vec::new(),
+        }
+    }
+}
+
+/// Options for listing pull / merge requests.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListPullRequestsOpts {
+    pub state: PullRequestStateFilter,
+    pub limit: Option<usize>,
+}
+
+/// Request to create a pull / merge request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreatePullRequest {
+    pub title: String,
+    pub body: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub draft: bool,
+}
+
+/// Request to add a line-level review comment on a pull / merge request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreatePullRequestReviewComment {
+    pub number: u64,
+    pub body: String,
+    pub commit_id: String,
+    pub path: String,
+    pub line: u64,
+}
+
+/// Request to create a pull / merge request directly from a unified diff.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreatePullRequestFromDiff {
+    pub title: String,
+    pub body: String,
+    pub base_branch: String,
+    pub diff: String,
+    pub head_branch: Option<String>,
+    pub draft: bool,
+}
+
+/// Options for listing releases.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListReleasesOpts {
+    pub include_drafts: bool,
+    pub include_prereleases: bool,
+    pub limit: Option<usize>,
+}
+
+/// Options for fetching the latest release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct GetLatestReleaseOpts {
+    pub include_drafts: bool,
+    pub include_prereleases: bool,
+}
+
+/// Options for listing contributors.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListContributorsOpts {
+    pub sort_by: ContributorSort,
+    pub limit: Option<usize>,
+}
+
+/// Options for downloading repository content to disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DownloadOpts {
+    pub git_ref: Option<String>,
+    pub recursive: bool,
+}
+
+/// Options for listing repositories owned by a user/org/group.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListOwnerReposOpts {
+    pub limit: Option<usize>,
+}
+
+/// Request to create a new repository under an owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateRepoRequest {
+    pub name: String,
+    pub description: String,
+    pub private: bool,
+}

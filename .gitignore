@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.node
+*.so
+*.pyd
+*.dylib
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/

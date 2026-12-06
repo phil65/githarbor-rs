@@ -1,0 +1,100 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+from pathlib import Path
+import threading
+import pytest
+
+import githarbor_rs
+
+
+class _MockHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/repos/phil65/githarbor":
+            payload = {
+                "name": "githarbor",
+                "full_name": "phil65/githarbor",
+                "owner": {"login": "phil65"},
+                "default_branch": "main",
+                "stargazers_count": 123,
+                "forks_count": 4,
+                "open_issues_count": 2,
+                "html_url": "https://github.com/phil65/githarbor",
+            }
+            self._send_json(200, payload)
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/issues":
+            payload = [
+                {"number": 1, "title": "First issue", "body": "hi", "state": "open"},
+                {"number": 2, "title": "PR filtered out", "state": "open", "pull_request": {}},
+            ]
+            self._send_json(200, payload)
+        elif self.path.startswith("/repos/phil65/githarbor/contents/README.md"):
+            payload = {
+                "path": "README.md",
+                "sha": "deadbeef",
+                "size": 5,
+                "content": "aGVsbG8=",
+            }
+            self._send_json(200, payload)
+        else:
+            self._send_json(404, {"message": "Not Found"})
+
+    def _send_json(self, code: int, data: object) -> None:
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+@pytest.fixture
+def mock_server() -> str:
+    server = HTTPServer(("127.0.0.1", 0), _MockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{port}"
+    server.shutdown()
+
+
+async def test_github_info_issues_and_file(mock_server: str) -> None:
+    repo = githarbor_rs.open(
+        "https://github.com/phil65/githarbor",
+        base_url=mock_server,
+        token="test-tok",
+    )
+    assert repo.forge == "github"
+    assert repo.owner == "phil65"
+    assert repo.name == "githarbor"
+    assert repo.capabilities.workflows is True
+
+    info = await repo.get_info()
+    assert info.stars == 123
+    assert info.default_branch == "main"
+    assert info.to_dict()["stars"] == 123
+
+    issues = await repo.list_issues()
+    assert len(issues) == 1
+    assert issues[0].title == "First issue"
+
+    file = await repo.get_file("README.md")
+    assert file.text() == "hello"
+    assert file.content == b"hello"
+
+
+async def test_not_found_raises_typed_error(mock_server: str) -> None:
+    repo = githarbor_rs.open("https://github.com/phil65/githarbor", base_url=mock_server)
+    with pytest.raises(githarbor_rs.NotFoundError):
+        await repo.get_issue(999)
+
+
+def test_resolve_local_remote(tmp_path: Path) -> None:
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text(
+        '[remote "origin"]\n\turl = git@github.com:phil65/githarbor-rs.git\n'
+    )
+    assert githarbor_rs.resolve_local_remote(str(tmp_path)) == "git@github.com:phil65/githarbor-rs.git"

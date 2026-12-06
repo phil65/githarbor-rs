@@ -1,0 +1,392 @@
+from pathlib import Path
+from typing import Any, Literal
+
+__version__: str
+
+ForgeKind = Literal["github", "gitlab", "gitea"]
+IssueState = Literal["open", "closed", "all"]
+PullRequestState = Literal["open", "closed", "all"]
+
+class GitHarborError(Exception): ...
+class AuthError(GitHarborError): ...
+class RateLimitError(GitHarborError): ...
+class NotFoundError(GitHarborError): ...
+class NotSupportedError(GitHarborError): ...
+class ValidationError(GitHarborError): ...
+
+class Capabilities:
+    workflows: bool
+    commit_search: bool
+    review_comments: bool
+    releases: bool
+    languages: bool
+    diff_to_pr: bool
+
+class RepoInfo:
+    owner: str
+    name: str
+    full_name: str
+    description: str | None
+    default_branch: str
+    private: bool
+    archived: bool
+    fork: bool
+    stars: int
+    forks: int
+    open_issues_count: int
+    language: str | None
+    topics: list[str]
+    license: str | None
+    html_url: str
+    clone_url: str | None
+    edit_base_uri: str
+    created_at: str | None
+    updated_at: str | None
+    pushed_at: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class User:
+    username: str
+    name: str | None
+    email: str | None
+    avatar_url: str | None
+    bio: str | None
+    location: str | None
+    company: str | None
+    blog: str | None
+    url: str | None
+    is_admin: bool | None
+    followers: int | None
+    following: int | None
+    public_repos: int | None
+    created_at: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class Label:
+    name: str
+    color: str
+    description: str
+    url: str | None
+
+class Comment:
+    id: str
+    body: str
+    author: User
+    created_at: str
+    updated_at: str | None
+    reply_to: str | None
+    url: str | None
+
+class Branch:
+    name: str
+    sha: str
+    protected: bool
+    default: bool
+    last_commit_date: str | None
+    last_commit_message: str | None
+    last_commit_author: User | None
+
+class Tag:
+    name: str
+    sha: str
+    message: str | None
+    created_at: str | None
+    author: User | None
+    url: str | None
+    verified: bool
+
+class CommitStats:
+    additions: int
+    deletions: int
+    total: int
+
+class Commit:
+    sha: str
+    message: str
+    author: User | None
+    committer: User | None
+    created_at: str | None
+    parents: list[str]
+    url: str | None
+    verified: bool
+    stats: CommitStats | None
+    files_changed: list[str]
+
+class DiffFile:
+    path: str
+    status: str
+    additions: int
+    deletions: int
+    patch: str | None
+
+class CompareResult:
+    base: str
+    head: str
+    ahead_by: int | None
+    behind_by: int | None
+    commits: list[Commit]
+    files: list[DiffFile]
+    total_additions: int
+    total_deletions: int
+
+class FileEntry:
+    path: str
+    name: str
+    kind: Literal["file", "dir", "symlink", "submodule"]
+    sha: str | None
+    size: int | None
+    download_url: str | None
+
+class FileContent:
+    path: str
+    sha: str | None
+    size: int
+    @property
+    def content(self) -> bytes: ...
+    def text(self) -> str: ...
+
+class Issue:
+    number: int
+    title: str
+    body: str
+    state: Literal["open", "closed"]
+    author: User | None
+    assignees: list[User]
+    labels: list[Label]
+    milestone: str | None
+    comments_count: int
+    created_at: str | None
+    updated_at: str | None
+    closed_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class PullRequest:
+    number: int
+    title: str
+    body: str
+    state: Literal["open", "closed", "merged"]
+    draft: bool
+    source_branch: str
+    target_branch: str
+    author: User | None
+    assignees: list[User]
+    labels: list[Label]
+    merged_by: User | None
+    mergeable: bool | None
+    commits_count: int | None
+    review_comments_count: int | None
+    additions: int | None
+    deletions: int | None
+    changed_files: int | None
+    created_at: str | None
+    updated_at: str | None
+    merged_at: str | None
+    closed_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class Asset:
+    name: str
+    url: str
+    size: int
+    download_count: int
+    content_type: str | None
+    created_at: str | None
+    updated_at: str | None
+
+class Release:
+    tag_name: str
+    name: str
+    body: str
+    draft: bool
+    prerelease: bool
+    target_commitish: str | None
+    author: User | None
+    assets: list[Asset]
+    created_at: str | None
+    published_at: str | None
+    url: str | None
+
+class Workflow:
+    id: str
+    name: str
+    path: str
+    state: str
+    badge_url: str | None
+    created_at: str | None
+    updated_at: str | None
+
+class WorkflowRun:
+    id: str
+    workflow_id: str
+    name: str
+    status: str
+    conclusion: str | None
+    branch: str | None
+    commit_sha: str | None
+    run_number: int | None
+    url: str | None
+    logs_url: str | None
+    created_at: str | None
+    updated_at: str | None
+    started_at: str | None
+    completed_at: str | None
+
+class LanguageStats:
+    unit: Literal["bytes", "percent"]
+    languages: dict[str, float]
+
+class RateLimit:
+    limit: int
+    remaining: int
+    reset_at: str | None
+
+class Repository:
+    @property
+    def forge(self) -> ForgeKind: ...
+    @property
+    def owner(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def capabilities(self) -> Capabilities: ...
+    async def get_info(self) -> RepoInfo: ...
+    async def get_owner_user(self) -> User: ...
+    async def get_languages(self) -> LanguageStats: ...
+    async def get_contributors(
+        self, *, sort_by: Literal["commits", "name"] = "commits", limit: int | None = None
+    ) -> list[User]: ...
+    async def get_rate_limit(self) -> RateLimit | None: ...
+    async def get_branch(self, name: str) -> Branch: ...
+    async def list_branches(self) -> list[Branch]: ...
+    async def create_branch(self, name: str, base_commit: str) -> Branch: ...
+    async def compare_branches(self, base: str, head: str) -> CompareResult: ...
+    async def get_tag(self, name: str) -> Tag: ...
+    async def list_tags(self) -> list[Tag]: ...
+    async def get_commit(self, sha: str) -> Commit: ...
+    async def list_commits(
+        self,
+        *,
+        branch: str | None = None,
+        author: str | None = None,
+        path: str | None = None,
+        limit: int | None = None,
+    ) -> list[Commit]: ...
+    async def search_commits(
+        self,
+        query: str,
+        *,
+        branch: str | None = None,
+        path: str | None = None,
+        limit: int | None = None,
+    ) -> list[Commit]: ...
+    async def get_file(self, path: str, *, git_ref: str | None = None) -> FileContent: ...
+    async def list_tree(
+        self, path: str = "", *, git_ref: str | None = None, recursive: bool = False
+    ) -> list[FileEntry]: ...
+    async def download(
+        self,
+        path: str,
+        destination: str | Path,
+        *,
+        git_ref: str | None = None,
+        recursive: bool = False,
+    ) -> list[str]: ...
+    async def get_issue(self, number: int) -> Issue: ...
+    async def list_issues(
+        self,
+        *,
+        state: IssueState = "open",
+        labels: list[str] | None = None,
+        limit: int | None = None,
+    ) -> list[Issue]: ...
+    async def create_issue(
+        self,
+        title: str,
+        body: str = "",
+        *,
+        labels: list[str] | None = None,
+        assignees: list[str] | None = None,
+    ) -> Issue: ...
+    async def add_issue_comment(self, number: int, body: str) -> Comment: ...
+    async def get_pull_request(self, number: int) -> PullRequest: ...
+    async def list_pull_requests(
+        self, *, state: PullRequestState = "open", limit: int | None = None
+    ) -> list[PullRequest]: ...
+    async def create_pull_request(
+        self,
+        title: str,
+        body: str,
+        head_branch: str,
+        base_branch: str,
+        *,
+        draft: bool = False,
+    ) -> PullRequest: ...
+    async def create_pull_request_from_diff(
+        self,
+        title: str,
+        body: str,
+        base_branch: str,
+        diff: str,
+        *,
+        head_branch: str | None = None,
+        draft: bool = False,
+    ) -> PullRequest: ...
+    async def add_pr_comment(self, number: int, body: str) -> Comment: ...
+    async def add_pr_review_comment(
+        self, number: int, body: str, commit_id: str, path: str, line: int
+    ) -> Comment: ...
+    async def get_release(self, tag: str) -> Release: ...
+    async def get_latest_release(
+        self, *, include_drafts: bool = False, include_prereleases: bool = False
+    ) -> Release: ...
+    async def list_releases(
+        self,
+        *,
+        include_drafts: bool = False,
+        include_prereleases: bool = False,
+        limit: int | None = None,
+    ) -> list[Release]: ...
+    async def list_workflows(self) -> list[Workflow]: ...
+    async def get_workflow(self, workflow_id: str) -> Workflow: ...
+    async def get_workflow_run(self, run_id: str) -> WorkflowRun: ...
+
+class Owner:
+    @property
+    def forge(self) -> ForgeKind: ...
+    @property
+    def name(self) -> str: ...
+    async def get_user(self) -> User: ...
+    async def list_repositories(self, *, limit: int | None = None) -> list[RepoInfo]: ...
+    async def create_repository(
+        self, name: str, *, description: str = "", private: bool = False
+    ) -> RepoInfo: ...
+    async def delete_repository(self, name: str) -> None: ...
+
+def open(
+    target: str,
+    *,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Repository: ...
+
+def open_local(
+    path: str = ".",
+    *,
+    remote: str | None = None,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Repository: ...
+
+def open_owner(
+    url: str,
+    *,
+    token: str | None = None,
+    forge: ForgeKind | None = None,
+    base_url: str | None = None,
+) -> Owner: ...
+
+def resolve_local_remote(path: str = ".", *, remote: str | None = None) -> str: ...

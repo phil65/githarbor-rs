@@ -1,0 +1,37 @@
+[package]
+name = "githarbor"
+description = "Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["github", "gitlab", "gitea", "diff"]
+github = ["dep:base64"]
+gitlab = ["dep:base64"]
+gitea = ["dep:base64"]
+diff = []
+schema = ["dep:schemars"]
+all = ["github", "gitlab", "gitea", "diff", "schema"]
+
+[dependencies]
+async-trait.workspace = true
+base64 = { workspace = true, optional = true }
+chrono.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+schemars = { workspace = true, optional = true }
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

@@ -1,0 +1,154 @@
+//! Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories.
+
+#[cfg(feature = "diff")]
+pub mod diff;
+pub mod error;
+pub mod http;
+pub mod local;
+pub mod model;
+pub mod owner;
+pub mod providers;
+pub mod repository;
+pub mod traits;
+pub mod url;
+
+use std::path::Path;
+#[cfg(any(feature = "github", feature = "gitlab", feature = "gitea"))]
+use std::sync::Arc;
+
+pub use error::{Error, Result};
+pub use local::resolve_local_remote;
+pub use model::*;
+pub use owner::Owner;
+pub use repository::Repository;
+pub use url::{OwnerRef, RepoRef, parse_owner_url, parse_repo_url};
+
+/// Open a remote repository from either a URL (HTTPS/SSH) or a local Git checkout path (e.g. `"."`).
+pub fn open(target: &str, opts: ClientOptions) -> Result<Repository> {
+    if local::looks_like_local_path(target) {
+        return open_local(target, None, opts);
+    }
+    open_url(target, opts)
+}
+
+/// Open a remote repository from an HTTPS or SSH URL.
+pub fn open_url(raw_url: &str, opts: ClientOptions) -> Result<Repository> {
+    let repo_ref = parse_repo_url(raw_url, &opts)?;
+    build_repository(repo_ref, &opts)
+}
+
+/// Resolve a local Git checkout directory (e.g. `"."`) to its remote URL and open the remote repository.
+pub fn open_local(
+    path: impl AsRef<Path>,
+    remote: Option<&str>,
+    opts: ClientOptions,
+) -> Result<Repository> {
+    let remote_url = resolve_local_remote(path, remote)?;
+    open_url(&remote_url, opts)
+}
+
+/// Open a remote owner (user, organization, or group) from its URL.
+pub fn open_owner(raw_url: &str, opts: ClientOptions) -> Result<Owner> {
+    let owner_ref = parse_owner_url(raw_url, &opts)?;
+    build_owner(owner_ref, &opts)
+}
+
+fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repository> {
+    match repo_ref.forge {
+        ForgeKind::GitHub => {
+            #[cfg(feature = "github")]
+            {
+                let p = providers::github::GitHubRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "github"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "github provider (enable `github` feature)",
+                    forge: ForgeKind::GitHub,
+                })
+            }
+        }
+        ForgeKind::GitLab => {
+            #[cfg(feature = "gitlab")]
+            {
+                let p = providers::gitlab::GitLabRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitlab"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitlab provider (enable `gitlab` feature)",
+                    forge: ForgeKind::GitLab,
+                })
+            }
+        }
+        ForgeKind::Gitea => {
+            #[cfg(feature = "gitea")]
+            {
+                let p = providers::gitea::GiteaRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitea"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitea provider (enable `gitea` feature)",
+                    forge: ForgeKind::Gitea,
+                })
+            }
+        }
+    }
+}
+
+fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
+    match owner_ref.forge {
+        ForgeKind::GitHub => {
+            #[cfg(feature = "github")]
+            {
+                let p = providers::github::GitHubOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "github"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "github provider (enable `github` feature)",
+                    forge: ForgeKind::GitHub,
+                })
+            }
+        }
+        ForgeKind::GitLab => {
+            #[cfg(feature = "gitlab")]
+            {
+                let p = providers::gitlab::GitLabOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitlab"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitlab provider (enable `gitlab` feature)",
+                    forge: ForgeKind::GitLab,
+                })
+            }
+        }
+        ForgeKind::Gitea => {
+            #[cfg(feature = "gitea")]
+            {
+                let p = providers::gitea::GiteaOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitea"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitea provider (enable `gitea` feature)",
+                    forge: ForgeKind::Gitea,
+                })
+            }
+        }
+    }
+}
