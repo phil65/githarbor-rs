@@ -1,14 +1,16 @@
 mod error;
 mod model;
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use githarbor::{
-    ClientOptions, ContributorSort, CreateIssue, CreatePrFromCurrentBranch, CreatePrFromLocalDiff,
-    CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueState, IssueStateFilter,
-    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest, Owner,
+    ClientOptions, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
+    CreatePrFromCurrentBranch, CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DispatchWorkflow,
+    DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts,
+    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
+    ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Owner,
     PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
     SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, Workspace,
 };
@@ -17,9 +19,9 @@ use pyo3::prelude::*;
 use crate::error::{err_to_py, register_exceptions};
 use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCodeSearchResult, PyComment, PyCommit, PyCommitStatus,
-    PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLanguageStats,
-    PyPullRequest, PyRateLimit, PyRelease, PyRepoInfo, PyTag, PyUser, PyWorkflow, PyWorkflowRun,
-    PyWorkspaceStatus, json_to_py, register_models,
+    PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel, PyLanguageStats,
+    PyMilestone, PyPullRequest, PyRateLimit, PyRelease, PyRepoInfo, PyTag, PyUser, PyWorkflow,
+    PyWorkflowJob, PyWorkflowRun, PyWorkspaceStatus, json_to_py, register_models,
 };
 
 fn build_opts(
@@ -668,6 +670,181 @@ impl PyRepository {
             repo.get_workflow_run(&run_id)
                 .await
                 .map(PyWorkflowRun::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (*, workflow_id = None, branch = None, status = None, limit = None))]
+    fn list_workflow_runs<'py>(
+        &self,
+        py: Python<'py>,
+        workflow_id: Option<String>,
+        branch: Option<String>,
+        status: Option<String>,
+        limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let opts = ListWorkflowRunsOpts {
+            workflow_id,
+            branch,
+            status,
+            limit,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_workflow_runs(&opts).await.map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyWorkflowRun::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
+    fn list_workflow_jobs<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_workflow_jobs(&run_id).await.map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyWorkflowJob::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
+    fn get_job_logs<'py>(&self, py: Python<'py>, job_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.get_job_logs(&job_id).await.map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (workflow_id, git_ref = "main", *, inputs = None))]
+    fn dispatch_workflow<'py>(
+        &self,
+        py: Python<'py>,
+        workflow_id: String,
+        git_ref: &str,
+        inputs: Option<HashMap<String, String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let req = DispatchWorkflow {
+            workflow_id,
+            git_ref: git_ref.to_string(),
+            inputs: inputs
+                .map(|m| m.into_iter().collect::<BTreeMap<_, _>>())
+                .unwrap_or_default(),
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.dispatch_workflow(&req).await.map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (run_id, *, failed_only = false))]
+    fn rerun_workflow_run<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+        failed_only: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.rerun_workflow_run(&run_id, failed_only)
+                .await
+                .map_err(err_to_py)
+        })
+    }
+
+    fn cancel_workflow_run<'py>(
+        &self,
+        py: Python<'py>,
+        run_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.cancel_workflow_run(&run_id).await.map_err(err_to_py)
+        })
+    }
+
+    fn list_labels<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_labels().await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyLabel::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (name, color, *, description = None))]
+    fn create_label<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        color: String,
+        description: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let req = CreateLabel {
+            name,
+            color,
+            description,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.create_label(&req)
+                .await
+                .map(PyLabel::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    fn delete_label<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.delete_label(&name).await.map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (*, state = "open"))]
+    fn list_milestones<'py>(&self, py: Python<'py>, state: &str) -> PyResult<Bound<'py, PyAny>> {
+        let state: IssueStateFilter = state.parse().map_err(err_to_py)?;
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = repo.list_milestones(state).await.map_err(err_to_py)?;
+            Ok(items.into_iter().map(PyMilestone::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (title, *, description = None, due_on = None))]
+    fn create_milestone<'py>(
+        &self,
+        py: Python<'py>,
+        title: String,
+        description: Option<String>,
+        due_on: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let due_on = match due_on {
+            Some(s) => Some(
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .map_err(|e| {
+                        err_to_py(githarbor::Error::Validation(format!(
+                            "invalid RFC 3339 due_on timestamp '{s}': {e}"
+                        )))
+                    })?,
+            ),
+            None => None,
+        };
+        let repo = self.inner.clone();
+        let req = CreateMilestone {
+            title,
+            description,
+            due_on,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.create_milestone(&req)
+                .await
+                .map(PyMilestone::from)
                 .map_err(err_to_py)
         })
     }

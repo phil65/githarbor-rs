@@ -11,14 +11,15 @@ use crate::error::{Error, Result};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
-    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
-    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
+    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
     WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -929,6 +930,176 @@ impl ForgeRepository for GiteaRepository {
         })
     }
 
+    async fn list_workflow_runs(&self, _opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn list_workflow_jobs(&self, _run_id: &str) -> Result<Vec<WorkflowJob>> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn get_job_logs(&self, _job_id: &str) -> Result<String> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<()> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn rerun_workflow_run(&self, _run_id: &str, _failed_only: bool) -> Result<()> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn cancel_workflow_run(&self, _run_id: &str) -> Result<()> {
+        Err(Error::NotSupported {
+            feature: "workflows",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    async fn list_labels(&self) -> Result<Vec<Label>> {
+        let query = vec![("limit", "50".to_string())];
+        let raw: Vec<GtLabel> = self
+            .http
+            .paginate_link(&self.repo_path("/labels"), &query, None)
+            .await?;
+        Ok(raw.into_iter().map(GtLabel::into_model).collect())
+    }
+
+    async fn create_label(&self, req: &CreateLabel) -> Result<Label> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            color: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+        }
+        let color = format!("#{}", req.color.trim().trim_start_matches('#'));
+        let raw: GtLabel = self
+            .http
+            .post_json(
+                &self.repo_path("/labels"),
+                &Body {
+                    name: &req.name,
+                    color,
+                    description: req.description.as_deref(),
+                },
+            )
+            .await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_label(&self, name: &str) -> Result<()> {
+        let query = vec![("limit", "50".to_string())];
+        let raw: Vec<GtLabel> = self
+            .http
+            .paginate_link(&self.repo_path("/labels"), &query, None)
+            .await?;
+        let id = raw
+            .into_iter()
+            .find(|l| l.name == name)
+            .and_then(|l| l.id)
+            .ok_or_else(|| Error::NotFound(format!("label '{name}' not found")))?;
+        let path = self.repo_path(&format!("/labels/{id}"));
+        self.http.delete(&path).await
+    }
+
+    async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>> {
+        #[derive(Deserialize)]
+        struct GtMilestone {
+            id: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            open_issues: Option<u64>,
+            closed_issues: Option<u64>,
+            due_on: Option<DateTime<Utc>>,
+        }
+        let state_str = match state {
+            IssueStateFilter::Open => "open",
+            IssueStateFilter::Closed => "closed",
+            IssueStateFilter::All => "all",
+        };
+        let query = vec![
+            ("state", state_str.to_string()),
+            ("limit", "50".to_string()),
+        ];
+        let raw: Vec<GtMilestone> = self
+            .http
+            .paginate_link(&self.repo_path("/milestones"), &query, None)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|m| Milestone {
+                number: m.id,
+                title: m.title,
+                description: m.description.unwrap_or_default(),
+                state: m.state,
+                open_issues: m.open_issues,
+                closed_issues: m.closed_issues,
+                due_on: m.due_on,
+                url: None,
+            })
+            .collect())
+    }
+
+    async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            title: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            due_on: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GtMilestone {
+            id: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            open_issues: Option<u64>,
+            closed_issues: Option<u64>,
+            due_on: Option<DateTime<Utc>>,
+        }
+        let raw: GtMilestone = self
+            .http
+            .post_json(
+                &self.repo_path("/milestones"),
+                &Body {
+                    title: &req.title,
+                    description: req.description.as_deref(),
+                    due_on: req.due_on.map(|d| d.to_rfc3339()),
+                },
+            )
+            .await?;
+        Ok(Milestone {
+            number: raw.id,
+            title: raw.title,
+            description: raw.description.unwrap_or_default(),
+            state: raw.state,
+            open_issues: raw.open_issues,
+            closed_issues: raw.closed_issues,
+            due_on: raw.due_on,
+            url: None,
+        })
+    }
+
     async fn request_json(
         &self,
         method: &str,
@@ -1431,6 +1602,8 @@ struct GtGitTreeEntry {
 
 #[derive(Deserialize)]
 struct GtLabel {
+    #[serde(default)]
+    id: Option<u64>,
     name: String,
     color: Option<String>,
     description: Option<String>,
@@ -1829,5 +2002,77 @@ mod tests {
             .unwrap();
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].number, 21);
+    }
+
+    #[tokio::test]
+    async fn gitea_labels_and_milestones_crud() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/phil65/repo/labels"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 7,
+                "name": "triage",
+                "color": "0075ca"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v1/repos/phil65/repo/labels"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 7,
+                    "name": "triage",
+                    "color": "0075ca"
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/api/v1/repos/phil65/repo/labels/7"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/phil65/repo/milestones"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "id": 4,
+                "title": "0.3",
+                "state": "open"
+            })))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://codeberg.org/phil65/repo",
+            ClientOptions::default()
+                .with_base_url(format!("{}/api/v1", server.uri()))
+                .with_token("gtok"),
+        )
+        .unwrap();
+
+        let lbl = repo
+            .create_label(&CreateLabel {
+                name: "triage".into(),
+                color: "0075ca".into(),
+                description: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lbl.name, "triage");
+        repo.delete_label("triage").await.unwrap();
+
+        let ms = repo
+            .create_milestone(&CreateMilestone {
+                title: "0.3".into(),
+                description: None,
+                due_on: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ms.number, 4);
     }
 }

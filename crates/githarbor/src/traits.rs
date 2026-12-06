@@ -3,12 +3,14 @@ use async_trait::async_trait;
 use crate::error::Result;
 use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
-    CreateIssue, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DiffFile, FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue,
-    LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest, RateLimit, Release,
-    RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowRun,
+    CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment,
+    CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry,
+    ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
+    PullRequest, RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowJob, WorkflowRun,
 };
 
 /// Internal provider trait implemented by each Git hosting forge for a repository.
@@ -84,6 +86,18 @@ pub trait ForgeRepository: Send + Sync {
     async fn list_workflows(&self) -> Result<Vec<Workflow>>;
     async fn get_workflow(&self, workflow_id: &str) -> Result<Workflow>;
     async fn get_workflow_run(&self, run_id: &str) -> Result<WorkflowRun>;
+    async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>>;
+    async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>>;
+    async fn get_job_logs(&self, job_id: &str) -> Result<String>;
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()>;
+    async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()>;
+    async fn cancel_workflow_run(&self, run_id: &str) -> Result<()>;
+
+    async fn list_labels(&self) -> Result<Vec<Label>>;
+    async fn create_label(&self, req: &CreateLabel) -> Result<Label>;
+    async fn delete_label(&self, name: &str) -> Result<()>;
+    async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>>;
+    async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone>;
 
     /// Raw escape hatch for forge-specific endpoints reusing auth, retries, and base URL.
     async fn request_json(

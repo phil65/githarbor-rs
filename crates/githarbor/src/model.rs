@@ -949,3 +949,80 @@ pub struct CreatePrFromLocalDiff {
     pub draft: bool,
     pub include_untracked: bool,
 }
+
+/// Single step inside a CI/CD workflow job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkflowStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub number: Option<u64>,
+}
+
+/// Individual job belonging to a CI/CD workflow or pipeline run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WorkflowJob {
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub runner_name: Option<String>,
+    pub url: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// Options for listing CI/CD workflow or pipeline runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListWorkflowRunsOpts {
+    pub workflow_id: Option<String>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<usize>,
+}
+
+/// Request to manually trigger a CI/CD workflow or pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DispatchWorkflow {
+    pub workflow_id: String,
+    pub git_ref: String,
+    pub inputs: BTreeMap<String, String>,
+}
+
+/// Request to create a repository label.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateLabel {
+    pub name: String,
+    pub color: String,
+    pub description: Option<String>,
+}
+
+/// Repository milestone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Milestone {
+    pub number: u64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub open_issues: Option<u64>,
+    pub closed_issues: Option<u64>,
+    pub due_on: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Request to create a repository milestone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CreateMilestone {
+    pub title: String,
+    pub description: Option<String>,
+    pub due_on: Option<DateTime<Utc>>,
+}

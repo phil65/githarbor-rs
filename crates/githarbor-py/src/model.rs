@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use githarbor::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStats, CommitStatus,
     CommitStatusState, CompareResult, DiffFile, FileContent, FileEntry, FileKind, Issue,
-    IssueState, Label, LanguageStats, LanguageUnit, PullRequest, PullRequestState, RateLimit,
-    Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowRun, WorkspaceChange,
-    WorkspaceChangeKind, WorkspaceStatus,
+    IssueState, Label, LanguageStats, LanguageUnit, Milestone, PullRequest, PullRequestState,
+    RateLimit, Release, RepoInfo, StatusCheck, Tag, User, Workflow, WorkflowJob, WorkflowRun,
+    WorkflowStep, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -930,12 +930,135 @@ impl From<CodeSearchResult> for PyCodeSearchResult {
     }
 }
 
+#[pyclass(name = "WorkflowStep", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyWorkflowStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub number: Option<u64>,
+}
+
+#[pymethods]
+impl PyWorkflowStep {
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkflowStep(name={:?}, status={:?}, conclusion={:?})",
+            self.name, self.status, self.conclusion
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<WorkflowStep> for PyWorkflowStep {
+    fn from(s: WorkflowStep) -> Self {
+        Self {
+            name: s.name,
+            status: s.status,
+            conclusion: s.conclusion,
+            number: s.number,
+        }
+    }
+}
+
+#[pyclass(name = "WorkflowJob", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyWorkflowJob {
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub runner_name: Option<String>,
+    pub url: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub steps: Vec<PyWorkflowStep>,
+}
+
+#[pymethods]
+impl PyWorkflowJob {
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkflowJob(id={:?}, name={:?}, status={:?})",
+            self.id, self.name, self.status
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<WorkflowJob> for PyWorkflowJob {
+    fn from(j: WorkflowJob) -> Self {
+        Self {
+            id: j.id,
+            run_id: j.run_id,
+            name: j.name,
+            status: j.status,
+            conclusion: j.conclusion,
+            runner_name: j.runner_name,
+            url: j.url,
+            started_at: dt_opt(j.started_at),
+            completed_at: dt_opt(j.completed_at),
+            steps: j.steps.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[pyclass(name = "Milestone", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyMilestone {
+    pub number: u64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub open_issues: Option<u64>,
+    pub closed_issues: Option<u64>,
+    pub due_on: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyMilestone {
+    fn __repr__(&self) -> String {
+        format!(
+            "Milestone(number={}, title={:?}, state={:?})",
+            self.number, self.title, self.state
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<Milestone> for PyMilestone {
+    fn from(m: Milestone) -> Self {
+        Self {
+            number: m.number,
+            title: m.title,
+            description: m.description,
+            state: m.state,
+            open_issues: m.open_issues,
+            closed_issues: m.closed_issues,
+            due_on: dt_opt(m.due_on),
+            url: m.url,
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
     m.add_class::<PyRepoInfo>()?;
     m.add_class::<PyUser>()?;
     m.add_class::<PyLabel>()?;
+    m.add_class::<PyMilestone>()?;
     m.add_class::<PyComment>()?;
     m.add_class::<PyBranch>()?;
     m.add_class::<PyTag>()?;
@@ -951,6 +1074,8 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRelease>()?;
     m.add_class::<PyWorkflow>()?;
     m.add_class::<PyWorkflowRun>()?;
+    m.add_class::<PyWorkflowJob>()?;
+    m.add_class::<PyWorkflowStep>()?;
     m.add_class::<PyLanguageStats>()?;
     m.add_class::<PyRateLimit>()?;
     m.add_class::<PyStatusCheck>()?;

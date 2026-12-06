@@ -4,13 +4,14 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
-    CreateIssue, CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment,
-    CreateRelease, DiffFile, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
-    GetLatestReleaseOpts, Issue, LanguageStats, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergePullRequest, PullRequest,
-    RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestFromDiff,
+    CreatePullRequestReviewComment, CreateRelease, DiffFile, DispatchWorkflow, DownloadOpts,
+    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter,
+    Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
+    PullRequest, RateLimit, Release, RepoInfo, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
     SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowRun,
+    WorkflowJob, WorkflowRun,
 };
 use crate::traits::ForgeRepository;
 
@@ -362,6 +363,53 @@ impl Repository {
 
     pub async fn get_workflow_run(&self, run_id: &str) -> Result<WorkflowRun> {
         self.inner.get_workflow_run(run_id).await
+    }
+
+    pub async fn list_workflow_runs(
+        &self,
+        opts: &ListWorkflowRunsOpts,
+    ) -> Result<Vec<WorkflowRun>> {
+        self.inner.list_workflow_runs(opts).await
+    }
+
+    pub async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {
+        self.inner.list_workflow_jobs(run_id).await
+    }
+
+    pub async fn get_job_logs(&self, job_id: &str) -> Result<String> {
+        self.inner.get_job_logs(job_id).await
+    }
+
+    pub async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+        self.inner.dispatch_workflow(req).await
+    }
+
+    pub async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {
+        self.inner.rerun_workflow_run(run_id, failed_only).await
+    }
+
+    pub async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
+        self.inner.cancel_workflow_run(run_id).await
+    }
+
+    pub async fn list_labels(&self) -> Result<Vec<Label>> {
+        self.inner.list_labels().await
+    }
+
+    pub async fn create_label(&self, req: &CreateLabel) -> Result<Label> {
+        self.inner.create_label(req).await
+    }
+
+    pub async fn delete_label(&self, name: &str) -> Result<()> {
+        self.inner.delete_label(name).await
+    }
+
+    pub async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>> {
+        self.inner.list_milestones(state).await
+    }
+
+    pub async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
+        self.inner.create_milestone(req).await
     }
 
     /// Raw escape hatch: send an authenticated request against this forge's REST API base URL.

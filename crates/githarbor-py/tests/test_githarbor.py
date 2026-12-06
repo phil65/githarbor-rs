@@ -85,6 +85,74 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "prerelease": False,
                 },
             )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/actions/runs":
+            self._send_json(
+                200,
+                {
+                    "workflow_runs": [
+                        {
+                            "id": 501,
+                            "workflow_id": 10,
+                            "name": "CI",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "head_branch": "main",
+                            "head_sha": "abc123",
+                            "run_number": 42,
+                        }
+                    ]
+                },
+            )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/actions/runs/501/jobs":
+            self._send_json(
+                200,
+                {
+                    "jobs": [
+                        {
+                            "id": 9001,
+                            "run_id": 501,
+                            "name": "test",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "runner_name": "ubuntu-latest",
+                            "steps": [
+                                {
+                                    "name": "cargo test",
+                                    "status": "completed",
+                                    "conclusion": "failure",
+                                    "number": 3,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        elif self.path == "/repos/phil65/githarbor/actions/jobs/9001/logs":
+            body = b"error[E0425]: cannot find value `x`\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/labels":
+            self._send_json(
+                200,
+                [{"name": "bug", "color": "d73a4a", "description": "Broken"}],
+            )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/milestones":
+            self._send_json(
+                200,
+                [
+                    {
+                        "number": 3,
+                        "title": "v0.3.0",
+                        "description": "CI loop",
+                        "state": "open",
+                        "open_issues": 2,
+                        "closed_issues": 5,
+                    }
+                ],
+            )
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -102,6 +170,46 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "content_type": self.headers.get("Content-Type"),
                 },
             )
+        elif self.path in (
+            "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches",
+            "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs",
+            "/repos/phil65/githarbor/actions/runs/501/cancel",
+        ):
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/repos/phil65/githarbor/labels":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {
+                    "name": data["name"],
+                    "color": data["color"],
+                    "description": data.get("description", ""),
+                },
+            )
+        elif self.path == "/repos/phil65/githarbor/milestones":
+            data = json.loads(body)
+            self._send_json(
+                201,
+                {
+                    "number": 4,
+                    "title": data["title"],
+                    "description": data.get("description", ""),
+                    "state": "open",
+                    "open_issues": 0,
+                    "closed_issues": 0,
+                    "due_on": data.get("due_on"),
+                },
+            )
+        else:
+            self._send_json(404, {"message": "Not Found"})
+
+    def do_DELETE(self) -> None:
+        if self.path == "/repos/phil65/githarbor/labels/triage":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         else:
             self._send_json(404, {"message": "Not Found"})
 
@@ -176,6 +284,44 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     )
     assert asset.name == "pkg.bin"
     assert asset.size == 9
+
+    runs = await repo.list_workflow_runs(branch="main", status="completed", limit=5)
+    assert len(runs) == 1
+    assert runs[0].id == "501"
+    assert runs[0].conclusion == "failure"
+
+    jobs = await repo.list_workflow_jobs("501")
+    assert len(jobs) == 1
+    assert jobs[0].id == "9001"
+    assert jobs[0].steps[0].name == "cargo test"
+    assert jobs[0].to_dict()["runner_name"] == "ubuntu-latest"
+
+    logs = await repo.get_job_logs("9001")
+    assert "E0425" in logs
+
+    await repo.dispatch_workflow("ci.yml", "main", inputs={"env": "staging"})
+    await repo.rerun_workflow_run("501", failed_only=True)
+    await repo.cancel_workflow_run("501")
+
+    labels = await repo.list_labels()
+    assert len(labels) == 1
+    assert labels[0].name == "bug"
+
+    created_label = await repo.create_label("triage", "ededed", description="Needs review")
+    assert created_label.name == "triage"
+    assert created_label.color == "ededed"
+    await repo.delete_label("triage")
+
+    milestones = await repo.list_milestones(state="open")
+    assert len(milestones) == 1
+    assert milestones[0].title == "v0.3.0"
+
+    created_ms = await repo.create_milestone(
+        "v0.4.0", description="Next", due_on="2026-12-31T00:00:00Z"
+    )
+    assert created_ms.number == 4
+    assert created_ms.title == "v0.4.0"
+    assert created_ms.to_dict()["state"] == "open"
 
 
 async def test_not_found_raises_typed_error(mock_server: str) -> None:

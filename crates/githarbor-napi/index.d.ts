@@ -57,6 +57,17 @@ export declare class Repository {
   listWorkflows(): Promise<NapiResult<Array<JsWorkflow>>>
   getWorkflow(workflowId: string): Promise<NapiResult<JsWorkflow>>
   getWorkflowRun(runId: string): Promise<NapiResult<JsWorkflowRun>>
+  listWorkflowRuns(options?: JsListWorkflowRunsOptions | undefined | null): Promise<NapiResult<Array<JsWorkflowRun>>>
+  listWorkflowJobs(runId: string): Promise<NapiResult<Array<JsWorkflowJob>>>
+  getJobLogs(jobId: string): Promise<NapiResult<string>>
+  dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<NapiResult<undefined>>
+  rerunWorkflowRun(runId: string, failedOnly?: boolean | undefined | null): Promise<NapiResult<undefined>>
+  cancelWorkflowRun(runId: string): Promise<NapiResult<undefined>>
+  listLabels(): Promise<NapiResult<Array<JsLabel>>>
+  createLabel(input: JsCreateLabelInput): Promise<NapiResult<JsLabel>>
+  deleteLabel(name: string): Promise<NapiResult<undefined>>
+  listMilestones(state?: string | undefined | null): Promise<NapiResult<Array<JsMilestone>>>
+  createMilestone(input: JsCreateMilestoneInput): Promise<NapiResult<JsMilestone>>
   getCommitStatus(gitRef: string): Promise<NapiResult<JsCommitStatus>>
   updateIssue(number: number, input: JsUpdateIssueInput): Promise<NapiResult<JsIssue>>
   listIssueComments(number: number): Promise<NapiResult<Array<JsComment>>>
@@ -194,6 +205,18 @@ export interface JsCreateIssueInput {
   assignees?: Array<string>
 }
 
+export interface JsCreateLabelInput {
+  name: string
+  color: string
+  description?: string
+}
+
+export interface JsCreateMilestoneInput {
+  title: string
+  description?: string
+  dueOn?: string
+}
+
 export interface JsCreatePrFromCurrentBranchInput {
   title: string
   body?: string
@@ -250,6 +273,12 @@ export interface JsDiffFile {
   additions: number
   deletions: number
   patch?: string
+}
+
+export interface JsDispatchWorkflowInput {
+  workflowId: string
+  gitRef?: string
+  inputs?: Record<string, string>
 }
 
 export interface JsDownloadOptions {
@@ -331,11 +360,29 @@ export interface JsListReleasesOptions {
   limit?: number
 }
 
+export interface JsListWorkflowRunsOptions {
+  workflowId?: string
+  branch?: string
+  status?: string
+  limit?: number
+}
+
 export interface JsMergePullRequestInput {
   method?: string
   commitTitle?: string
   commitMessage?: string
   deleteBranch?: boolean
+}
+
+export interface JsMilestone {
+  number: number
+  title: string
+  description: string
+  state: string
+  openIssues?: number
+  closedIssues?: number
+  dueOn?: string
+  url?: string
 }
 
 export interface JsPullRequest {
@@ -496,6 +543,19 @@ export interface JsWorkflow {
   updatedAt?: string
 }
 
+export interface JsWorkflowJob {
+  id: string
+  runId: string
+  name: string
+  status: string
+  conclusion?: string
+  runnerName?: string
+  url?: string
+  startedAt?: string
+  completedAt?: string
+  steps: Array<JsWorkflowStep>
+}
+
 export interface JsWorkflowRun {
   id: string
   workflowId: string
@@ -511,6 +571,13 @@ export interface JsWorkflowRun {
   updatedAt?: string
   startedAt?: string
   completedAt?: string
+}
+
+export interface JsWorkflowStep {
+  name: string
+  status: string
+  conclusion?: string
+  number?: number
 }
 
 export interface JsWorkspaceChange {

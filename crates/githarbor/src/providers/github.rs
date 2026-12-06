@@ -12,15 +12,16 @@ use crate::http::{
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
-    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
-    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowRun,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
+    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
+    WorkflowRun, WorkflowStep,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -986,6 +987,252 @@ impl ForgeRepository for GitHubRepository {
         let path = self.repo_path(&format!("/actions/runs/{}", encode_segment(run_id)));
         let raw: GhWorkflowRun = self.http.get_json(&path, &[]).await?;
         Ok(raw.into_model())
+    }
+
+    async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        #[derive(Deserialize)]
+        struct RunsResp {
+            workflow_runs: Vec<GhWorkflowRun>,
+        }
+        let path = match opts.workflow_id.as_deref() {
+            Some(wf) if !wf.trim().is_empty() => {
+                self.repo_path(&format!("/actions/workflows/{}/runs", encode_segment(wf)))
+            }
+            _ => self.repo_path("/actions/runs"),
+        };
+        let mut query = vec![("per_page", opts.limit.unwrap_or(30).min(100).to_string())];
+        if let Some(ref branch) = opts.branch {
+            query.push(("branch", branch.clone()));
+        }
+        if let Some(ref status) = opts.status {
+            query.push(("status", status.clone()));
+        }
+        let resp: RunsResp = self.http.get_json(&path, &query).await?;
+        let mut runs: Vec<WorkflowRun> = resp
+            .workflow_runs
+            .into_iter()
+            .map(GhWorkflowRun::into_model)
+            .collect();
+        if let Some(max) = opts.limit {
+            runs.truncate(max);
+        }
+        Ok(runs)
+    }
+
+    async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {
+        #[derive(Deserialize)]
+        struct GhStep {
+            name: String,
+            status: Option<String>,
+            conclusion: Option<String>,
+            number: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct GhJob {
+            id: u64,
+            run_id: Option<u64>,
+            name: String,
+            status: Option<String>,
+            conclusion: Option<String>,
+            runner_name: Option<String>,
+            html_url: Option<String>,
+            started_at: Option<DateTime<Utc>>,
+            completed_at: Option<DateTime<Utc>>,
+            #[serde(default)]
+            steps: Vec<GhStep>,
+        }
+        #[derive(Deserialize)]
+        struct JobsResp {
+            jobs: Vec<GhJob>,
+        }
+        let path = self.repo_path(&format!("/actions/runs/{}/jobs", encode_segment(run_id)));
+        let resp: JobsResp = self
+            .http
+            .get_json(&path, &[("per_page", "100".to_string())])
+            .await?;
+        Ok(resp
+            .jobs
+            .into_iter()
+            .map(|j| WorkflowJob {
+                id: j.id.to_string(),
+                run_id: j
+                    .run_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| run_id.to_string()),
+                name: j.name,
+                status: j.status.unwrap_or_default(),
+                conclusion: j.conclusion,
+                runner_name: j.runner_name,
+                url: j.html_url,
+                started_at: j.started_at,
+                completed_at: j.completed_at,
+                steps: j
+                    .steps
+                    .into_iter()
+                    .map(|s| WorkflowStep {
+                        name: s.name,
+                        status: s.status.unwrap_or_default(),
+                        conclusion: s.conclusion,
+                        number: s.number,
+                    })
+                    .collect(),
+            })
+            .collect())
+    }
+
+    async fn get_job_logs(&self, job_id: &str) -> Result<String> {
+        let path = self.repo_path(&format!("/actions/jobs/{}/logs", encode_segment(job_id)));
+        self.http.get_text_with_accept(&path, None).await
+    }
+
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+        let path = self.repo_path(&format!(
+            "/actions/workflows/{}/dispatches",
+            encode_segment(&req.workflow_id)
+        ));
+        let mut payload = serde_json::json!({ "ref": req.git_ref });
+        if !req.inputs.is_empty() {
+            payload["inputs"] = serde_json::json!(req.inputs);
+        }
+        self.http.post_empty(&path, Some(&payload)).await
+    }
+
+    async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {
+        let suffix = if failed_only {
+            "rerun-failed-jobs"
+        } else {
+            "rerun"
+        };
+        let path = self.repo_path(&format!(
+            "/actions/runs/{}/{suffix}",
+            encode_segment(run_id)
+        ));
+        self.http.post_empty(&path, None).await
+    }
+
+    async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
+        let path = self.repo_path(&format!("/actions/runs/{}/cancel", encode_segment(run_id)));
+        self.http.post_empty(&path, None).await
+    }
+
+    async fn list_labels(&self) -> Result<Vec<Label>> {
+        let query = vec![("per_page", "100".to_string())];
+        let raw: Vec<GhLabel> = self
+            .http
+            .paginate_link(&self.repo_path("/labels"), &query, None)
+            .await?;
+        Ok(raw.into_iter().map(GhLabel::into_model).collect())
+    }
+
+    async fn create_label(&self, req: &CreateLabel) -> Result<Label> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            color: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+        }
+        let color = req.color.trim().trim_start_matches('#');
+        let raw: GhLabel = self
+            .http
+            .post_json(
+                &self.repo_path("/labels"),
+                &Body {
+                    name: &req.name,
+                    color,
+                    description: req.description.as_deref(),
+                },
+            )
+            .await?;
+        Ok(raw.into_model())
+    }
+
+    async fn delete_label(&self, name: &str) -> Result<()> {
+        let path = self.repo_path(&format!("/labels/{}", encode_segment(name)));
+        self.http.delete(&path).await
+    }
+
+    async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>> {
+        #[derive(Deserialize)]
+        struct GhMilestone {
+            number: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            open_issues: Option<u64>,
+            closed_issues: Option<u64>,
+            due_on: Option<DateTime<Utc>>,
+            html_url: Option<String>,
+        }
+        let state_str = match state {
+            IssueStateFilter::Open => "open",
+            IssueStateFilter::Closed => "closed",
+            IssueStateFilter::All => "all",
+        };
+        let query = vec![
+            ("state", state_str.to_string()),
+            ("per_page", "100".to_string()),
+        ];
+        let raw: Vec<GhMilestone> = self
+            .http
+            .paginate_link(&self.repo_path("/milestones"), &query, None)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|m| Milestone {
+                number: m.number,
+                title: m.title,
+                description: m.description.unwrap_or_default(),
+                state: m.state,
+                open_issues: m.open_issues,
+                closed_issues: m.closed_issues,
+                due_on: m.due_on,
+                url: m.html_url,
+            })
+            .collect())
+    }
+
+    async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            title: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            due_on: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GhMilestone {
+            number: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            open_issues: Option<u64>,
+            closed_issues: Option<u64>,
+            due_on: Option<DateTime<Utc>>,
+            html_url: Option<String>,
+        }
+        let raw: GhMilestone = self
+            .http
+            .post_json(
+                &self.repo_path("/milestones"),
+                &Body {
+                    title: &req.title,
+                    description: req.description.as_deref(),
+                    due_on: req.due_on.map(|d| d.to_rfc3339()),
+                },
+            )
+            .await?;
+        Ok(Milestone {
+            number: raw.number,
+            title: raw.title,
+            description: raw.description.unwrap_or_default(),
+            state: raw.state,
+            open_issues: raw.open_issues,
+            closed_issues: raw.closed_issues,
+            due_on: raw.due_on,
+            url: raw.html_url,
+        })
     }
 
     async fn request_json(
@@ -2121,6 +2368,193 @@ mod tests {
         assert_eq!(
             hits[0].snippet.as_deref(),
             Some("pub fn resolve_token(...)")
+        );
+    }
+
+    #[tokio::test]
+    async fn github_ci_debugging_loop_and_labels_milestones() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs"))
+            .and(query_param("branch", "main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [{
+                    "id": 4200,
+                    "workflow_id": 99,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "main",
+                    "head_sha": "abc123",
+                    "run_number": 12
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs/4200/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{
+                    "id": 777,
+                    "run_id": 4200,
+                    "name": "test (ubuntu)",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_name": "GitHub Actions 4",
+                    "steps": [{"name": "Run pytest", "status": "completed", "conclusion": "failure", "number": 3}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/jobs/777/logs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("FAILED tests/test_foo.py::test_bar\n"),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches",
+            ))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/repos/phil65/githarbor/actions/runs/4200/rerun-failed-jobs",
+            ))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/phil65/githarbor/actions/runs/4200/cancel"))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/phil65/githarbor/labels"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "v0.3",
+                "color": "0e8a16",
+                "description": "Release 0.3"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/labels"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "name": "v0.3",
+                    "color": "0e8a16",
+                    "description": "Release 0.3"
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/phil65/githarbor/labels/v0.3"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/phil65/githarbor/milestones"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "number": 3,
+                "title": "v0.3.0",
+                "description": "CI loop",
+                "state": "open",
+                "open_issues": 2,
+                "closed_issues": 5
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/milestones"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "number": 3,
+                    "title": "v0.3.0",
+                    "description": "CI loop",
+                    "state": "open"
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                branch: Some("main".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "4200");
+
+        let jobs = repo.list_workflow_jobs("4200").await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].steps[0].name, "Run pytest");
+
+        let logs = repo.get_job_logs("777").await.unwrap();
+        assert!(logs.contains("FAILED tests/test_foo.py"));
+
+        repo.dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: BTreeMap::from([("env".into(), "staging".into())]),
+        })
+        .await
+        .unwrap();
+        repo.rerun_workflow_run("4200", true).await.unwrap();
+        repo.cancel_workflow_run("4200").await.unwrap();
+
+        let created_lbl = repo
+            .create_label(&CreateLabel {
+                name: "v0.3".into(),
+                color: "#0e8a16".into(),
+                description: Some("Release 0.3".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created_lbl.name, "v0.3");
+        assert_eq!(repo.list_labels().await.unwrap().len(), 1);
+        repo.delete_label("v0.3").await.unwrap();
+
+        let ms = repo
+            .create_milestone(&CreateMilestone {
+                title: "v0.3.0".into(),
+                description: Some("CI loop".into()),
+                due_on: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ms.number, 3);
+        assert_eq!(
+            repo.list_milestones(IssueStateFilter::Open)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

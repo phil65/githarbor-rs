@@ -1,7 +1,10 @@
+use std::collections::BTreeMap;
+
 use githarbor::{
-    ClientOptions, CreateIssue, CreatePrFromLocalDiff, CreatePullRequest, CreateRelease, ForgeKind,
-    GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod, MergePullRequest,
+    ClientOptions, CreateIssue, CreateLabel, CreateMilestone, CreatePrFromLocalDiff,
+    CreatePullRequest, CreateRelease, DispatchWorkflow, ForgeKind, GetLatestReleaseOpts,
+    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
     PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchIssuesOpts,
     SubmitReview, UpdateIssue, Workspace, open_auto, open_workspace_auto,
 };
@@ -228,6 +231,69 @@ pub struct SearchCodeParam {
     pub path: Option<String>,
     pub extension: Option<String>,
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListWorkflowRunsParam {
+    pub repo: Option<String>,
+    pub workflow_id: Option<String>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RunIdParam {
+    pub repo: Option<String>,
+    pub run_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RerunWorkflowParam {
+    pub repo: Option<String>,
+    pub run_id: String,
+    pub failed_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobIdParam {
+    pub repo: Option<String>,
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DispatchWorkflowParam {
+    pub repo: Option<String>,
+    pub workflow_id: String,
+    pub git_ref: String,
+    pub inputs: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateLabelParam {
+    pub repo: Option<String>,
+    pub name: String,
+    pub color: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteLabelParam {
+    pub repo: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListMilestonesParam {
+    pub repo: Option<String>,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateMilestoneParam {
+    pub repo: Option<String>,
+    pub title: String,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -850,6 +916,166 @@ impl GitHarborMcp {
             .await?;
         let st = ws.current_status().await.map_err(map_err)?;
         to_json_text(&st)
+    }
+
+    /// List CI/CD workflow or pipeline runs with optional workflow, branch, and status filters.
+    #[tool]
+    pub async fn list_workflow_runs(
+        &self,
+        Parameters(p): Parameters<ListWorkflowRunsParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                workflow_id: p.workflow_id,
+                branch: p.branch,
+                status: p.status,
+                limit: p.limit.or(Some(20)),
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&runs)
+    }
+
+    /// List jobs and steps inside a CI/CD workflow or pipeline run.
+    #[tool]
+    pub async fn list_workflow_jobs(
+        &self,
+        Parameters(p): Parameters<RunIdParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let jobs = repo.list_workflow_jobs(&p.run_id).await.map_err(map_err)?;
+        to_json_text(&jobs)
+    }
+
+    /// Fetch raw plain-text log output for a CI/CD job.
+    #[tool]
+    pub async fn get_job_logs(
+        &self,
+        Parameters(p): Parameters<JobIdParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.get_job_logs(&p.job_id).await.map_err(map_err)
+    }
+
+    /// Trigger a manual CI/CD workflow dispatch / pipeline run on a branch or tag.
+    #[tool]
+    pub async fn dispatch_workflow(
+        &self,
+        Parameters(p): Parameters<DispatchWorkflowParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.dispatch_workflow(&DispatchWorkflow {
+            workflow_id: p.workflow_id.clone(),
+            git_ref: p.git_ref.clone(),
+            inputs: p.inputs.unwrap_or_default(),
+        })
+        .await
+        .map_err(map_err)?;
+        to_json_text(&serde_json::json!({
+            "dispatched": true,
+            "workflow_id": p.workflow_id,
+            "ref": p.git_ref
+        }))
+    }
+
+    /// Rerun a CI/CD workflow or pipeline run (optionally only failed jobs on GitHub).
+    #[tool]
+    pub async fn rerun_workflow_run(
+        &self,
+        Parameters(p): Parameters<RerunWorkflowParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.rerun_workflow_run(&p.run_id, p.failed_only.unwrap_or(false))
+            .await
+            .map_err(map_err)?;
+        to_json_text(&serde_json::json!({ "rerun": true, "run_id": p.run_id }))
+    }
+
+    /// Cancel a running CI/CD workflow or pipeline run.
+    #[tool]
+    pub async fn cancel_workflow_run(
+        &self,
+        Parameters(p): Parameters<RunIdParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.cancel_workflow_run(&p.run_id).await.map_err(map_err)?;
+        to_json_text(&serde_json::json!({ "canceled": true, "run_id": p.run_id }))
+    }
+
+    /// List repository labels.
+    #[tool]
+    pub async fn list_labels(
+        &self,
+        Parameters(p): Parameters<RepoParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let labels = repo.list_labels().await.map_err(map_err)?;
+        to_json_text(&labels)
+    }
+
+    /// Create a repository label.
+    #[tool]
+    pub async fn create_label(
+        &self,
+        Parameters(p): Parameters<CreateLabelParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let lbl = repo
+            .create_label(&CreateLabel {
+                name: p.name,
+                color: p.color,
+                description: p.description,
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&lbl)
+    }
+
+    /// Delete a repository label by name.
+    #[tool]
+    pub async fn delete_label(
+        &self,
+        Parameters(p): Parameters<DeleteLabelParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        repo.delete_label(&p.name).await.map_err(map_err)?;
+        to_json_text(&serde_json::json!({ "deleted": true, "name": p.name }))
+    }
+
+    /// List repository milestones.
+    #[tool]
+    pub async fn list_milestones(
+        &self,
+        Parameters(p): Parameters<ListMilestonesParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let state = match p.state.as_deref() {
+            Some(s) => s
+                .parse::<IssueStateFilter>()
+                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+            None => IssueStateFilter::Open,
+        };
+        let milestones = repo.list_milestones(state).await.map_err(map_err)?;
+        to_json_text(&milestones)
+    }
+
+    /// Create a repository milestone.
+    #[tool]
+    pub async fn create_milestone(
+        &self,
+        Parameters(p): Parameters<CreateMilestoneParam>,
+    ) -> Result<String, McpError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let ms = repo
+            .create_milestone(&CreateMilestone {
+                title: p.title,
+                description: p.description,
+                due_on: None,
+            })
+            .await
+            .map_err(map_err)?;
+        to_json_text(&ms)
     }
 
     /// Turn uncommitted local workspace edits directly into a remote pull / merge request.

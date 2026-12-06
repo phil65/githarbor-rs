@@ -171,3 +171,18 @@ then the three forge providers one by one, then CLI/MCP, then Python (`pyo3`) an
       `search_issues`).
 - [x] Release automation: maturin wheels (PyPI), napi-rs prebuilt binaries (npm), standalone CLI
       binaries (GitHub Releases).
+
+---
+
+## v0.3: CI / Workflow Debugging Loop & Labels / Milestones CRUD
+
+- [x] Core models & trait methods (`WorkflowStep`, `WorkflowJob`, `ListWorkflowRunsOpts`,
+      `DispatchWorkflow`, `CreateLabel`, `Milestone`, `CreateMilestone`):
+      `list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `dispatch_workflow`,
+      `rerun_workflow_run`, `cancel_workflow_run`, `list_labels`, `create_label`, `delete_label`,
+      `list_milestones`, `create_milestone`.
+- [x] Implemented across GitHub (REST v3 Actions / labels / milestones), GitLab (REST v4 pipelines /
+      jobs / traces / labels / milestones), and Gitea / Forgejo (labels & milestones CRUD;
+      `NotSupported` for workflows).
+- [x] Exposed uniformly across `githarbor-cli` + MCP server (`rmcp`), `githarbor-py` (+ `.pyi`
+      stubs), and `githarbor-napi` (+ generated `index.d.ts`).

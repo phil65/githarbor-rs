@@ -1,18 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use githarbor::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
-    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
-    CreatePrFromCurrentBranch, CreatePrFromLocalDiff, CreatePullRequest, CreatePullRequestFromDiff,
-    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DownloadOpts,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
-    MergePullRequest, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Release, RepoInfo, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowRun, Workspace, WorkspaceChange,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePrFromCurrentBranch, CreatePrFromLocalDiff, CreatePullRequest,
+    CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
+    DiffFile, DispatchWorkflow, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, Owner, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
+    RepoInfo, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowJob, WorkflowRun, WorkflowStep, Workspace, WorkspaceChange,
     WorkspaceChangeKind, WorkspaceStatus,
 };
 use napi::bindgen_prelude::{Buffer, Error as NapiError, Result as NapiResult, Status};
@@ -901,6 +902,113 @@ pub struct JsCreateReleaseInput {
     pub prerelease: Option<bool>,
 }
 
+#[napi(object)]
+pub struct JsWorkflowStep {
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub number: Option<f64>,
+}
+
+impl From<WorkflowStep> for JsWorkflowStep {
+    fn from(s: WorkflowStep) -> Self {
+        Self {
+            name: s.name,
+            status: s.status,
+            conclusion: s.conclusion,
+            number: s.number.map(|v| v as f64),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsWorkflowJob {
+    pub id: String,
+    pub run_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub runner_name: Option<String>,
+    pub url: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub steps: Vec<JsWorkflowStep>,
+}
+
+impl From<WorkflowJob> for JsWorkflowJob {
+    fn from(j: WorkflowJob) -> Self {
+        Self {
+            id: j.id,
+            run_id: j.run_id,
+            name: j.name,
+            status: j.status,
+            conclusion: j.conclusion,
+            runner_name: j.runner_name,
+            url: j.url,
+            started_at: dt_opt(j.started_at),
+            completed_at: dt_opt(j.completed_at),
+            steps: j.steps.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListWorkflowRunsOptions {
+    pub workflow_id: Option<String>,
+    pub branch: Option<String>,
+    pub status: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsDispatchWorkflowInput {
+    pub workflow_id: String,
+    pub git_ref: Option<String>,
+    pub inputs: Option<HashMap<String, String>>,
+}
+
+#[napi(object)]
+pub struct JsCreateLabelInput {
+    pub name: String,
+    pub color: String,
+    pub description: Option<String>,
+}
+
+#[napi(object)]
+pub struct JsMilestone {
+    pub number: f64,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub open_issues: Option<f64>,
+    pub closed_issues: Option<f64>,
+    pub due_on: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Milestone> for JsMilestone {
+    fn from(m: Milestone) -> Self {
+        Self {
+            number: m.number as f64,
+            title: m.title,
+            description: m.description,
+            state: m.state,
+            open_issues: m.open_issues.map(|v| v as f64),
+            closed_issues: m.closed_issues.map(|v| v as f64),
+            due_on: dt_opt(m.due_on),
+            url: m.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCreateMilestoneInput {
+    pub title: String,
+    pub description: Option<String>,
+    pub due_on: Option<String>,
+}
+
 #[napi(js_name = "Repository")]
 pub struct JsRepository {
     inner: Repository,
@@ -1353,6 +1461,140 @@ impl JsRepository {
     pub async fn get_workflow_run(&self, run_id: String) -> NapiResult<JsWorkflowRun> {
         self.inner
             .get_workflow_run(&run_id)
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_workflow_runs(
+        &self,
+        options: Option<JsListWorkflowRunsOptions>,
+    ) -> NapiResult<Vec<JsWorkflowRun>> {
+        let o = options.unwrap_or_default();
+        let items = self
+            .inner
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                workflow_id: o.workflow_id,
+                branch: o.branch,
+                status: o.status,
+                limit: o.limit.map(|v| v as usize),
+            })
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn list_workflow_jobs(&self, run_id: String) -> NapiResult<Vec<JsWorkflowJob>> {
+        let items = self
+            .inner
+            .list_workflow_jobs(&run_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn get_job_logs(&self, job_id: String) -> NapiResult<String> {
+        self.inner.get_job_logs(&job_id).await.map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn dispatch_workflow(&self, input: JsDispatchWorkflowInput) -> NapiResult<()> {
+        let inputs = input
+            .inputs
+            .map(|m| m.into_iter().collect::<BTreeMap<_, _>>())
+            .unwrap_or_default();
+        self.inner
+            .dispatch_workflow(&DispatchWorkflow {
+                workflow_id: input.workflow_id,
+                git_ref: input.git_ref.unwrap_or_else(|| "main".to_string()),
+                inputs,
+            })
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn rerun_workflow_run(
+        &self,
+        run_id: String,
+        failed_only: Option<bool>,
+    ) -> NapiResult<()> {
+        self.inner
+            .rerun_workflow_run(&run_id, failed_only.unwrap_or(false))
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn cancel_workflow_run(&self, run_id: String) -> NapiResult<()> {
+        self.inner
+            .cancel_workflow_run(&run_id)
+            .await
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_labels(&self) -> NapiResult<Vec<JsLabel>> {
+        let items = self.inner.list_labels().await.map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn create_label(&self, input: JsCreateLabelInput) -> NapiResult<JsLabel> {
+        self.inner
+            .create_label(&CreateLabel {
+                name: input.name,
+                color: input.color,
+                description: input.description,
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn delete_label(&self, name: String) -> NapiResult<()> {
+        self.inner.delete_label(&name).await.map_err(to_napi_err)
+    }
+
+    #[napi]
+    pub async fn list_milestones(&self, state: Option<String>) -> NapiResult<Vec<JsMilestone>> {
+        let state = match state.as_deref() {
+            Some(s) => s.parse::<IssueStateFilter>().map_err(to_napi_err)?,
+            None => IssueStateFilter::Open,
+        };
+        let items = self
+            .inner
+            .list_milestones(state)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn create_milestone(&self, input: JsCreateMilestoneInput) -> NapiResult<JsMilestone> {
+        let due_on = match input.due_on.as_deref() {
+            Some(s) => Some(
+                DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .map_err(|e| {
+                        NapiError::new(
+                            Status::InvalidArg,
+                            format!("invalid RFC 3339 due_on timestamp '{s}': {e}"),
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        self.inner
+            .create_milestone(&CreateMilestone {
+                title: input.title,
+                description: input.description,
+                due_on,
+            })
             .await
             .map(Into::into)
             .map_err(to_napi_err)

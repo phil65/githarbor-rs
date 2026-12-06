@@ -244,6 +244,37 @@ class WorkflowRun:
     started_at: str | None
     completed_at: str | None
 
+class WorkflowStep:
+    name: str
+    status: str
+    conclusion: str | None
+    number: int | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class WorkflowJob:
+    id: str
+    run_id: str
+    name: str
+    status: str
+    conclusion: str | None
+    runner_name: str | None
+    url: str | None
+    started_at: str | None
+    completed_at: str | None
+    steps: list[WorkflowStep]
+    def to_dict(self) -> dict[str, Any]: ...
+
+class Milestone:
+    number: int
+    title: str
+    description: str
+    state: str
+    open_issues: int | None
+    closed_issues: int | None
+    due_on: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
 class LanguageStats:
     unit: Literal["bytes", "percent"]
     languages: dict[str, float]
@@ -393,6 +424,40 @@ class Repository:
     async def list_workflows(self) -> list[Workflow]: ...
     async def get_workflow(self, workflow_id: str) -> Workflow: ...
     async def get_workflow_run(self, run_id: str) -> WorkflowRun: ...
+    async def list_workflow_runs(
+        self,
+        *,
+        workflow_id: str | None = None,
+        branch: str | None = None,
+        status: str | None = None,
+        limit: int | None = None,
+    ) -> list[WorkflowRun]: ...
+    async def list_workflow_jobs(self, run_id: str) -> list[WorkflowJob]: ...
+    async def get_job_logs(self, job_id: str) -> str: ...
+    async def dispatch_workflow(
+        self,
+        workflow_id: str,
+        git_ref: str = "main",
+        *,
+        inputs: dict[str, str] | None = None,
+    ) -> None: ...
+    async def rerun_workflow_run(
+        self, run_id: str, *, failed_only: bool = False
+    ) -> None: ...
+    async def cancel_workflow_run(self, run_id: str) -> None: ...
+    async def list_labels(self) -> list[Label]: ...
+    async def create_label(
+        self, name: str, color: str, *, description: str | None = None
+    ) -> Label: ...
+    async def delete_label(self, name: str) -> None: ...
+    async def list_milestones(self, *, state: IssueState = "open") -> list[Milestone]: ...
+    async def create_milestone(
+        self,
+        title: str,
+        *,
+        description: str | None = None,
+        due_on: str | None = None,
+    ) -> Milestone: ...
     async def get_commit_status(self, git_ref: str) -> CommitStatus: ...
     async def update_issue(
         self,

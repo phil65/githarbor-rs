@@ -88,6 +88,102 @@ beforeAll(() => {
           ),
         );
       }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/actions/runs") {
+        return Response.json({
+          workflow_runs: [
+            {
+              id: 501,
+              workflow_id: 10,
+              name: "CI",
+              status: "completed",
+              conclusion: "failure",
+              head_branch: "main",
+              head_sha: "abc123",
+              run_number: 42,
+            },
+          ],
+        });
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/actions/runs/501/jobs"
+      ) {
+        return Response.json({
+          jobs: [
+            {
+              id: 9001,
+              run_id: 501,
+              name: "test",
+              status: "completed",
+              conclusion: "failure",
+              runner_name: "ubuntu-latest",
+              steps: [
+                { name: "bun test", status: "completed", conclusion: "failure", number: 2 },
+              ],
+            },
+          ],
+        });
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/actions/jobs/9001/logs"
+      ) {
+        return new Response("FAIL test/foo.test.ts\n");
+      }
+      if (
+        req.method === "POST" &&
+        (url.pathname === "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches" ||
+          url.pathname === "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs" ||
+          url.pathname === "/repos/phil65/githarbor/actions/runs/501/cancel")
+      ) {
+        return new Response(null, { status: 204 });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/labels") {
+        return Response.json([{ name: "bug", color: "d73a4a", description: "Broken" }]);
+      }
+      if (req.method === "POST" && url.pathname === "/repos/phil65/githarbor/labels") {
+        return req.json().then((body) =>
+          Response.json(
+            {
+              name: body.name,
+              color: body.color,
+              description: body.description ?? "",
+            },
+            { status: 201 },
+          ),
+        );
+      }
+      if (req.method === "DELETE" && url.pathname === "/repos/phil65/githarbor/labels/triage") {
+        return new Response(null, { status: 204 });
+      }
+      if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/milestones") {
+        return Response.json([
+          {
+            number: 3,
+            title: "v0.3.0",
+            description: "CI loop",
+            state: "open",
+            open_issues: 2,
+            closed_issues: 5,
+          },
+        ]);
+      }
+      if (req.method === "POST" && url.pathname === "/repos/phil65/githarbor/milestones") {
+        return req.json().then((body) =>
+          Response.json(
+            {
+              number: 4,
+              title: body.title,
+              description: body.description ?? "",
+              state: "open",
+              open_issues: 0,
+              closed_issues: 0,
+              due_on: body.due_on ?? null,
+            },
+            { status: 201 },
+          ),
+        );
+      }
       return Response.json({ message: "Not Found" }, { status: 404 });
     },
   });
@@ -153,6 +249,51 @@ describe("githarbor-napi", () => {
     });
     expect(asset.name).toBe("bun.bin");
     expect(asset.size).toBe(9);
+
+    const runs = await repo.listWorkflowRuns({ branch: "main", status: "completed", limit: 5 });
+    expect(runs.length).toBe(1);
+    expect(runs[0]!.id).toBe("501");
+    expect(runs[0]!.conclusion).toBe("failure");
+
+    const jobs = await repo.listWorkflowJobs("501");
+    expect(jobs.length).toBe(1);
+    expect(jobs[0]!.id).toBe("9001");
+    expect(jobs[0]!.steps[0]!.name).toBe("bun test");
+
+    const logs = await repo.getJobLogs("9001");
+    expect(logs).toContain("FAIL test/foo.test.ts");
+
+    await repo.dispatchWorkflow({
+      workflowId: "ci.yml",
+      gitRef: "main",
+      inputs: { env: "staging" },
+    });
+    await repo.rerunWorkflowRun("501", true);
+    await repo.cancelWorkflowRun("501");
+
+    const labels = await repo.listLabels();
+    expect(labels.length).toBe(1);
+    expect(labels[0]!.name).toBe("bug");
+
+    const createdLabel = await repo.createLabel({
+      name: "triage",
+      color: "ededed",
+      description: "Needs review",
+    });
+    expect(createdLabel.name).toBe("triage");
+    await repo.deleteLabel("triage");
+
+    const milestones = await repo.listMilestones("open");
+    expect(milestones.length).toBe(1);
+    expect(milestones[0]!.title).toBe("v0.3.0");
+
+    const createdMs = await repo.createMilestone({
+      title: "v0.4.0",
+      description: "Next",
+      dueOn: "2026-12-31T00:00:00Z",
+    });
+    expect(createdMs.number).toBe(4);
+    expect(createdMs.title).toBe("v0.4.0");
   });
 
   test("resolves local .git/config remote", () => {

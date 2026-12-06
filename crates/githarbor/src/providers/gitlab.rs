@@ -11,14 +11,15 @@ use crate::error::{Error, Result};
 use crate::http::{AuthScheme, HttpClient, encode_segment as encode_id, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
-    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, MergeMethod,
-    MergePullRequest, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release,
-    RepoInfo, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Release, RepoInfo,
+    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowJob,
     WorkflowRun,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -1014,6 +1015,254 @@ impl ForgeRepository for GitLabRepository {
         let path = self.project_path(&format!("/pipelines/{}", encode_id(run_id)));
         let raw: GlPipeline = self.http.get_json(&path, &[]).await?;
         Ok(raw.into_workflow_run())
+    }
+
+    async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        let mut query = Vec::new();
+        if let Some(ref branch) = opts.branch {
+            query.push(("ref", branch.clone()));
+        }
+        if let Some(ref status) = opts.status {
+            query.push(("status", status.clone()));
+        }
+        let raw: Vec<GlPipeline> = self
+            .http
+            .paginate_next_page(&self.project_path("/pipelines"), &query, opts.limit)
+            .await?;
+        Ok(raw.into_iter().map(GlPipeline::into_workflow_run).collect())
+    }
+
+    async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {
+        #[derive(Deserialize)]
+        struct GlRunner {
+            description: Option<String>,
+            name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GlJob {
+            id: u64,
+            name: String,
+            status: String,
+            web_url: Option<String>,
+            started_at: Option<DateTime<Utc>>,
+            finished_at: Option<DateTime<Utc>>,
+            runner: Option<GlRunner>,
+        }
+        let path = self.project_path(&format!("/pipelines/{}/jobs", encode_id(run_id)));
+        let raw: Vec<GlJob> = self.http.paginate_next_page(&path, &[], None).await?;
+        Ok(raw
+            .into_iter()
+            .map(|j| {
+                let conclusion = match j.status.as_str() {
+                    "success" | "failed" | "canceled" | "skipped" => Some(j.status.clone()),
+                    _ => None,
+                };
+                let runner_name = j.runner.and_then(|r| r.description.or(r.name));
+                WorkflowJob {
+                    id: j.id.to_string(),
+                    run_id: run_id.to_string(),
+                    name: j.name,
+                    status: j.status,
+                    conclusion,
+                    runner_name,
+                    url: j.web_url,
+                    started_at: j.started_at,
+                    completed_at: j.finished_at,
+                    steps: Vec::new(),
+                }
+            })
+            .collect())
+    }
+
+    async fn get_job_logs(&self, job_id: &str) -> Result<String> {
+        let path = self.project_path(&format!("/jobs/{}/trace", encode_id(job_id)));
+        self.http.get_text_with_accept(&path, None).await
+    }
+
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+        let variables: Vec<serde_json::Value> = req
+            .inputs
+            .iter()
+            .map(|(k, v)| serde_json::json!({ "key": k, "value": v }))
+            .collect();
+        let mut payload = serde_json::json!({ "ref": req.git_ref });
+        if !variables.is_empty() {
+            payload["variables"] = serde_json::Value::Array(variables);
+        }
+        self.http
+            .post_empty(&self.project_path("/pipeline"), Some(&payload))
+            .await
+    }
+
+    async fn rerun_workflow_run(&self, run_id: &str, _failed_only: bool) -> Result<()> {
+        let path = self.project_path(&format!("/pipelines/{}/retry", encode_id(run_id)));
+        self.http.post_empty(&path, None).await
+    }
+
+    async fn cancel_workflow_run(&self, run_id: &str) -> Result<()> {
+        let path = self.project_path(&format!("/pipelines/{}/cancel", encode_id(run_id)));
+        self.http.post_empty(&path, None).await
+    }
+
+    async fn list_labels(&self) -> Result<Vec<Label>> {
+        #[derive(Deserialize)]
+        struct GlLabel {
+            name: String,
+            color: Option<String>,
+            description: Option<String>,
+        }
+        let raw: Vec<GlLabel> = self
+            .http
+            .paginate_next_page(&self.project_path("/labels"), &[], None)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|l| Label {
+                name: l.name,
+                color: l
+                    .color
+                    .map(|c| c.trim_start_matches('#').to_string())
+                    .unwrap_or_default(),
+                description: l.description.unwrap_or_default(),
+                url: None,
+            })
+            .collect())
+    }
+
+    async fn create_label(&self, req: &CreateLabel) -> Result<Label> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            name: &'a str,
+            color: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+        }
+        #[derive(Deserialize)]
+        struct GlLabel {
+            name: String,
+            color: Option<String>,
+            description: Option<String>,
+        }
+        let color = format!("#{}", req.color.trim().trim_start_matches('#'));
+        let raw: GlLabel = self
+            .http
+            .post_json(
+                &self.project_path("/labels"),
+                &Body {
+                    name: &req.name,
+                    color,
+                    description: req.description.as_deref(),
+                },
+            )
+            .await?;
+        Ok(Label {
+            name: raw.name,
+            color: raw
+                .color
+                .map(|c| c.trim_start_matches('#').to_string())
+                .unwrap_or_default(),
+            description: raw.description.unwrap_or_default(),
+            url: None,
+        })
+    }
+
+    async fn delete_label(&self, name: &str) -> Result<()> {
+        let path = self.project_path(&format!("/labels/{}", encode_id(name)));
+        self.http.delete(&path).await
+    }
+
+    async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>> {
+        #[derive(Deserialize)]
+        struct GlMilestone {
+            iid: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            due_date: Option<String>,
+            web_url: Option<String>,
+        }
+        let mut query = Vec::new();
+        match state {
+            IssueStateFilter::Open => query.push(("state", "active".to_string())),
+            IssueStateFilter::Closed => query.push(("state", "closed".to_string())),
+            IssueStateFilter::All => {}
+        }
+        let raw: Vec<GlMilestone> = self
+            .http
+            .paginate_next_page(&self.project_path("/milestones"), &query, None)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|m| Milestone {
+                number: m.iid,
+                title: m.title,
+                description: m.description.unwrap_or_default(),
+                state: if m.state == "active" {
+                    "open".to_string()
+                } else {
+                    m.state
+                },
+                open_issues: None,
+                closed_issues: None,
+                due_on: m.due_date.and_then(|d| {
+                    chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+                        .ok()
+                        .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                }),
+                url: m.web_url,
+            })
+            .collect())
+    }
+
+    async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            title: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            due_date: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GlMilestone {
+            iid: u64,
+            title: String,
+            description: Option<String>,
+            state: String,
+            due_date: Option<String>,
+            web_url: Option<String>,
+        }
+        let raw: GlMilestone = self
+            .http
+            .post_json(
+                &self.project_path("/milestones"),
+                &Body {
+                    title: &req.title,
+                    description: req.description.as_deref(),
+                    due_date: req.due_on.map(|d| d.format("%Y-%m-%d").to_string()),
+                },
+            )
+            .await?;
+        Ok(Milestone {
+            number: raw.iid,
+            title: raw.title,
+            description: raw.description.unwrap_or_default(),
+            state: if raw.state == "active" {
+                "open".to_string()
+            } else {
+                raw.state
+            },
+            open_issues: None,
+            closed_issues: None,
+            due_on: raw.due_date.and_then(|d| {
+                chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|nd| nd.and_hms_opt(0, 0, 0))
+                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+            }),
+            url: raw.web_url,
+        })
     }
 
     async fn request_json(
@@ -2030,5 +2279,130 @@ mod tests {
             hits[0].url.as_deref(),
             Some("https://gitlab.com/org/sub/app/-/blob/main/src/main.rs#L12")
         );
+    }
+
+    #[tokio::test]
+    async fn gitlab_ci_loop_and_labels_milestones() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 501,
+                    "status": "failed",
+                    "ref": "main",
+                    "sha": "deadbeef"
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/jobs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 9001,
+                    "name": "cargo-test",
+                    "status": "failed",
+                    "runner": {"description": "shared-linux"}
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/jobs/9001/trace"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string("error[E0308]: mismatched types\n"),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipeline"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/retry"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/cancel",
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/labels"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "name": "bug",
+                "color": "#ff0000"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fsub%2Fapp/milestones"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "iid": 2,
+                    "title": "Sprint 2",
+                    "state": "active",
+                    "due_date": "2026-12-31"
+                }])),
+            )
+            .mount(&server)
+            .await;
+
+        let repo = crate::open(
+            "https://gitlab.com/org/sub/app",
+            ClientOptions::default()
+                .with_base_url(format!("{}/api/v4", server.uri()))
+                .with_token("gltok"),
+        )
+        .unwrap();
+
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(runs[0].id, "501");
+
+        let jobs = repo.list_workflow_jobs("501").await.unwrap();
+        assert_eq!(jobs[0].runner_name.as_deref(), Some("shared-linux"));
+
+        let trace = repo.get_job_logs("9001").await.unwrap();
+        assert!(trace.contains("E0308"));
+
+        repo.dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "default".into(),
+            git_ref: "main".into(),
+            inputs: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+        repo.rerun_workflow_run("501", false).await.unwrap();
+        repo.cancel_workflow_run("501").await.unwrap();
+
+        let lbl = repo
+            .create_label(&CreateLabel {
+                name: "bug".into(),
+                color: "ff0000".into(),
+                description: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lbl.color, "ff0000");
+
+        let milestones = repo.list_milestones(IssueStateFilter::Open).await.unwrap();
+        assert_eq!(milestones[0].state, "open");
+        assert!(milestones[0].due_on.is_some());
     }
 }

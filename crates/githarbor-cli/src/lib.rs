@@ -1,13 +1,15 @@
 pub mod mcp;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use githarbor::{
-    ClientOptions, CreatePrFromLocalDiff, DownloadOpts, ForgeKind, GetLatestReleaseOpts,
-    IssueStateFilter, ListCommitsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
-    MergeMethod, MergePullRequest, PullRequestStateFilter, Repository, SearchCodeOpts,
-    SearchIssuesOpts, open_auto, open_workspace_auto,
+    ClientOptions, CreateLabel, CreateMilestone, CreatePrFromLocalDiff, DispatchWorkflow,
+    DownloadOpts, ForgeKind, GetLatestReleaseOpts, IssueStateFilter, ListCommitsOpts,
+    ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
+    MergePullRequest, PullRequestStateFilter, Repository, SearchCodeOpts, SearchIssuesOpts,
+    open_auto, open_workspace_auto,
 };
 
 #[derive(Debug, Parser)]
@@ -277,6 +279,91 @@ pub enum Command {
         untracked: bool,
         #[arg(long)]
         remote: Option<String>,
+    },
+    /// List CI/CD workflow or pipeline runs.
+    WorkflowRuns {
+        #[arg(default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        workflow: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List jobs for a CI/CD workflow or pipeline run.
+    WorkflowJobs {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Print raw plain-text logs for a CI/CD job.
+    JobLogs {
+        job_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Trigger a manual CI/CD workflow dispatch / pipeline run.
+    DispatchWorkflow {
+        workflow_id: String,
+        #[arg(long = "ref", default_value = "main")]
+        git_ref: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        /// Key=value workflow inputs (repeatable).
+        #[arg(long = "input")]
+        inputs: Vec<String>,
+    },
+    /// Rerun a CI/CD workflow or pipeline run.
+    RerunWorkflow {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        failed_only: bool,
+    },
+    /// Cancel an active CI/CD workflow or pipeline run.
+    CancelWorkflow {
+        run_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// List repository labels.
+    Labels {
+        #[arg(default_value = ".")]
+        repo: String,
+    },
+    /// Create a repository label.
+    CreateLabel {
+        name: String,
+        color: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// Delete a repository label by name.
+    DeleteLabel {
+        name: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
+    /// List repository milestones.
+    Milestones {
+        #[arg(default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "open")]
+        state: IssueStateFilter,
+    },
+    /// Create a repository milestone.
+    CreateMilestone {
+        title: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, default_value = ".")]
+        repo: String,
     },
     /// Run the stdio MCP server.
     Mcp {
@@ -842,6 +929,189 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        Command::WorkflowRuns {
+            repo,
+            workflow,
+            branch,
+            status,
+            limit,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            let runs = r
+                .list_workflow_runs(&ListWorkflowRunsOpts {
+                    workflow_id: workflow.clone(),
+                    branch: branch.clone(),
+                    status: status.clone(),
+                    limit: Some(*limit),
+                })
+                .await?;
+            if as_json {
+                print_json(&runs)?;
+            } else {
+                for run in runs {
+                    println!(
+                        "{}  [{} / {}]  {}  ({})",
+                        run.id,
+                        run.status,
+                        run.conclusion.as_deref().unwrap_or("-"),
+                        run.name,
+                        run.branch.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        Command::WorkflowJobs { run_id, repo } => {
+            let r = open_repo(repo, &cli).await?;
+            let jobs = r.list_workflow_jobs(run_id).await?;
+            if as_json {
+                print_json(&jobs)?;
+            } else {
+                for j in jobs {
+                    println!(
+                        "{}  [{} / {}]  {}",
+                        j.id,
+                        j.status,
+                        j.conclusion.as_deref().unwrap_or("-"),
+                        j.name
+                    );
+                }
+            }
+        }
+        Command::JobLogs { job_id, repo } => {
+            let r = open_repo(repo, &cli).await?;
+            let logs = r.get_job_logs(job_id).await?;
+            if as_json {
+                print_json(&serde_json::json!({ "job_id": job_id, "logs": logs }))?;
+            } else {
+                print!("{logs}");
+            }
+        }
+        Command::DispatchWorkflow {
+            workflow_id,
+            git_ref,
+            repo,
+            inputs,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            let mut map = BTreeMap::new();
+            for kv in inputs {
+                let Some((k, v)) = kv.split_once('=') else {
+                    return Err(format!("invalid --input '{kv}', expected KEY=VALUE").into());
+                };
+                map.insert(k.to_string(), v.to_string());
+            }
+            r.dispatch_workflow(&DispatchWorkflow {
+                workflow_id: workflow_id.clone(),
+                git_ref: git_ref.clone(),
+                inputs: map,
+            })
+            .await?;
+            if as_json {
+                print_json(&serde_json::json!({
+                    "dispatched": true,
+                    "workflow_id": workflow_id,
+                    "ref": git_ref
+                }))?;
+            } else {
+                println!("dispatched workflow '{workflow_id}' on '{git_ref}'");
+            }
+        }
+        Command::RerunWorkflow {
+            run_id,
+            repo,
+            failed_only,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            r.rerun_workflow_run(run_id, *failed_only).await?;
+            if as_json {
+                print_json(&serde_json::json!({
+                    "rerun": true,
+                    "run_id": run_id,
+                    "failed_only": failed_only
+                }))?;
+            } else {
+                println!("triggered rerun for run {run_id}");
+            }
+        }
+        Command::CancelWorkflow { run_id, repo } => {
+            let r = open_repo(repo, &cli).await?;
+            r.cancel_workflow_run(run_id).await?;
+            if as_json {
+                print_json(&serde_json::json!({ "canceled": true, "run_id": run_id }))?;
+            } else {
+                println!("canceled run {run_id}");
+            }
+        }
+        Command::Labels { repo } => {
+            let r = open_repo(repo, &cli).await?;
+            let labels = r.list_labels().await?;
+            if as_json {
+                print_json(&labels)?;
+            } else {
+                for l in labels {
+                    println!("{}  #{:<6}  {}", l.name, l.color, l.description);
+                }
+            }
+        }
+        Command::CreateLabel {
+            name,
+            color,
+            description,
+            repo,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            let lbl = r
+                .create_label(&CreateLabel {
+                    name: name.clone(),
+                    color: color.clone(),
+                    description: description.clone(),
+                })
+                .await?;
+            if as_json {
+                print_json(&lbl)?;
+            } else {
+                println!("created label '{}' (#{})", lbl.name, lbl.color);
+            }
+        }
+        Command::DeleteLabel { name, repo } => {
+            let r = open_repo(repo, &cli).await?;
+            r.delete_label(name).await?;
+            if as_json {
+                print_json(&serde_json::json!({ "deleted": true, "name": name }))?;
+            } else {
+                println!("deleted label '{name}'");
+            }
+        }
+        Command::Milestones { repo, state } => {
+            let r = open_repo(repo, &cli).await?;
+            let milestones = r.list_milestones(*state).await?;
+            if as_json {
+                print_json(&milestones)?;
+            } else {
+                for m in milestones {
+                    println!("#{}  [{}]  {}", m.number, m.state, m.title);
+                }
+            }
+        }
+        Command::CreateMilestone {
+            title,
+            description,
+            repo,
+        } => {
+            let r = open_repo(repo, &cli).await?;
+            let m = r
+                .create_milestone(&CreateMilestone {
+                    title: title.clone(),
+                    description: description.clone(),
+                    due_on: None,
+                })
+                .await?;
+            if as_json {
+                print_json(&m)?;
+            } else {
+                println!("created milestone #{}: {}", m.number, m.title);
+            }
+        }
         Command::Mcp { repo } => {
             mcp::serve_stdio(
                 repo.clone(),
@@ -988,5 +1258,92 @@ mod tests {
         ])
         .unwrap();
         run(cli_upload).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_workflows_labels_and_milestones_work_against_mock() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [{
+                    "id": 501,
+                    "workflow_id": 10,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "main"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/runs/501/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{
+                    "id": 9001,
+                    "run_id": 501,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "steps": []
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/actions/jobs/9001/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("test failed\n"))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/labels"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "bug", "color": "d73a4a", "description": "Broken"}
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/milestones"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"number": 1, "title": "v0.3.0", "description": "", "state": "open"}
+            ])))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        for args in [
+            vec!["workflow-runs", "https://github.com/phil65/githarbor"],
+            vec![
+                "workflow-jobs",
+                "501",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
+            vec![
+                "job-logs",
+                "9001",
+                "--repo",
+                "https://github.com/phil65/githarbor",
+            ],
+            vec!["labels", "https://github.com/phil65/githarbor"],
+            vec!["milestones", "https://github.com/phil65/githarbor"],
+        ] {
+            let mut full = vec![
+                "githarbor",
+                "--no-cli-credentials",
+                "--json",
+                "--base-url",
+                &uri,
+            ];
+            full.extend(args);
+            let cli = Cli::try_parse_from(full).unwrap();
+            run(cli).await.unwrap();
+        }
     }
 }

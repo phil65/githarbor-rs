@@ -20,7 +20,9 @@ plus a single-binary **CLI & MCP server**.
 - **Pure-Rust (`gix`) local workspace augmentation**: `open_workspace(".")` pairs a local checkout's
   branch, status, and unified diff directly with its remote forge (`current_pr`, `current_status`,
   `create_pr_from_current_branch`, `create_pr_from_local_diff`).
-- **Full repository & release workflow**: issues, PR reviews/diffs/merges, commit statuses,
+- **Full repository, CI & release workflow**: issues, PR reviews/diffs/merges, labels & milestones
+  CRUD, CI/workflow debugging loop (`list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`,
+  `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit statuses,
   repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
   cross-forge `create_pull_request_from_diff`, and a raw `request_json` escape hatch.
 
@@ -122,6 +124,9 @@ githarbor issues https://github.com/phil65/githarbor-rs --json
 githarbor search-issues "Gitly" --repo .
 githarbor search-code "resolve_token" --ext rs --repo .
 githarbor upload-asset v0.2.0 dist/app.tar.gz --repo .
+githarbor workflow-runs --status completed --limit 5
+githarbor workflow-jobs <run-id> && githarbor job-logs <job-id>
+githarbor labels && githarbor milestones
 githarbor ws-status                              # local gix status + remote info
 githarbor current-pr                             # find open PR for current branch
 githarbor mcp --repo .                           # stdio MCP server
