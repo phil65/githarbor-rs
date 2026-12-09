@@ -176,15 +176,6 @@ impl CafeProfile {
     }
 }
 
-/// `/auth/principal`: the actor behind the current credential.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct CafePrincipal {
-    pub(super) handle: String,
-    #[serde(default)]
-    pub(super) display_name: Option<String>,
-}
-
 // --- Repositories -----------------------------------------------------------
 
 /// `RepoDetail` (`GET /repos/{o}/{r}`) and `RepoCollectionPage` items (subset of fields).

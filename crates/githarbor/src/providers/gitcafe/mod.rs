@@ -209,6 +209,45 @@ fn make_http(
     Ok((http, authenticated))
 }
 
+/// Resolve the changeset author as the `cafe` CLI does: `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`
+/// first, then git config `user.name` / `user.email`. Blank values count as unset.
+fn resolve_commit_author(
+    env: impl Fn(&str) -> Option<String>,
+    git_config: impl Fn(&str) -> Option<String>,
+) -> Result<(String, String)> {
+    let pick = |var: &str, key: &str| {
+        env(var)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                git_config(key)
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+    };
+    match (
+        pick("GIT_AUTHOR_NAME", "user.name"),
+        pick("GIT_AUTHOR_EMAIL", "user.email"),
+    ) {
+        (Some(name), Some(email)) => Ok((name, email)),
+        _ => Err(Error::Validation(
+            "GitCafe file commits need an author: set GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, \
+             or git config user.name and user.email"
+                .to_string(),
+        )),
+    }
+}
+
+/// `git config --get <key>`; `None` if git is missing or the key is unset.
+fn git_config_value(key: &str) -> Option<String> {
+    std::process::Command::new("git")
+        .args(["config", "--get", key])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
 /// GitCafe (`https://git.cafe`) repository provider.
 ///
 /// Targets the unversioned GitCafe REST API (`/api`, OpenAPI 3.1, downloaded 2026-12-09) with
@@ -236,6 +275,14 @@ impl GitCafeRepository {
             poll: PollConfig::default(),
             author: OnceCell::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_commit_author(self, name: &str, email: &str) -> Self {
+        Self {
+            author: OnceCell::new_with(Some((name.to_string(), email.to_string()))),
+            ..self
+        }
     }
 
     #[cfg(test)]
@@ -483,19 +530,19 @@ impl GitCafeRepository {
         Ok(())
     }
 
-    /// Commit author for server-side changesets: the credential's principal. GitCafe requires a
-    /// name and an email; the principal exposes no email, so a `noreply` address on the forge
-    /// host is used.
+    /// Commit author for server-side changesets. GitCafe needs an explicit name and email and does
+    /// not derive them from the credential; like the `cafe` CLI, they come from
+    /// `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL`, else from `git config user.name` / `user.email`.
     async fn commit_author(&self) -> Result<&(String, String)> {
         self.author
             .get_or_try_init(|| async {
-                let principal: CafePrincipal = self.http.get_json("/auth/principal", &[]).await?;
-                let name = principal
-                    .display_name
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| principal.handle.clone());
-                let email = format!("{}@users.noreply.{}", principal.handle, self.repo_ref.host);
-                Ok((name, email))
+                tokio::task::spawn_blocking(|| {
+                    resolve_commit_author(|var| std::env::var(var).ok(), git_config_value)
+                })
+                .await
+                .map_err(|e| {
+                    Error::Validation(format!("resolving the commit author failed: {e}"))
+                })?
             })
             .await
     }

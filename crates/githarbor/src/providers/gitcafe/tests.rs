@@ -2321,12 +2321,6 @@ async fn labels_and_milestones() {
 #[tokio::test]
 async fn file_writes_commit_changesets() {
     let server = MockServer::start().await;
-    mount_get(
-        &server,
-        "/auth/principal",
-        json!({"actorId": "act_alice", "handle": "alice", "displayName": "Alice Example", "avatarUrl": null}),
-    )
-    .await;
     Mock::given(method("GET"))
         .and(path("/repos/alice/demo/commit"))
         .and(query_param("ref", "refs/heads/feat"))
@@ -2341,7 +2335,7 @@ async fn file_writes_commit_changesets() {
             "ref": "refs/heads/feat",
             "expectedOid": OID_B,
             "message": "Update notes",
-            "author": {"name": "Alice Example", "email": "alice@users.noreply.git.cafe"},
+            "author": {"name": "Alice Example", "email": "alice@example.com"},
             "edits": [{"op": "write", "path": "docs/notes.md", "content": "aGVsbG8K",
                        "encoding": "base64", "expected": {"oid": OID_C}}]
         })))
@@ -2371,7 +2365,8 @@ async fn file_writes_commit_changesets() {
     )
     .await;
 
-    let provider = cafe_provider(&server, fast_poll());
+    let provider = cafe_provider(&server, fast_poll())
+        .with_commit_author("Alice Example", "alice@example.com");
     provider
         .upsert_file(
             "docs/notes.md",
@@ -2388,11 +2383,6 @@ async fn file_writes_commit_changesets() {
         .unwrap();
 
     let requests = server.received_requests().await.unwrap();
-    let principal_calls = requests
-        .iter()
-        .filter(|r| r.url.path() == "/auth/principal")
-        .count();
-    assert_eq!(principal_calls, 1, "commit author is cached");
     let delete_req = requests
         .iter()
         .filter(|r| r.url.path() == "/repos/alice/demo/changesets/")
@@ -2407,12 +2397,6 @@ async fn file_writes_commit_changesets() {
 async fn create_pull_request_from_diff_end_to_end() {
     let server = MockServer::start().await;
     mount_get(&server, "/repos/alice/demo/", repo_json()).await;
-    mount_get(
-        &server,
-        "/auth/principal",
-        json!({"actorId": "act_alice", "handle": "alice", "displayName": null, "avatarUrl": null}),
-    )
-    .await;
     Mock::given(method("GET"))
         .and(path("/repos/alice/demo/refs"))
         .and(query_param("search", "main"))
@@ -2458,7 +2442,7 @@ async fn create_pull_request_from_diff_end_to_end() {
         .and(body_partial_json(json!({
             "ref": "refs/heads/cafe-diff",
             "expectedOid": OID_A,
-            "author": {"name": "alice", "email": "alice@users.noreply.git.cafe"},
+            "author": {"name": "alice", "email": "alice@example.com"},
             "edits": [{"op": "write", "path": "README.md", "content": "aGVsbG8gY2FmZQo=",
                        "expected": {"oid": OID_C}}]
         })))
@@ -2480,7 +2464,9 @@ async fn create_pull_request_from_diff_end_to_end() {
         .mount(&server)
         .await;
 
-    let repo = cafe_repo(&server);
+    let repo = Repository::new(Arc::new(
+        cafe_provider(&server, fast_poll()).with_commit_author("alice", "alice@example.com"),
+    ));
     let pr = repo
         .create_pull_request_from_diff(&crate::CreatePullRequestFromDiff {
             title: "Greet the cafe".into(),
@@ -2646,4 +2632,42 @@ async fn blocked_repository_admission_is_an_error() {
         Err(Error::Validation(msg)) => assert!(msg.contains("QUOTA"), "{msg}"),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[test]
+fn commit_author_prefers_env_then_git_config() {
+    use super::resolve_commit_author;
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| (*v).to_string())
+        }
+    };
+    let git = env(&[("user.name", "Git Name"), ("user.email", "git@example.com")]);
+
+    let both = resolve_commit_author(
+        env(&[
+            ("GIT_AUTHOR_NAME", "Env Name"),
+            ("GIT_AUTHOR_EMAIL", "env@example.com"),
+        ]),
+        git,
+    )
+    .unwrap();
+    assert_eq!(both, ("Env Name".into(), "env@example.com".into()));
+
+    // Blank env values fall back to git config, per field.
+    let mixed = resolve_commit_author(
+        env(&[
+            ("GIT_AUTHOR_NAME", "  "),
+            ("GIT_AUTHOR_EMAIL", "env@example.com"),
+        ]),
+        git,
+    )
+    .unwrap();
+    assert_eq!(mixed, ("Git Name".into(), "env@example.com".into()));
+
+    let err = resolve_commit_author(env(&[]), env(&[("user.name", "Only Name")])).unwrap_err();
+    assert!(err.to_string().contains("GIT_AUTHOR_EMAIL"), "{err}");
 }

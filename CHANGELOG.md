@@ -5,6 +5,15 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **GitCafe file commits use a real author**: `upsert_file` / `delete_file` (and so
+  `create_pull_request_from_diff`) take the changeset author from `GIT_AUTHOR_NAME` /
+  `GIT_AUTHOR_EMAIL`, else git config `user.name` / `user.email`, as the `cafe` CLI does. 0.8.0
+  sent an invented `<handle>@users.noreply.git.cafe` address; without an author the commit now
+  fails with a validation error instead.
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

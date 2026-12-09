@@ -158,7 +158,9 @@ the GitCafe provider when the `gitcafe` feature is enabled (it is part of `all`,
 Python / Bun bindings include it). Tokens come from `GITCAFE_TOKEN` or `CAFE_TOKEN` (default host
 only) or an explicit token; the `cafe` CLI's credential store is not read. GitCafe runs branch
 creation, file commits (server-side changesets), merges and repository creation as asynchronous
-jobs: githarbor polls them (bounded, 60 s) and returns the final result. Languages, contributors,
+jobs: githarbor polls them (bounded, 60 s) and returns the final result. File commits need an
+author, taken (like the `cafe` CLI) from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` or else git config
+`user.name` / `user.email`; without one they fail with a validation error. Languages, contributors,
 workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
 are not available in the GitCafe API and return `NotSupported`.
 
