@@ -5,7 +5,7 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.1] - 2026-12-09
 
 ### Fixed
 - **GitCafe file commits use a real author**: `upsert_file` / `delete_file` (and so
@@ -226,6 +226,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
   (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
 
+[0.8.1]: https://github.com/phil65/githarbor-rs/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/phil65/githarbor-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/phil65/githarbor-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/phil65/githarbor-rs/compare/v0.5.0...v0.6.0
