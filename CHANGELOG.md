@@ -5,6 +5,28 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Optional GitCafe provider (`feature = "gitcafe"`, included in `all`)**:
+  - Adds `ForgeKind::GitCafe`, `GitCafeRepository`, and `GitCafeOwner` for `https://git.cafe`
+    (REST `/api`, OpenAPI 3.1 downloaded `2026-12-09`, Bearer auth, cursor pagination via
+    `after` / body `next`).
+  - Repository info, owner profiles & repo listing, branches & tags, commits (client-side search),
+    compare with patches, files (`blob` / `raw`), recursive trees, repository code search, commit
+    checks, issues (state, labels, assignees, comments, reactions, search), pull requests (create,
+    update, draft, files, unified diff, general & inline comments, review threads, reviews,
+    reactions, merge), releases & asset uploads (SHA-256 reservation + byte upload), GitCafe
+    Actions runs / jobs / logs / dispatch / rerun / cancel, labels, milestones, `request_json`,
+    repository create / delete, and `create_pull_request_from_diff` via server-side changesets.
+  - Asynchronous GitCafe jobs (ref creation & deletion, changesets, merges, repository admission)
+    are polled with bounded backoff so trait methods return the final result.
+  - `git.cafe` host detection (`GITCAFE_TOKEN` / `CAFE_TOKEN` on the default host only),
+    `open_auto()` probing via `/api/auth/principal`, CLI `--forge gitcafe`, Python `ForgeKind`
+    stub literal, and CI feature-matrix coverage.
+- Shared HTTP layer: RFC 9457 `application/problem+json` error messages (`detail` / `title`),
+  IETF structured `RateLimit` / `RateLimit-Policy` headers, and `HttpClient::put_bytes`.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added

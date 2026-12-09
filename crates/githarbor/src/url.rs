@@ -62,6 +62,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         "github.com" | "www.github.com" => Some(ForgeKind::GitHub),
         "gitlab.com" | "www.gitlab.com" => Some(ForgeKind::GitLab),
         "codeberg.org" | "www.codeberg.org" | "gitea.com" => Some(ForgeKind::Gitea),
+        "git.cafe" => Some(ForgeKind::GitCafe),
         _ => None,
     };
 
@@ -113,6 +114,7 @@ fn default_api_base(
         }
         ForgeKind::GitLab => format!("{scheme}://{host_with_port}/api/v4"),
         ForgeKind::Gitea | ForgeKind::Gitly => format!("{scheme}://{host_with_port}/api/v1"),
+        ForgeKind::GitCafe => format!("{scheme}://{host_with_port}/api"),
     }
 }
 
@@ -166,7 +168,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
             let owner = clean[..clean.len() - 1].join("/");
             (owner, name)
         }
-        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly => {
+        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
             (segments[0].to_string(), segments[1])
         }
     };
@@ -216,7 +218,9 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
 
     let name = match forge {
         ForgeKind::GitLab => segments.join("/"),
-        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly => segments[0].to_string(),
+        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
+            segments[0].to_string()
+        }
     };
 
     let web_base_url = format!("{scheme}://{hwp}");
@@ -323,6 +327,53 @@ mod tests {
         let r2 = parse_repo_url("https://github.com/a/b", &mock_opts).unwrap();
         assert_eq!(r2.api_base_url, "http://127.0.0.1:9999");
         assert!(!r2.is_default_host);
+    }
+
+    #[test]
+    fn parses_gitcafe_repo_pr_issue_and_owner_urls() {
+        let opts = ClientOptions::default();
+
+        let repo = parse_repo_url("https://git.cafe/michael/spark-rs", &opts).unwrap();
+        assert_eq!(repo.forge, ForgeKind::GitCafe);
+        assert_eq!(repo.owner, "michael");
+        assert_eq!(repo.name, "spark-rs");
+        assert_eq!(repo.api_base_url, "https://git.cafe/api");
+        assert_eq!(repo.web_base_url, "https://git.cafe");
+        assert!(repo.is_default_host);
+
+        for url in [
+            "https://git.cafe/michael/spark-rs.git",
+            "git@git.cafe:michael/spark-rs.git",
+            "ssh://git@git.cafe/michael/spark-rs.git",
+            "https://git.cafe/michael/spark-rs/pull/12",
+            "https://git.cafe/michael/spark-rs/pulls/12",
+            "https://git.cafe/michael/spark-rs/issues/39",
+            "https://git.cafe/michael/spark-rs/actions/runs/actwfrun_01",
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap();
+            assert_eq!(r.forge, ForgeKind::GitCafe, "{url}");
+            assert_eq!((r.owner.as_str(), r.name.as_str()), ("michael", "spark-rs"));
+            assert_eq!(r.api_base_url, "https://git.cafe/api");
+        }
+
+        let owner = parse_owner_url("https://git.cafe/michael", &opts).unwrap();
+        assert_eq!(owner.forge, ForgeKind::GitCafe);
+        assert_eq!(owner.name, "michael");
+        assert_eq!(owner.api_base_url, "https://git.cafe/api");
+        assert!(owner.is_default_host);
+
+        // Self-hosted host with an explicit forge override uses `/api` and is never a default host.
+        let custom = parse_repo_url(
+            "https://cafe.corp.internal/team/app",
+            &ClientOptions::default().with_forge(ForgeKind::GitCafe),
+        )
+        .unwrap();
+        assert_eq!(custom.api_base_url, "https://cafe.corp.internal/api");
+        assert!(!custom.is_default_host);
+
+        assert_eq!("gitcafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
+        assert_eq!("git.cafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
+        assert_eq!(ForgeKind::GitCafe.to_string(), "gitcafe");
     }
 
     #[test]

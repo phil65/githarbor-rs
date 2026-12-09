@@ -727,5 +727,16 @@ describe("githarbor-napi", () => {
     const gtInfo = await gt.getInfo();
     expect(gtInfo.stars).toBe(55);
     await expect(gt.searchCode("main")).rejects.toThrow(/not supported/i);
+
+    // GitCafe (optional `gitcafe` feature, enabled via `all`)
+    const cafe = open("https://git.cafe/alice/demo/pull/3", {
+      baseUrl,
+      token: "cafe-bun",
+    });
+    expect(cafe.forge).toBe("gitcafe");
+    expect(cafe.owner).toBe("alice");
+    expect(cafe.name).toBe("demo");
+    expect(cafe.capabilities.languages).toBe(false);
+    await expect(cafe.getLanguages()).rejects.toThrow(/not supported/i);
   });
 });

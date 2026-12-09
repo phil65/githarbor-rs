@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 __version__: str
 
-ForgeKind = Literal["github", "gitlab", "gitea", "gitly"]
+ForgeKind = Literal["github", "gitlab", "gitea", "gitly", "gitcafe"]
 IssueState = Literal["open", "closed", "all"]
 PullRequestState = Literal["open", "closed", "all"]
 

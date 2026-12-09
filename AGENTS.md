@@ -3,7 +3,7 @@
 ## Overview
 
 `githarbor-rs` is a unified async Rust client for Git hosting forges (**GitHub**, **GitLab**,
-**Gitea / Forgejo / Codeberg**, and optional **Gitly**) with native bindings for **Python**
+**Gitea / Forgejo / Codeberg**, and optional **Gitly** and **GitCafe**) with native bindings for **Python**
 (`pyo3`, async-only) and **TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI &
 MCP server**. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the full design and milestones.
 
@@ -11,7 +11,7 @@ MCP server**. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the full design 
 
 - `crates/githarbor/` — core Rust library (`error`, `model`, `url`, `local`, `http`, `traits`,
   `repository`, `owner`, `composite`, `diff`, `workspace`, and feature-gated
-  `providers/{github,gitlab,gitea,gitly}/`).
+  `providers/{github,gitlab,gitea,gitly,gitcafe}/`).
 - `crates/githarbor-cli/` — `githarbor` CLI binary + `githarbor mcp` stdio MCP server (`rmcp`,
   in `src/mcp/`).
 - `crates/githarbor-py/` — async-only PyO3 bindings (`_githarbor_rs` + typed Python wrapper & stubs).
@@ -61,4 +61,5 @@ syncs can diff directly against upstream.
 | GitLab REST API | https://docs.gitlab.com/api/rest/ | REST v4 (`/api/v4`, checked `2026-12-06`), URL-encoded `{namespace}%2F{repo}`, `x-next-page` pagination, `/projects/{id}/*`, `/users/*`, `/groups/*` | `crates/githarbor/src/providers/gitlab/` | https://docs.gitlab.com/api/rest/ |
 | Gitea / Forgejo API | https://gitea.com/api/swagger | REST v1 (`/api/v1`), Gitea `v28.4.0` (`2026-11-15`) & Forgejo `17.0.0-126-64d5b6b+gitea-1.22.0` (`2026-12-06`), `Link` pagination, `/repos/{o}/{r}/*`, `/users/*`, `/orgs/*` | `crates/githarbor/src/providers/gitea/` | `gh api repos/go-gitea/gitea/releases/latest --jq .tag_name` & `curl -s https://codeberg.org/api/v1/version` |
 | Gitly REST API | https://github.com/gitlylabs/gitly | REST v1 (`/api/v1`, optional `gitly` feature), pinned to `gitlylabs/gitly@5caafe986aa6` (`5caafe986aa6445e9b76b422435e8945cad76742`, `2026-12-05`); Bearer auth, form-encoded POST writes | `crates/githarbor/src/providers/gitly/` | `gh api repos/gitlylabs/gitly/commits/master --jq .sha` & diff `api_v1_routes.v`, `repo/branch_routes.v`, `label_routes.v`, `repository_management_routes.v` |
+| GitCafe REST API | https://git.cafe/api/openapi/json | Unversioned REST (`/api`, OpenAPI 3.1 `info.version` `0.0.0`, optional `gitcafe` feature), spec downloaded `2026-12-09` (sha256 `802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0`); Bearer auth, cursor pagination (`after` + body `next`), async push jobs (`refs/creations`, `refs/deletions`, `changesets`), merge operations | `crates/githarbor/src/providers/gitcafe/` | re-download `https://git.cafe/api/openapi/json`, compare its sha256 and diff the `paths` / `components.schemas` used by the provider |
 | MCP | https://modelcontextprotocol.io/specification/latest | Spec `2026-07-28` via `rmcp 3.12.1` (stdio transport, tools, resources, prompts, progress notifications) | `crates/githarbor-cli/src/mcp/` | `gh api repos/modelcontextprotocol/modelcontextprotocol/releases/latest --jq .tag_name` & `crates.io` `rmcp` |

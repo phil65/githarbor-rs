@@ -1,6 +1,6 @@
 [package]
 name = "githarbor"
-description = "Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories"
+description = "Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, and GitCafe repositories"
 readme = "../../README.md"
 keywords = ["git", "github", "gitlab", "gitea", "forgejo"]
 categories = ["api-bindings", "asynchronous", "development-tools"]
@@ -17,10 +17,11 @@ github = ["dep:base64"]
 gitlab = ["dep:base64"]
 gitea = ["dep:base64"]
 gitly = []
+gitcafe = ["dep:base64", "dep:sha2"]
 diff = []
 local = ["dep:gix"]
 schema = ["dep:schemars"]
-all = ["github", "gitlab", "gitea", "gitly", "diff", "local", "schema"]
+all = ["github", "gitlab", "gitea", "gitly", "gitcafe", "diff", "local", "schema"]
 
 [dependencies]
 async-trait.workspace = true
@@ -33,6 +34,7 @@ schemars = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

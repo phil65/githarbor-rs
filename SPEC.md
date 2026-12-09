@@ -70,9 +70,11 @@ githarbor-rs/
 | `github` | GitHub & GitHub Enterprise REST v3 provider | yes |
 | `gitlab` | GitLab & self-hosted GitLab REST v4 provider | yes |
 | `gitea` | Gitea / Forgejo / Codeberg REST v1 provider | yes |
+| `gitly` | Gitly REST v1 provider | no |
+| `gitcafe` | GitCafe (`git.cafe`) REST provider | no |
 | `diff` | Unified diff parsing + `create_pull_request_from_diff` orchestration | yes |
 | `schema` | `schemars::JsonSchema` derives on public models and options | no |
-| `all` | `github`, `gitlab`, `gitea`, `diff`, `schema` | — |
+| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `diff`, `local`, `schema` | — |
 
 ### Evaluated and Left Out (v0.1)
 

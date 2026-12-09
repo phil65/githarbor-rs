@@ -91,6 +91,7 @@ pub fn resolve_token(
             ForgeKind::GitLab => &["GITLAB_TOKEN"],
             ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
             ForgeKind::Gitly => &["GITLY_TOKEN"],
+            ForgeKind::GitCafe => &["GITCAFE_TOKEN", "CAFE_TOKEN"],
         };
 
         for var in env_vars {
@@ -558,8 +559,33 @@ impl HttpClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<T> {
+        self.send_bytes(Method::POST, path_or_url, query, content_type, bytes)
+            .await
+    }
+
+    /// Execute a `PUT` request with raw binary body and explicit `Content-Type`.
+    pub async fn put_bytes<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        self.send_bytes(Method::PUT, path_or_url, query, content_type, bytes)
+            .await
+    }
+
+    /// Execute a non-retried request with a raw binary body and explicit `Content-Type`.
+    async fn send_bytes<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
         let url = self.build_url(path_or_url);
-        let mut req = self.client.request(Method::POST, &url);
+        let mut req = self.client.request(method, &url);
         req = self.apply_headers(req, None);
         req = req.header(reqwest::header::CONTENT_TYPE, content_type);
         if !query.is_empty() {
@@ -995,10 +1021,49 @@ fn parse_u64_header(headers: &HeaderMap, names: &[&str]) -> Option<u64> {
 }
 
 pub fn parse_rate_limit_headers(headers: &HeaderMap) -> Option<RateLimit> {
-    let limit = parse_u64_header(headers, &["x-ratelimit-limit", "ratelimit-limit"])?;
+    let Some(limit) = parse_u64_header(headers, &["x-ratelimit-limit", "ratelimit-limit"]) else {
+        return parse_structured_rate_limit(headers);
+    };
     let remaining = parse_u64_header(headers, &["x-ratelimit-remaining", "ratelimit-remaining"])?;
     let reset_ts = parse_u64_header(headers, &["x-ratelimit-reset", "ratelimit-reset"]);
     let reset_at = reset_ts.and_then(|ts| DateTime::from_timestamp(ts as i64, 0));
+    Some(RateLimit {
+        limit,
+        remaining,
+        reset_at,
+    })
+}
+
+/// Parse IETF structured rate-limit headers (`RateLimit: "api";r=0;t=17` plus
+/// `RateLimit-Policy: "api";q=2000;w=60`, as sent by GitCafe). Both headers are required: the
+/// policy alone carries no remaining quota.
+fn parse_structured_rate_limit(headers: &HeaderMap) -> Option<RateLimit> {
+    fn params(raw: &str) -> (Option<String>, HashMap<String, u64>) {
+        let mut parts = raw.split(';').map(str::trim);
+        let name = parts
+            .next()
+            .map(|n| n.trim_matches('"').to_string())
+            .filter(|n| !n.is_empty());
+        let values = parts
+            .filter_map(|p| p.split_once('='))
+            .filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse::<u64>().ok()?)))
+            .collect();
+        (name, values)
+    }
+    let current = headers.get("ratelimit")?.to_str().ok()?;
+    // A header may list several policies separated by commas; use the first one.
+    let (name, state) = params(current.split(',').next()?);
+    let remaining = *state.get("r")?;
+    let policies = headers.get("ratelimit-policy")?.to_str().ok()?;
+    let limit = policies.split(',').find_map(|p| {
+        let (pname, values) = params(p);
+        (name.is_none() || pname == name)
+            .then(|| values.get("q").copied())
+            .flatten()
+    })?;
+    let reset_at = state.get("t").and_then(|secs| {
+        chrono::TimeDelta::try_seconds(i64::try_from(*secs).ok()?).map(|d| Utc::now() + d)
+    });
     Some(RateLimit {
         limit,
         remaining,
@@ -1076,6 +1141,16 @@ fn extract_error_message(body: &str) -> Option<String> {
     if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
         return Some(msg.to_string());
     }
+    // RFC 9457 `application/problem+json` (GitCafe): prefer `detail`, fall back to `title`.
+    if let Some(msg) = val.get("detail").and_then(|v| v.as_str()) {
+        return Some(match val.get("code").and_then(|v| v.as_str()) {
+            Some(code) => format!("{msg} ({code})"),
+            None => msg.to_string(),
+        });
+    }
+    if let Some(msg) = val.get("title").and_then(|v| v.as_str()) {
+        return Some(msg.to_string());
+    }
     None
 }
 
@@ -1145,6 +1220,24 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
             if is_gitly_err || is_gitly_user {
                 return Ok(ForgeKind::Gitly);
             }
+        }
+    }
+
+    // 5. GitCafe (`/api/auth/principal` returns RFC 9457 problem+json typed under
+    //    `https://cafe.sh/errors/` when anonymous, or the principal when authenticated)
+    if let Ok(resp) = client
+        .get(format!("{base}/api/auth/principal"))
+        .send()
+        .await
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+    {
+        let is_cafe_problem = val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.starts_with("https://cafe.sh/errors/"));
+        let is_cafe_principal = val.get("actorId").is_some() && val.get("handle").is_some();
+        if is_cafe_problem || is_cafe_principal {
+            return Ok(ForgeKind::GitCafe);
         }
     }
 
@@ -1446,6 +1539,91 @@ mod tests {
                 .unwrap(),
             ForgeKind::Gitly
         );
+
+        let cafe_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/auth/principal"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "type": "https://cafe.sh/errors/authentication-required",
+                "title": "Authentication required",
+                "status": 401,
+                "detail": "Valid credentials are required for this operation."
+            })))
+            .mount(&cafe_server)
+            .await;
+
+        assert_eq!(
+            probe_forge(&cafe_server.uri(), &ClientOptions::default())
+                .await
+                .unwrap(),
+            ForgeKind::GitCafe
+        );
+    }
+
+    #[test]
+    fn parses_structured_ratelimit_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "ratelimit-policy",
+            HeaderValue::from_static("\"api\";q=1000;w=60"),
+        );
+        // Policy alone carries no remaining quota.
+        assert!(parse_rate_limit_headers(&headers).is_none());
+
+        headers.insert("ratelimit", HeaderValue::from_static("\"api\";r=42;t=17"));
+        let rl = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(rl.limit, 1000);
+        assert_eq!(rl.remaining, 42);
+        let reset = rl.reset_at.unwrap();
+        let delta = (reset - Utc::now()).num_seconds();
+        assert!((15..=17).contains(&delta), "{delta}");
+
+        // A mismatching policy name is ignored.
+        let mut other = HeaderMap::new();
+        other.insert("ratelimit", HeaderValue::from_static("\"api\";r=1;t=5"));
+        other.insert(
+            "ratelimit-policy",
+            HeaderValue::from_static("\"api-anon\";q=1200;w=3600"),
+        );
+        assert!(parse_rate_limit_headers(&other).is_none());
+    }
+
+    #[tokio::test]
+    async fn maps_problem_json_detail_into_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/conflict"))
+            .respond_with(
+                ResponseTemplate::new(409)
+                    .insert_header("content-type", "application/problem+json")
+                    .set_body_json(serde_json::json!({
+                        "type": "https://cafe.sh/errors/conflict",
+                        "title": "Conflict",
+                        "status": 409,
+                        "detail": "The resource changed.",
+                        "code": "VERSION_MISMATCH"
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+        let err = http
+            .get_json::<serde_json::Value>("/conflict", &[])
+            .await
+            .unwrap_err();
+        match err {
+            Error::Validation(msg) => {
+                assert_eq!(msg, "The resource changed. (VERSION_MISMATCH)");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

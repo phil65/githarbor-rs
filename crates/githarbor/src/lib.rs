@@ -1,4 +1,4 @@
-//! Unified async client for GitHub, GitLab, and Gitea/Forgejo repositories.
+//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, and GitCafe repositories.
 
 pub mod composite;
 pub mod credentials;
@@ -21,7 +21,8 @@ use std::path::Path;
     feature = "github",
     feature = "gitlab",
     feature = "gitea",
-    feature = "gitly"
+    feature = "gitly",
+    feature = "gitcafe"
 ))]
 use std::sync::Arc;
 
@@ -160,6 +161,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::GitCafe => {
+            #[cfg(feature = "gitcafe")]
+            {
+                let p = providers::gitcafe::GitCafeRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitcafe"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitcafe provider (enable `gitcafe` feature)",
+                    forge: ForgeKind::GitCafe,
+                })
+            }
+        }
     }
 }
 
@@ -222,6 +238,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "gitly provider (enable `gitly` feature)",
                     forge: ForgeKind::Gitly,
+                })
+            }
+        }
+        ForgeKind::GitCafe => {
+            #[cfg(feature = "gitcafe")]
+            {
+                let p = providers::gitcafe::GitCafeOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "gitcafe"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "gitcafe provider (enable `gitcafe` feature)",
+                    forge: ForgeKind::GitCafe,
                 })
             }
         }

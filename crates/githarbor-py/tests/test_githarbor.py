@@ -673,6 +673,15 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     with pytest.raises(githarbor_rs.NotSupportedError):
         await gt.search_code("main")
 
+    cafe = githarbor_rs.open(
+        "https://git.cafe/alice/demo/pull/3", base_url=mock_server, token="cafe-py"
+    )
+    assert cafe.forge == "gitcafe"
+    assert (cafe.owner, cafe.name) == ("alice", "demo")
+    assert cafe.capabilities.languages is False
+    with pytest.raises(githarbor_rs.NotSupportedError):
+        await cafe.get_languages()
+
 
 def test_resolve_local_remote(tmp_path: Path) -> None:
     git_dir = tmp_path / ".git"

@@ -18,6 +18,7 @@ pub enum ForgeKind {
     GitLab,
     Gitea,
     Gitly,
+    GitCafe,
 }
 
 impl fmt::Display for ForgeKind {
@@ -27,6 +28,7 @@ impl fmt::Display for ForgeKind {
             Self::GitLab => f.write_str("gitlab"),
             Self::Gitea => f.write_str("gitea"),
             Self::Gitly => f.write_str("gitly"),
+            Self::GitCafe => f.write_str("gitcafe"),
         }
     }
 }
@@ -40,6 +42,7 @@ impl FromStr for ForgeKind {
             "gitlab" | "gl" => Ok(Self::GitLab),
             "gitea" | "forgejo" | "codeberg" => Ok(Self::Gitea),
             "gitly" => Ok(Self::Gitly),
+            "gitcafe" | "git.cafe" => Ok(Self::GitCafe),
             other => Err(Error::InvalidUrl(format!("unknown forge kind: '{other}'"))),
         }
     }

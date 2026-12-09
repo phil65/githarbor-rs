@@ -1,7 +1,7 @@
 # `githarbor-rs`
 
 Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly**, with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+**Gitly** and **GitCafe** (`git.cafe`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
 (`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
@@ -11,7 +11,8 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Thin `reqwest` (`rustls`) + `serde` clients** — no heavy vendor SDKs, no Pydantic schema bloat.
   Python `import githarbor_rs` loads in **< 1 ms** (vs. ~600 ms with eager Python forge SDKs).
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
-  variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`),
+  variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
+  `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`),
   then **host-scoped CLI credentials** from `gh` (`hosts.yml`), `glab` (`config.yml`), and `tea`
   (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
@@ -49,14 +50,14 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.7" # optional features: "gitly", "local", "schema"
+  githarbor = "0.7" # optional features: "gitly", "gitcafe", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -150,6 +151,17 @@ githarbor mcp --toolset review --read-only       # scope exposed MCP tools (full
 Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of
 automatic `gh`/`glab`/`tea` config token discovery.
 
+### GitCafe (`gitcafe` feature)
+
+`https://git.cafe/<owner>/<repo>` URLs (also `.../pull/<n>`, `.../issues/<n>`, SSH remotes) open
+the GitCafe provider when the `gitcafe` feature is enabled (it is part of `all`, so the CLI and the
+Python / Bun bindings include it). Tokens come from `GITCAFE_TOKEN` or `CAFE_TOKEN` (default host
+only) or an explicit token; the `cafe` CLI's credential store is not read. GitCafe runs branch
+creation, file commits (server-side changesets), merges and repository creation as asynchronous
+jobs: githarbor polls them (bounded, 60 s) and returns the final result. Languages, contributors,
+workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
+are not available in the GitCafe API and return `NotSupported`.
+
 ## Development
 
 ```bash
@@ -158,8 +170,8 @@ mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
 
-# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender)
-mbx test -p githarbor --test live_forges -- --ignored --nocapture
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe with --features gitcafe)
+mbx test -p githarbor --all-features --test live_forges -- --ignored --nocapture
 
 # Python bindings
 cd crates/githarbor-py && uv sync && uv run pytest -q

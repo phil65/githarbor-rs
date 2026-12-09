@@ -215,3 +215,145 @@ async fn live_blender_forgejo_auto() {
     let info = repo.get_info().await.unwrap();
     assert_eq!(info.name, "blender");
 }
+
+/// Anonymous read-only smoke test against a public GitCafe repository. The explicit `base_url`
+/// marks the host as non-default, so `GITCAFE_TOKEN` / `CAFE_TOKEN` are never sent.
+#[cfg(feature = "gitcafe")]
+#[tokio::test]
+#[ignore = "hits live GitCafe API (anonymous)"]
+async fn live_gitcafe_public_repo() {
+    use githarbor::{
+        ListPullRequestsOpts, ListWorkflowRunsOpts, PullRequestStateFilter, open_owner,
+    };
+
+    let opts = ClientOptions::default()
+        .with_forge(ForgeKind::GitCafe)
+        .with_base_url("https://git.cafe/api")
+        .with_cli_credentials(false);
+    let repo = open("https://git.cafe/michael/spark-rs", opts.clone()).unwrap();
+    assert_eq!(repo.forge(), ForgeKind::GitCafe);
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.full_name, "michael/spark-rs");
+    assert!(!info.default_branch.is_empty());
+    assert_eq!(repo.get_owner_user().await.unwrap().username, "michael");
+
+    let branches = repo.list_branches().await.unwrap();
+    assert!(branches.iter().any(|b| b.default));
+    let default = repo.get_branch(&info.default_branch).await.unwrap();
+    assert_eq!(default.sha.len(), 40);
+    repo.list_tags().await.unwrap();
+
+    let commits = repo
+        .list_commits(&ListCommitsOpts {
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 3);
+    let commit = repo.get_commit(&commits[0].sha).await.unwrap();
+    assert_eq!(commit.sha, commits[0].sha);
+
+    let tree = repo
+        .list_tree("", Some(&info.default_branch), false)
+        .await
+        .unwrap();
+    let file = tree
+        .iter()
+        .find(|e| e.kind == githarbor::FileKind::File)
+        .unwrap();
+    let content = repo.get_file(&file.path, None).await.unwrap();
+    assert!(content.sha.is_some());
+
+    let hits = repo
+        .search_code(
+            "fn main",
+            &SearchCodeOpts {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+
+    let issues = repo
+        .list_issues(&ListIssuesOpts {
+            state: githarbor::IssueStateFilter::All,
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!issues.is_empty());
+    let issue = repo.get_issue(issues[0].number).await.unwrap();
+    repo.list_issue_comments(issue.number).await.unwrap();
+    repo.list_issue_reactions(issue.number).await.unwrap();
+    repo.search_issues("tray", &SearchIssuesOpts::default())
+        .await
+        .unwrap();
+
+    let prs = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::All,
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!prs.is_empty());
+    let pr = repo.get_pull_request(prs[0].number).await.unwrap();
+    // GitCafe answers `/pulls/{n}/changes` of merged pull requests with 404 `source-not-found`
+    // (observed 2026-12-09); only open pull requests are required to list their files.
+    match repo.list_pr_files(pr.number).await {
+        Ok(files) => {
+            assert!(!files.is_empty());
+            let diff = repo.get_pr_diff(pr.number).await.unwrap();
+            assert!(diff.starts_with("diff --git "));
+        }
+        Err(Error::NotFound(_)) if pr.state == githarbor::PullRequestState::Merged => {}
+        Err(e) => panic!("list_pr_files failed: {e}"),
+    }
+    repo.list_pr_comments(pr.number).await.unwrap();
+    repo.list_pr_review_threads(pr.number).await.unwrap();
+    repo.list_pr_reactions(pr.number).await.unwrap();
+
+    let status = repo.get_commit_status(&info.default_branch).await.unwrap();
+    assert_eq!(status.sha, default.sha);
+
+    let runs = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    if let Some(run) = runs.first() {
+        repo.get_workflow_run(&run.id).await.unwrap();
+        let jobs = repo.list_workflow_jobs(&run.id).await.unwrap();
+        // Skipped jobs have no log (404); only jobs that ran must return one.
+        if let Some(job) = jobs
+            .iter()
+            .find(|j| j.conclusion.as_deref() != Some("skipped"))
+        {
+            repo.get_job_logs(&job.id).await.unwrap();
+        }
+    }
+
+    repo.list_labels().await.unwrap();
+    repo.list_milestones(githarbor::IssueStateFilter::All)
+        .await
+        .unwrap();
+    repo.list_releases(&ListReleasesOpts::default())
+        .await
+        .unwrap();
+
+    let owner = open_owner("https://git.cafe/michael", opts).unwrap();
+    assert_eq!(owner.get_user().await.unwrap().username, "michael");
+    let repos = owner
+        .list_repositories(&githarbor::ListOwnerReposOpts { limit: Some(5) })
+        .await
+        .unwrap();
+    assert!(repos.iter().any(|r| r.name == "spark-rs"));
+}

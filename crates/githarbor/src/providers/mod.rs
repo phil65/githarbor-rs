@@ -1,3 +1,5 @@
+#[cfg(feature = "gitcafe")]
+pub mod gitcafe;
 #[cfg(feature = "gitea")]
 pub mod gitea;
 #[cfg(feature = "github")]
