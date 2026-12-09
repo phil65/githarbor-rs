@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
-githarbor = { version = "0.7.0", path = "../githarbor", features = ["all"] }
+githarbor = { version = "0.8.0", path = "../githarbor", features = ["all"] }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
