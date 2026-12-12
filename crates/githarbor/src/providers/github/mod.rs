@@ -62,6 +62,44 @@ impl GitHubRepository {
         Self { http, repo_ref }
     }
 
+    /// Map the `errors` of a GraphQL answer, which GitHub sends with HTTP 200, onto [`Error`].
+    fn check_graphql_errors(&self, operation: &str, resp: &serde_json::Value) -> Result<()> {
+        let Some(errors) = resp
+            .get("errors")
+            .and_then(|e| e.as_array())
+            .filter(|e| !e.is_empty())
+        else {
+            return Ok(());
+        };
+        let has_type = |wanted: &str| {
+            errors
+                .iter()
+                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some(wanted))
+        };
+        let message = errors
+            .iter()
+            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(
+            if has_type("RATE_LIMITED") || message.to_ascii_lowercase().contains("rate limit") {
+                Error::RateLimited {
+                    reset_at: self.http.last_rate_limit().and_then(|r| r.reset_at),
+                    message,
+                }
+            } else if has_type("NOT_FOUND") {
+                Error::NotFound(message)
+            } else if has_type("FORBIDDEN") {
+                Error::Auth(message)
+            } else {
+                Error::Decode {
+                    context: format!("github graphql {operation}"),
+                    message,
+                }
+            },
+        )
+    }
+
     fn repo_path(&self, suffix: &str) -> String {
         format!(
             "/repos/{}/{}{suffix}",
@@ -188,9 +226,18 @@ impl ForgeRepository for GitHubRepository {
 
         let encoded = encode_segment(git_ref);
         let status_path = self.repo_path(&format!("/commits/{encoded}/status"));
-        let raw: GhCombinedStatus = self.http.get_json(&status_path, &[]).await?;
-        let mut checks: Vec<StatusCheck> = raw
-            .statuses
+        let per_page = [("per_page", "100".to_string())];
+        let mut sha = String::new();
+        let mut combined_state = String::new();
+        let statuses = self
+            .http
+            .paginate_link_envelope(&status_path, &per_page, None, |page: GhCombinedStatus| {
+                sha = page.sha;
+                combined_state = page.state;
+                page.statuses
+            })
+            .await?;
+        let mut checks: Vec<StatusCheck> = statuses
             .into_iter()
             .map(|s| StatusCheck {
                 context: s.context,
@@ -205,10 +252,15 @@ impl ForgeRepository for GitHubRepository {
         let check_runs_path = self.repo_path(&format!("/commits/{encoded}/check-runs"));
         let check_runs: Vec<GhCheckRun> = match self
             .http
-            .get_json::<GhCheckRunsResp>(&check_runs_path, &[("per_page", "100".to_string())])
+            .paginate_link_envelope(
+                &check_runs_path,
+                &per_page,
+                None,
+                |page: GhCheckRunsResp| page.check_runs,
+            )
             .await
         {
-            Ok(resp) => resp.check_runs,
+            Ok(runs) => runs,
             Err(Error::NotFound(_)) => Vec::new(),
             Err(err) => return Err(err),
         };
@@ -219,7 +271,9 @@ impl ForgeRepository for GitHubRepository {
             } else {
                 match cr.conclusion.as_deref() {
                     Some("success" | "neutral" | "skipped") => CommitStatusState::Success,
-                    Some("failure" | "timed_out" | "action_required") => CommitStatusState::Failure,
+                    Some("failure" | "timed_out" | "action_required" | "startup_failure") => {
+                        CommitStatusState::Failure
+                    }
                     Some("cancelled" | "canceled" | "stale") => CommitStatusState::Error,
                     _ => CommitStatusState::Unknown,
                 }
@@ -235,24 +289,20 @@ impl ForgeRepository for GitHubRepository {
         }
 
         let state = if checks.is_empty() {
-            CommitStatusState::parse_loose(&raw.state)
+            CommitStatusState::parse_loose(&combined_state)
         } else if checks.iter().any(|c| c.state == CommitStatusState::Error) {
             CommitStatusState::Error
         } else if checks.iter().any(|c| c.state == CommitStatusState::Failure) {
             CommitStatusState::Failure
         } else if checks.iter().any(|c| c.state == CommitStatusState::Pending) {
             CommitStatusState::Pending
-        } else if checks.iter().any(|c| c.state == CommitStatusState::Success) {
+        } else if checks.iter().all(|c| c.state == CommitStatusState::Success) {
             CommitStatusState::Success
         } else {
             CommitStatusState::Unknown
         };
 
-        Ok(CommitStatus {
-            sha: raw.sha,
-            state,
-            checks,
-        })
+        Ok(CommitStatus { sha, state, checks })
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
@@ -974,30 +1024,17 @@ impl ForgeRepository for GitHubRepository {
             commit_message: Option<&'a str>,
         }
         #[derive(Deserialize)]
-        struct PrHeadRepo {
-            full_name: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct PrHead {
-            #[serde(rename = "ref")]
-            git_ref: String,
-            repo: Option<PrHeadRepo>,
-        }
-        #[derive(Deserialize)]
-        struct PrHeadOnly {
-            head: PrHead,
+        struct PrBranches {
+            head: GhPrBranch,
+            base: GhPrBranch,
         }
 
         let head_branch_to_delete = if req.delete_branch {
             let pr_path = self.repo_path(&format!("/pulls/{number}"));
-            let pr: PrHeadOnly = self.http.get_json(&pr_path, &[]).await?;
-            let expected_full = format!("{}/{}", self.repo_ref.owner, self.repo_ref.name);
-            let same_repo = pr
-                .head
-                .repo
-                .and_then(|r| r.full_name)
-                .is_none_or(|f| f.eq_ignore_ascii_case(&expected_full));
-            same_repo.then_some(pr.head.git_ref)
+            let pr: PrBranches = self.http.get_json(&pr_path, &[]).await?;
+            // Delete only a branch known to live here: a deleted fork reports no head repository,
+            // and its branch name can match an unrelated branch of this one.
+            (is_from_fork(&pr.head, &pr.base) == Some(false)).then_some(pr.head.git_ref)
         } else {
             None
         };
@@ -1776,27 +1813,7 @@ impl ForgeRepository for GitHubRepository {
                 }
             });
             let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-            if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
-                && !errors.is_empty()
-            {
-                let is_not_found = errors.iter().any(|e| {
-                    e.get("type")
-                        .and_then(|t| t.as_str())
-                        .is_some_and(|t| t == "NOT_FOUND")
-                });
-                let msg = errors
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                if is_not_found {
-                    return Err(Error::NotFound(msg));
-                }
-                return Err(Error::Decode {
-                    context: "github graphql reviewThreads".to_string(),
-                    message: msg,
-                });
-            }
+            self.check_graphql_errors("reviewThreads", &resp)?;
             if resp
                 .pointer("/data/repository/pullRequest")
                 .is_some_and(serde_json::Value::is_null)
@@ -1965,19 +1982,7 @@ impl ForgeRepository for GitHubRepository {
             "variables": { "threadId": trimmed, "body": body }
         });
         let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
-            && !errors.is_empty()
-        {
-            let msg = errors
-                .iter()
-                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(Error::Decode {
-                context: "github graphql addPullRequestReviewThreadReply".to_string(),
-                message: msg,
-            });
-        }
+        self.check_graphql_errors("addPullRequestReviewThreadReply", &resp)?;
         let c = resp
             .pointer("/data/addPullRequestReviewThreadReply/comment")
             .ok_or_else(|| Error::Decode {
@@ -2063,19 +2068,7 @@ impl ForgeRepository for GitHubRepository {
             "variables": { "threadId": thread_id }
         });
         let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
-            && !errors.is_empty()
-        {
-            let msg = errors
-                .iter()
-                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(Error::Decode {
-                context: "github graphql resolveReviewThread".to_string(),
-                message: msg,
-            });
-        }
+        self.check_graphql_errors("resolveReviewThread", &resp)?;
         Ok(())
     }
 

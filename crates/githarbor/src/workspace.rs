@@ -388,10 +388,21 @@ impl Workspace {
             .list_pull_requests(&ListPullRequestsOpts {
                 state: PullRequestStateFilter::Open,
                 head_branch: Some(branch.clone()),
-                limit: Some(1),
+                limit: None,
             })
             .await?;
-        Ok(prs.into_iter().find(|pr| pr.source_branch == branch))
+        // GitLab and Gitea also list pull requests from forks whose branch has the same name. One of
+        // those is ours only if it is checked out here.
+        let head_sha = self.head_sha()?;
+        let (forks, own): (Vec<_>, Vec<_>) = prs
+            .into_iter()
+            .filter(|pr| pr.source_branch == branch)
+            .partition(|pr| pr.from_fork == Some(true));
+        Ok(own.into_iter().next().or_else(|| {
+            forks
+                .into_iter()
+                .find(|pr| pr.head_sha.is_some() && pr.head_sha == head_sha)
+        }))
     }
 
     /// Fetch the remote CI / commit status checks for the local `HEAD` commit.
@@ -721,6 +732,50 @@ mod tests {
         let diff_with_untracked = ws.local_diff(None, true).unwrap();
         assert!(diff_with_untracked.contains("+++ b/extra.txt"));
         assert!(diff_with_untracked.contains("+new-file"));
+    }
+
+    #[cfg(feature = "gitea")]
+    #[tokio::test]
+    async fn current_pr_skips_forks_with_the_same_branch_name() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        let pr = |number: u64, sha: &str, repo: &str| {
+            serde_json::json!({
+                "number": number,
+                "title": "PR",
+                "state": "open",
+                "head": {"ref": "main", "sha": sha, "repo": {"full_name": repo}},
+                "base": {"ref": "dev", "repo": {"full_name": "o/r"}}
+            })
+        };
+        let head = {
+            let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+            ws.head_sha().unwrap().unwrap()
+        };
+        for (listed, expected) in [
+            (vec![pr(1, "other", "fork/r")], None),
+            (vec![pr(1, "other", "fork/r"), pr(2, "any", "o/r")], Some(2)),
+            // The fork's branch itself is checked out here.
+            (vec![pr(1, &head, "fork/r")], Some(1)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/pulls"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(listed))
+                .mount(&server)
+                .await;
+            let ws = open_workspace(
+                dir.path(),
+                None,
+                ClientOptions::default()
+                    .with_forge(crate::ForgeKind::Gitea)
+                    .with_base_url(server.uri())
+                    .with_token("tok"),
+            )
+            .unwrap();
+            let found = ws.current_pr().await.unwrap().map(|pr| pr.number);
+            assert_eq!(found, expected);
+        }
     }
 
     #[cfg(all(feature = "github", feature = "diff"))]

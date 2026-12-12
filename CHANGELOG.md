@@ -5,6 +5,28 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **`PullRequest.head_sha`, `head_repo`, and `from_fork`** on every forge and in the Python and
+  TypeScript bindings. Each is `None` when the forge does not report it.
+
+### Fixed
+- **Failing CI could be reported as green**: `get_commit_status` read only the first page of
+  statuses and check runs on GitHub, and the first page of statuses on Gitea / Forgejo. All pages
+  count now. On GitHub, `startup_failure` is a failure and an unknown conclusion no longer passes.
+- **`pr_context` showed the wrong CI for pull requests from forks**: the fork's branch name was
+  looked up in the base repository. The checks now come from the pull request's head commit.
+- **`merge_pull_request` with `delete_branch` could delete an unrelated branch on GitHub** when the
+  pull request's fork had been deleted and the repository had a branch of the same name.
+- **`gh` logins kept in the system keyring were ignored**, so requests silently went out
+  unauthenticated. `gh auth token` is now asked for a host `gh` is logged in to (up to 5 s, reused
+  for 5 minutes, never with environment tokens).
+- **`current_pr` could return someone else's pull request** on GitLab and Gitea / Forgejo, when a
+  fork's branch has the same name as the local one.
+- GitHub GraphQL errors (review threads) map to `RateLimited`, `NotFound`, and `Auth` instead of a
+  decode error.
+
 ## [0.9.0] - 2026-12-13
 
 ### Added

@@ -35,7 +35,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                 "content": "aGVsbG8=",
             }
             self._send_json(200, payload)
-        elif self.path == "/repos/phil65/githarbor/commits/main/status":
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/commits/main/status":
             payload = {
                 "sha": "deadbeef",
                 "state": "success",

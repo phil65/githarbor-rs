@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -196,6 +196,7 @@ impl ForgeRepository for GiteaRepository {
             sha: String,
             state: String,
             statuses: Option<Vec<GtStatusEntry>>,
+            total_count: Option<usize>,
         }
         #[derive(Deserialize)]
         struct GtStatusEntry {
@@ -206,25 +207,55 @@ impl ForgeRepository for GiteaRepository {
             created_at: Option<DateTime<Utc>>,
             updated_at: Option<DateTime<Utc>>,
         }
+        // The server computes `state` from the statuses of the requested page only, so later pages
+        // have to be read and counted here.
+        const PAGE_SIZE: usize = 50;
         let path = self.repo_path(&format!("/commits/{}/status", encode_segment(git_ref)));
-        let raw: GtCombinedStatus = self.http.get_json(&path, &[]).await?;
-        Ok(CommitStatus {
-            sha: raw.sha,
-            state: CommitStatusState::parse_loose(&raw.state),
-            checks: raw
-                .statuses
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| StatusCheck {
-                    context: s.context,
-                    state: CommitStatusState::parse_loose(&s.status),
-                    description: s.description,
-                    target_url: s.target_url,
-                    created_at: s.created_at,
-                    updated_at: s.updated_at,
-                })
-                .collect(),
-        })
+        let mut sha = String::new();
+        let mut states = Vec::new();
+        let mut checks: Vec<StatusCheck> = Vec::new();
+        let mut seen = HashSet::new();
+        for page in 1usize.. {
+            let query = [("page", page.to_string()), ("limit", PAGE_SIZE.to_string())];
+            let raw: GtCombinedStatus = self.http.get_json(&path, &query).await?;
+            if page == 1 {
+                sha = raw.sha;
+            }
+            let entries = raw.statuses.unwrap_or_default();
+            let page_len = entries.len();
+            let before = checks.len();
+            for s in entries {
+                // One status per context: a repeated one means the server ignored `page`.
+                if seen.insert(s.context.clone()) {
+                    checks.push(StatusCheck {
+                        context: s.context,
+                        state: CommitStatusState::parse_loose(&s.status),
+                        description: s.description,
+                        target_url: s.target_url,
+                        created_at: s.created_at,
+                        updated_at: s.updated_at,
+                    });
+                }
+            }
+            if page == 1 || checks.len() > before {
+                states.push(CommitStatusState::parse_loose(&raw.state));
+            }
+            let more =
+                page_len >= PAGE_SIZE || raw.total_count.is_some_and(|total| total > checks.len());
+            if checks.len() == before || !more {
+                break;
+            }
+        }
+        let state = [
+            CommitStatusState::Error,
+            CommitStatusState::Failure,
+            CommitStatusState::Pending,
+            CommitStatusState::Unknown,
+        ]
+        .into_iter()
+        .find(|s| states.contains(s))
+        .unwrap_or(CommitStatusState::Success);
+        Ok(CommitStatus { sha, state, checks })
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {

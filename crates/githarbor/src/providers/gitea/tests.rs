@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -867,4 +867,38 @@ async fn gitea_owner_list_repository_summaries_dirty_gate() {
         .find(|s| s.info.name == "clean-repo")
         .unwrap();
     assert!(clean.unchanged);
+}
+
+async fn gitea_commit_status_counts_every_page() {
+    let server = MockServer::start().await;
+    let statuses = |range: std::ops::Range<usize>, status: &str| -> Vec<serde_json::Value> {
+        range
+            .map(|i| serde_json::json!({"context": format!("ci/{i}"), "status": status}))
+            .collect()
+    };
+    // Each answer's `state` covers its own page only.
+    for (page, state, entries) in [
+        ("1", "success", statuses(0..50, "success")),
+        ("2", "failure", statuses(50..53, "failure")),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/repos/forgejo/forgejo/commits/abc/status"))
+            .and(query_param("page", page))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "abc", "state": state, "statuses": entries, "total_count": entries.len()
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let repo = open_url(
+        "https://codeberg.org/forgejo/forgejo",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    let status = repo.get_commit_status("abc").await.unwrap();
+    assert_eq!(status.checks.len(), 53);
+    assert_eq!(status.state, CommitStatusState::Failure);
 }

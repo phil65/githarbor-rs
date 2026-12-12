@@ -13,7 +13,7 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
   variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
   `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`),
-  then **host-scoped CLI credentials** from `gh` (`hosts.yml`), `glab` (`config.yml`), and `tea`
+  then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), and `tea`
   (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
   subgroups `org/team/repo`), Codeberg, and self-hosted Gitea/Forgejo—with `open_auto()` probing

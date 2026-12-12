@@ -163,7 +163,7 @@ All models derive `Debug, Clone, Serialize, Deserialize` (and `schemars::JsonSch
 - **`Issue`**: `number`, `title`, `body`, `state` (`Open | Closed`), `author`, `assignees`,
   `labels`, `milestone`, `comments_count`, `created_at`, `updated_at`, `closed_at`, `url`.
 - **`PullRequest`**: `number`, `title`, `body`, `state` (`Open | Closed | Merged`), `draft`,
-  `source_branch`, `target_branch`, `author`, `assignees`, `labels`, `merged_by`, `mergeable`,
+  `source_branch`, `target_branch`, `head_sha`, `head_repo`, `from_fork`, `author`, `assignees`, `labels`, `merged_by`, `mergeable`,
   `commits_count`, `review_comments_count`, `additions`, `deletions`, `changed_files`,
   `created_at`, `updated_at`, `merged_at`, `closed_at`, `url`.
 - **`Release`**: `tag_name`, `name`, `body`, `draft`, `prerelease`, `target_commitish`, `author`,

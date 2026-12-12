@@ -321,13 +321,18 @@ impl Repository {
     /// entries in [`PrContext::warnings`] instead of aborting the call.
     pub async fn pr_context(&self, number: u64, opts: &PrContextOpts) -> Result<PrContext> {
         let pr = self.get_pull_request(number).await?;
-        let status_ref = pr.source_branch.clone();
+        // A fork's branch name means nothing in this repository (or names another branch of it), so
+        // the head commit identifies the checks; the name is only a fallback for our own branches.
+        let status_ref = match pr.head_sha.as_deref().filter(|sha| !sha.is_empty()) {
+            Some(sha) => Some(sha.to_string()),
+            None if pr.from_fork == Some(true) || pr.source_branch.is_empty() => None,
+            None => Some(pr.source_branch.clone()),
+        };
 
         let status_fut = async {
-            if status_ref.is_empty() {
-                Ok(None)
-            } else {
-                self.get_commit_status(&status_ref).await.map(Some)
+            match status_ref.as_deref() {
+                Some(git_ref) => self.get_commit_status(git_ref).await.map(Some),
+                None => Ok(None),
             }
         };
         let files_fut = self.list_pr_files(number);
@@ -346,6 +351,10 @@ impl Repository {
         let mut warnings = Vec::new();
 
         let status = match status_res {
+            Ok(None) => {
+                warnings.push("commit status unavailable: the forge reports no head commit".into());
+                None
+            }
             Ok(s) => s,
             Err(e) => {
                 warnings.push(format!("commit status unavailable: {e}"));
@@ -879,6 +888,84 @@ mod tests {
         // Second failing job had 404 logs -> degraded cleanly into warnings
         assert!(triage.failed_jobs[1].log_tail.is_none());
         assert_eq!(triage.warnings.len(), 1);
+    }
+
+    /// Open a mocked pull request 7 with the given `head` and return its context.
+    #[cfg(feature = "github")]
+    async fn context_of_pr_with_head(head: serde_json::Value) -> PrContext {
+        use crate::{ClientOptions, open};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": 7,
+                "title": "From a fork",
+                "state": "open",
+                "head": head,
+                "base": { "ref": "main", "repo": { "full_name": "o/r" } }
+            })))
+            .mount(&server)
+            .await;
+        // `main` of the base repository is green, the pull request's own head is not.
+        for (git_ref, conclusion) in [("main", "success"), ("forksha", "failure")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/commits/{git_ref}/status")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "sha": git_ref, "state": "pending", "statuses": []
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/commits/{git_ref}/check-runs")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "check_runs": [
+                        { "name": "ci", "status": "completed", "conclusion": conclusion }
+                    ]
+                })))
+                .mount(&server)
+                .await;
+        }
+        let repo = open(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t"),
+        )
+        .unwrap();
+        repo.pr_context(
+            7,
+            &PrContextOpts {
+                include_diff: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn pr_context_reads_the_checks_of_a_forks_head_commit() {
+        let fork = serde_json::json!({ "full_name": "someone/r" });
+        let ctx = context_of_pr_with_head(
+            serde_json::json!({ "ref": "main", "sha": "forksha", "repo": fork }),
+        )
+        .await;
+        let status = ctx.status.unwrap();
+        assert_eq!(status.sha, "forksha");
+        assert_eq!(status.state, CommitStatusState::Failure);
+
+        // Without a head commit, the base repository's `main` must not stand in for the fork's.
+        let ctx = context_of_pr_with_head(serde_json::json!({ "ref": "main", "repo": fork })).await;
+        assert!(ctx.status.is_none());
+        assert!(
+            ctx.warnings
+                .iter()
+                .any(|w| w.contains("reports no head commit"))
+        );
     }
 
     #[cfg(all(feature = "github", feature = "local"))]

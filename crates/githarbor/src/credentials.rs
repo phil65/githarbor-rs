@@ -3,6 +3,7 @@
 //! Reads standard CLI configuration files strictly keyed by hostname so tokens are
 //! never leaked across hosts:
 //! - GitHub CLI (`gh`): `$GH_CONFIG_DIR/hosts.yml` or `$XDG_CONFIG_HOME/gh/hosts.yml` or `~/.config/gh/hosts.yml`
+//!   (a login kept in the system keyring has no token there; `gh auth token` is asked for it)
 //! - GitLab CLI (`glab`): `$GLAB_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/glab-cli/config.yml` or `~/.config/glab-cli/config.yml`
 //! - Gitea/Forgejo CLI (`tea`): `$TEA_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/tea/config.yml` or `~/.config/tea/config.yml`
 
@@ -10,14 +11,26 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use secrecy::SecretString;
 use url::Url;
 
 use crate::model::ForgeKind;
 
+/// How long `gh` may take to hand over a token before it is given up on.
+const GH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a token from `gh` is reused before `gh` is asked again.
+const GH_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a refusal from `gh` is remembered.
+const GH_MISSING_TTL: Duration = Duration::from_secs(10);
+
 /// Discover an API token for `(forge, host)` from the corresponding CLI tool's local
 /// configuration file (`gh`, `glab`, or `tea`), strictly matching `host`.
+///
+/// For a `gh` login on `host` whose token is in the system keyring, `gh auth token` is run.
 pub fn discover_cli_token(forge: ForgeKind, host: &str) -> Option<SecretString> {
     let target_host = normalize_host(host);
     if target_host.is_empty() {
@@ -25,13 +38,100 @@ pub fn discover_cli_token(forge: ForgeKind, host: &str) -> Option<SecretString> 
     }
 
     for path in candidate_config_paths(forge) {
-        if let Ok(content) = std::fs::read_to_string(&path)
-            && let Some(token) = parse_cli_config(forge, &content, &target_host)
-        {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(token) = parse_cli_config(forge, &content, &target_host) {
             return Some(SecretString::from(token));
+        }
+        if forge == ForgeKind::GitHub && gh_knows_host(&content, &target_host) {
+            return cached_gh_token(&target_host);
         }
     }
     None
+}
+
+/// Whether `gh` has a login for `host`, wherever it keeps the token.
+fn gh_knows_host(hosts_yml: &str, host: &str) -> bool {
+    hosts_yml
+        .lines()
+        .filter_map(preprocess_yaml_line)
+        .filter(|(indent, _)| *indent == 0)
+        .filter_map(|(_, line)| split_yaml_kv(line))
+        .any(|(key, _)| host_from_url_or_host(&key).as_deref() == Some(host))
+}
+
+/// [`gh_auth_token`] behind a short-lived cache, since clients are often opened per call.
+fn cached_gh_token(host: &str) -> Option<SecretString> {
+    type Answers = HashMap<String, (Instant, Option<SecretString>)>;
+    static CACHE: Mutex<Option<Answers>> = Mutex::new(None);
+
+    // Held while `gh` runs, so clients opened together ask it once.
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = guard.get_or_insert_default();
+    if let Some((read_at, token)) = cache.get(host) {
+        let ttl = if token.is_some() {
+            GH_TOKEN_TTL
+        } else {
+            GH_MISSING_TTL
+        };
+        if read_at.elapsed() < ttl {
+            return token.clone();
+        }
+    }
+    let token = gh_auth_token(Command::new("gh"), host, GH_TIMEOUT);
+    cache.insert(host.to_string(), (Instant::now(), token.clone()));
+    token
+}
+
+/// Ask `gh` for the token of its active login on `host`.
+fn gh_auth_token(mut gh: Command, host: &str, timeout: Duration) -> Option<SecretString> {
+    gh.args(["auth", "token", "--hostname", host])
+        // `gh` prefers these over its own login, and answers any host but github.com with the
+        // enterprise ones. Environment tokens are `resolve_token`'s business.
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .env_remove("GH_DEBUG")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        gh.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = gh.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    // A locked keyring can block on a dialog nobody sees. A token fits the pipe buffer, so the
+    // output can wait until the process has ended.
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) | Err(_) => {
+                tracing::debug!(host, "`gh auth token` did not answer in time");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8(output.stdout).ok()?;
+    let token = token.trim();
+    (!token.is_empty()).then(|| SecretString::from(token.to_string()))
 }
 
 /// Parse a CLI config file's contents for a token matching `(forge, host)`.
@@ -661,5 +761,45 @@ preferences:
         let tok = discover_cli_token_from_file(ForgeKind::GitHub, "github.com", &file).unwrap();
         assert_eq!(tok.expose_secret(), "gho_disk_token");
         assert!(discover_cli_token_from_file(ForgeKind::GitHub, "127.0.0.1", &file).is_none());
+    }
+
+    #[test]
+    fn recognizes_gh_logins_without_a_token_in_the_file() {
+        let yaml =
+            "github.com:\n    git_protocol: https\n    users:\n        alice:\n    user: alice\n";
+        assert!(parse_cli_config(ForgeKind::GitHub, yaml, "github.com").is_none());
+        assert!(gh_knows_host(yaml, "github.com"));
+        assert!(!gh_knows_host(yaml, "alice"));
+        assert!(!gh_knows_host(yaml, "ghe.corp.internal"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_gh_for_a_keyring_token_without_environment_tokens() {
+        // A stand-in for `gh` that answers like it: environment tokens first, then the login.
+        let fake = |script: &str| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", script, "gh"]);
+            sh.env("GH_TOKEN", "env_token");
+            sh.env("GH_ENTERPRISE_TOKEN", "env_enterprise_token");
+            sh
+        };
+        let timeout = Duration::from_secs(5);
+        let answer = r#"echo "${GH_TOKEN:-${GH_ENTERPRISE_TOKEN:-keyring_for_$4}}""#;
+        let token = gh_auth_token(fake(answer), "github.com", timeout).unwrap();
+        assert_eq!(token.expose_secret(), "keyring_for_github.com");
+
+        assert!(gh_auth_token(fake("echo partial; exit 1"), "github.com", timeout).is_none());
+        assert!(gh_auth_token(fake("true"), "github.com", timeout).is_none());
+        assert!(gh_auth_token(Command::new("/nonexistent/gh"), "github.com", timeout).is_none());
+
+        let started = Instant::now();
+        let hung = gh_auth_token(
+            fake("exec sleep 30"),
+            "github.com",
+            Duration::from_millis(50),
+        );
+        assert!(hung.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

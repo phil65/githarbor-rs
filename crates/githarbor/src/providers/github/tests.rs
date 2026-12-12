@@ -1295,3 +1295,214 @@ async fn github_owner_list_repository_summaries_graphql() {
     assert_eq!(s.open_issue_count, 1);
     assert_eq!(s.languages, vec!["Python", "Rust"]);
 }
+
+async fn github_commit_status_counts_every_page() {
+    let server = MockServer::start().await;
+    let status_path = "/repos/phil65/githarbor/commits/abc/status";
+    let runs_path = "/repos/phil65/githarbor/commits/abc/check-runs";
+    let next = |p: &str| format!("<{}{p}?per_page=100&page=2>; rel=\"next\"", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path(status_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next(status_path).as_str())
+                .set_body_json(serde_json::json!({
+                    "sha": "abc", "state": "success",
+                    "statuses": [{"context": "cla", "state": "success"}]
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(status_path))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "abc", "state": "success",
+            "statuses": [{"context": "deploy", "state": "success"}]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(runs_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next(runs_path).as_str())
+                .set_body_json(serde_json::json!({
+                    "check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]
+                })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(runs_path))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "check_runs": [{"name": "test", "status": "completed", "conclusion": "failure"}]
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    let status = repo.get_commit_status("abc").await.unwrap();
+    assert_eq!(status.sha, "abc");
+    let names: Vec<_> = status.checks.iter().map(|c| c.context.as_str()).collect();
+    assert_eq!(names, ["cla", "deploy", "lint", "test"]);
+    assert_eq!(status.state, CommitStatusState::Failure);
+}
+
+#[tokio::test]
+async fn github_unknown_check_conclusions_are_not_green() {
+    for (conclusion, expected) in [
+        ("startup_failure", CommitStatusState::Failure),
+        ("something_new", CommitStatusState::Unknown),
+        ("skipped", CommitStatusState::Success),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/commits/abc/status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "sha": "abc", "state": "pending", "statuses": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/commits/abc/check-runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "check_runs": [
+                    {"name": "lint", "status": "completed", "conclusion": "success"},
+                    {"name": "test", "status": "completed", "conclusion": conclusion}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let repo = open_url(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t"),
+        )
+        .unwrap();
+        let status = repo.get_commit_status("abc").await.unwrap();
+        assert_eq!(status.state, expected, "{conclusion}");
+    }
+}
+
+#[tokio::test]
+async fn github_merge_deletes_only_branches_of_the_same_repository() {
+    let base = serde_json::json!({"ref": "main", "repo": {"full_name": "phil65/githarbor"}});
+    for (head_repo, deletes) in [
+        (serde_json::json!({"full_name": "Phil65/GitHarbor"}), 1),
+        (serde_json::json!({"full_name": "someone/githarbor"}), 0),
+        // The fork was deleted: `develop` may be an unrelated branch of the base repository.
+        (serde_json::Value::Null, 0),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/phil65/githarbor/pulls/5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "number": 5,
+                "title": "PR",
+                "state": "open",
+                "head": {"ref": "develop", "sha": "abc", "repo": head_repo},
+                "base": base
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/repos/phil65/githarbor/pulls/5/merge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "merged": true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/repos/phil65/githarbor/git/refs/heads/develop"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(deletes)
+            .mount(&server)
+            .await;
+
+        let repo = open_url(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t"),
+        )
+        .unwrap();
+        let pr = repo.get_pull_request(5).await.unwrap();
+        assert_eq!(pr.head_sha.as_deref(), Some("abc"));
+        assert_eq!(pr.from_fork, Some(deletes == 0));
+        repo.merge_pull_request(
+            5,
+            &MergePullRequest {
+                delete_branch: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn github_graphql_errors_keep_their_meaning() {
+    for (kind, message) in [
+        ("RATE_LIMITED", "API rate limit exceeded for user ID 1."),
+        ("NOT_FOUND", "Could not resolve to a node."),
+        (
+            "FORBIDDEN",
+            "Resource not accessible by personal access token",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-limit", "5000")
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("x-ratelimit-reset", "1893456000")
+                    .set_body_json(serde_json::json!({
+                        "data": null,
+                        "errors": [{"type": kind, "message": message}]
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let repo = open_url(
+            "https://github.com/phil65/githarbor",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t"),
+        )
+        .unwrap();
+        for err in [
+            repo.list_pr_review_threads(1).await.unwrap_err(),
+            repo.reply_pr_review_thread(1, "PRRT_x", "hi")
+                .await
+                .unwrap_err(),
+            repo.resolve_pr_review_thread(1, "PRRT_x", true)
+                .await
+                .unwrap_err(),
+        ] {
+            match (kind, err) {
+                ("RATE_LIMITED", Error::RateLimited { reset_at, .. }) => {
+                    assert_eq!(reset_at.unwrap().timestamp(), 1_893_456_000);
+                }
+                ("NOT_FOUND", Error::NotFound(_)) | ("FORBIDDEN", Error::Auth(_)) => {}
+                (kind, err) => panic!("{kind} became {err:?}"),
+            }
+        }
+    }
+}
