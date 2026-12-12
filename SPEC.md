@@ -72,9 +72,10 @@ githarbor-rs/
 | `gitea` | Gitea / Forgejo / Codeberg REST v1 provider | yes |
 | `gitly` | Gitly REST v1 provider | no |
 | `gitcafe` | GitCafe (`git.cafe`) REST provider | no |
+| `cursor_origin` | Cursor Origin (`origin.cursor.com`) REST provider | no |
 | `diff` | Unified diff parsing + `create_pull_request_from_diff` orchestration | yes |
 | `schema` | `schemars::JsonSchema` derives on public models and options | no |
-| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `diff`, `local`, `schema` | — |
+| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `cursor_origin`, `diff`, `local`, `schema` | — |
 
 ### Evaluated and Left Out (v0.1)
 

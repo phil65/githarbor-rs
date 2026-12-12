@@ -738,5 +738,16 @@ describe("githarbor-napi", () => {
     expect(cafe.name).toBe("demo");
     expect(cafe.capabilities.languages).toBe(false);
     await expect(cafe.getLanguages()).rejects.toThrow(/not supported/i);
+
+    // Cursor Origin (optional `cursor_origin` feature, enabled via `all`)
+    const origin = open("https://cursor.com/codebase/alice/demo/pull/3", {
+      baseUrl,
+      token: "origin-bun",
+    });
+    expect(origin.forge).toBe("cursor-origin");
+    expect(origin.owner).toBe("alice");
+    expect(origin.name).toBe("demo");
+    expect(origin.capabilities.releases).toBe(false);
+    await expect(origin.listIssues()).rejects.toThrow(/not supported/i);
   });
 });

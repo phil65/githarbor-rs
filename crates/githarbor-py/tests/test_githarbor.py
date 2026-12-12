@@ -682,6 +682,15 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     with pytest.raises(githarbor_rs.NotSupportedError):
         await cafe.get_languages()
 
+    origin = githarbor_rs.open(
+        "https://cursor.com/codebase/alice/demo/pull/3", base_url=mock_server, token="origin-py"
+    )
+    assert origin.forge == "cursor-origin"
+    assert (origin.owner, origin.name) == ("alice", "demo")
+    assert origin.capabilities.releases is False
+    with pytest.raises(githarbor_rs.NotSupportedError):
+        await origin.list_issues()
+
 
 def test_resolve_local_remote(tmp_path: Path) -> None:
     git_dir = tmp_path / ".git"

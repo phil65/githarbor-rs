@@ -1,6 +1,6 @@
 [package]
 name = "githarbor"
-description = "Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, and GitCafe repositories"
+description = "Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, and Cursor Origin repositories"
 readme = "../../README.md"
 keywords = ["git", "github", "gitlab", "gitea", "forgejo"]
 categories = ["api-bindings", "asynchronous", "development-tools"]
@@ -18,10 +18,11 @@ gitlab = ["dep:base64"]
 gitea = ["dep:base64"]
 gitly = []
 gitcafe = ["dep:base64", "dep:sha2"]
+cursor_origin = ["dep:base64"]
 diff = []
 local = ["dep:gix"]
 schema = ["dep:schemars"]
-all = ["github", "gitlab", "gitea", "gitly", "gitcafe", "diff", "local", "schema"]
+all = ["github", "gitlab", "gitea", "gitly", "gitcafe", "cursor_origin", "diff", "local", "schema"]
 
 [dependencies]
 async-trait.workspace = true

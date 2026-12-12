@@ -151,6 +151,7 @@ pub(crate) fn parse_cli_config(forge: ForgeKind, content: &str, host: &str) -> O
         ForgeKind::GitLab => parse_glab_config_yml(content, &target),
         ForgeKind::Gitea => parse_tea_config_yml(content, &target),
         ForgeKind::Gitly | ForgeKind::GitCafe => None,
+        ForgeKind::CursorOrigin => None,
     }
 }
 
@@ -236,6 +237,7 @@ fn candidate_config_paths(forge: ForgeKind) -> Vec<PathBuf> {
             }
         }
         ForgeKind::Gitly | ForgeKind::GitCafe => {}
+        ForgeKind::CursorOrigin => {}
     }
     paths
 }

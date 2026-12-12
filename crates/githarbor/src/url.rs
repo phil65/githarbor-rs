@@ -87,6 +87,55 @@ fn canonical_default_host(host: &str) -> String {
     }
 }
 
+/// Cursor Origin's Git host. Its web pages live under [`CURSOR_ORIGIN_WEB_BASE`].
+const CURSOR_ORIGIN_GIT_HOST: &str = "origin.cursor.com";
+const CURSOR_ORIGIN_WEB_BASE: &str = "https://cursor.com/codebase";
+
+/// Rewrite a Cursor Origin web URL (`https://cursor.com/codebase/<owner>/<repo>/...`) to the Git
+/// host it belongs to. Every other cursor.com page (including Origin's own
+/// `/codebase/settings/...`) is returned unchanged and not recognized as a repository.
+fn rewrite_cursor_origin_web_url(url: Url) -> Url {
+    let is_cursor_web = matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("cursor.com" | "www.cursor.com"));
+    if !is_cursor_web {
+        return url;
+    }
+    let rest = match url.path().trim_start_matches('/').split_once('/') {
+        Some(("codebase", rest)) => rest.trim_matches('/'),
+        _ => return url,
+    };
+    let owner = rest.split('/').next().unwrap_or_default();
+    if owner.is_empty() || owner == "settings" {
+        return url;
+    }
+    Url::parse(&format!("https://{CURSOR_ORIGIN_GIT_HOST}/{rest}")).unwrap_or(url)
+}
+
+/// Path segments of a Cursor Origin Git URL without the legacy `/git/` prefix, which the API's
+/// `cloneUrl` still carries (`https://origin.cursor.com/git/<owner>/<repo>.git`).
+fn cursor_origin_segments<'a, 's>(host: &str, segments: &'s [&'a str]) -> Result<&'s [&'a str]> {
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "cursor.com" | "www.cursor.com"
+    ) {
+        return Err(Error::InvalidUrl(format!(
+            "not a Cursor Origin page: '{host}' URLs must start with /codebase/<owner>"
+        )));
+    }
+    Ok(match segments {
+        ["git", rest @ ..] if !rest.is_empty() => rest,
+        _ => segments,
+    })
+}
+
+fn cursor_origin_web_base(is_default_host: bool, fallback: String) -> String {
+    if is_default_host {
+        CURSOR_ORIGIN_WEB_BASE.to_string()
+    } else {
+        fallback
+    }
+}
+
 fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeKind, bool)> {
     let lower = host.to_ascii_lowercase();
     let default_host = match lower.as_str() {
@@ -95,6 +144,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         "codeberg.org" | "www.codeberg.org" | "gitea.com" => Some(ForgeKind::Gitea),
         "gitly.org" | "www.gitly.org" => Some(ForgeKind::Gitly),
         "git.cafe" => Some(ForgeKind::GitCafe),
+        CURSOR_ORIGIN_GIT_HOST => Some(ForgeKind::CursorOrigin),
         _ => None,
     };
 
@@ -147,6 +197,13 @@ fn default_api_base(
         ForgeKind::GitLab => format!("{scheme}://{host_with_port}/api/v4"),
         ForgeKind::Gitea | ForgeKind::Gitly => format!("{scheme}://{host_with_port}/api/v1"),
         ForgeKind::GitCafe => format!("{scheme}://{host_with_port}/api"),
+        ForgeKind::CursorOrigin => {
+            if is_default {
+                "https://api.cursor.com/v1/origin".into()
+            } else {
+                format!("{scheme}://{host_with_port}/v1/origin")
+            }
+        }
     }
 }
 
@@ -174,7 +231,7 @@ fn web_scheme(url: &Url) -> &str {
 
 /// Parse a repository URL (HTTPS or SSH) into a [`RepoRef`].
 pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
-    let url = parse_git_url(raw)?;
+    let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     let scheme = web_scheme(&url);
@@ -206,6 +263,14 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
         ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
             (segments[0].to_string(), segments[1])
         }
+        ForgeKind::CursorOrigin => match cursor_origin_segments(&host, &segments)? {
+            [owner, name, ..] => ((*owner).to_string(), *name),
+            _ => {
+                return Err(Error::InvalidUrl(format!(
+                    "repository URL must contain owner and repo name: '{raw}'"
+                )));
+            }
+        },
     };
 
     let name = name_raw
@@ -218,7 +283,10 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
         )));
     }
 
-    let web_base_url = format!("{scheme}://{hwp}");
+    let mut web_base_url = format!("{scheme}://{hwp}");
+    if forge == ForgeKind::CursorOrigin {
+        web_base_url = cursor_origin_web_base(is_default_host, web_base_url);
+    }
     let api_base_url = opts
         .base_url
         .as_deref()
@@ -238,7 +306,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
 
 /// Parse an owner (user / organization / group) URL into an [`OwnerRef`].
 pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
-    let url = parse_git_url(raw)?;
+    let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     let scheme = web_scheme(&url);
@@ -256,9 +324,13 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
         ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
             segments[0].to_string()
         }
+        ForgeKind::CursorOrigin => cursor_origin_segments(&host, &segments)?[0].to_string(),
     };
 
-    let web_base_url = format!("{scheme}://{hwp}");
+    let mut web_base_url = format!("{scheme}://{hwp}");
+    if forge == ForgeKind::CursorOrigin {
+        web_base_url = cursor_origin_web_base(is_default_host, web_base_url);
+    }
     let api_base_url = opts
         .base_url
         .as_deref()
@@ -409,6 +481,76 @@ mod tests {
         assert_eq!("gitcafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
         assert_eq!("git.cafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
         assert_eq!(ForgeKind::GitCafe.to_string(), "gitcafe");
+    }
+
+    #[test]
+    fn parses_cursor_origin_git_and_web_urls() {
+        let opts = ClientOptions::default();
+        for url in [
+            "https://origin.cursor.com/acme/rocket.git",
+            "https://origin.cursor.com/acme/rocket",
+            "https://x-access-token:oit_x@origin.cursor.com/acme/rocket.git",
+            "https://origin.cursor.com/git/acme/rocket.git",
+            "https://origin.cursor.com/acme/rocket.git/local",
+            "git@origin.cursor.com:acme/rocket.git",
+            "ssh://git@origin.cursor.com/acme/rocket.git",
+            "https://cursor.com/codebase/acme/rocket",
+            "https://www.cursor.com/codebase/acme/rocket/",
+            "https://cursor.com/codebase/acme/rocket/pull/17?tab=checks#top",
+            "https://cursor.com/codebase/acme/rocket/blob/main/src/lib.rs",
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap();
+            assert_eq!(r.forge, ForgeKind::CursorOrigin, "{url}");
+            assert_eq!(
+                (r.owner.as_str(), r.name.as_str()),
+                ("acme", "rocket"),
+                "{url}"
+            );
+            assert_eq!(r.host, "origin.cursor.com");
+            assert_eq!(r.api_base_url, "https://api.cursor.com/v1/origin");
+            assert_eq!(r.web_base_url, "https://cursor.com/codebase");
+            assert!(r.is_default_host);
+        }
+
+        // Other cursor.com pages are not repositories, with or without a forge override.
+        let forced = ClientOptions::default().with_forge(ForgeKind::CursorOrigin);
+        for url in [
+            "https://cursor.com/docs/origin/api",
+            "https://cursor.com/codebase",
+            "https://cursor.com/codebase/acme",
+            "https://cursor.com/codebase/settings/apps",
+            "https://cursor.com/codebases/acme/rocket",
+            "https://cursor.com.evil.example/codebase/acme/rocket",
+            "https://origin.cursor.com/acme",
+        ] {
+            assert!(parse_repo_url(url, &opts).is_err(), "{url}");
+        }
+        assert!(parse_repo_url("https://cursor.com/docs/origin/api", &forced).is_err());
+        assert!(parse_owner_url("https://cursor.com/pricing", &forced).is_err());
+
+        for url in [
+            "https://cursor.com/codebase/acme",
+            "https://origin.cursor.com/acme",
+        ] {
+            let owner = parse_owner_url(url, &opts).unwrap();
+            assert_eq!(owner.forge, ForgeKind::CursorOrigin);
+            assert_eq!(owner.name, "acme");
+            assert_eq!(owner.web_base_url, "https://cursor.com/codebase");
+        }
+
+        // A custom API base is not the default host, so no environment token goes there.
+        let custom = ClientOptions::default().with_base_url("http://127.0.0.1:9999");
+        let r = parse_repo_url("https://cursor.com/codebase/acme/rocket", &custom).unwrap();
+        assert!(!r.is_default_host);
+
+        for alias in ["cursor-origin", "origin", "cursororigin", "Cursor-Origin"] {
+            assert_eq!(alias.parse::<ForgeKind>().unwrap(), ForgeKind::CursorOrigin);
+        }
+        assert_eq!(ForgeKind::CursorOrigin.to_string(), "cursor-origin");
+        assert_eq!(
+            serde_json::to_string(&ForgeKind::CursorOrigin).unwrap(),
+            "\"cursor-origin\""
+        );
     }
 
     #[test]

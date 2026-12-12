@@ -1,6 +1,6 @@
-//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, and GitCafe repositories.
+//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, and Cursor Origin repositories.
 
-#[cfg(feature = "gitcafe")]
+#[cfg(any(feature = "gitcafe", feature = "cursor_origin"))]
 mod commit_author;
 pub mod composite;
 pub mod credentials;
@@ -24,7 +24,8 @@ use std::path::Path;
     feature = "gitlab",
     feature = "gitea",
     feature = "gitly",
-    feature = "gitcafe"
+    feature = "gitcafe",
+    feature = "cursor_origin"
 ))]
 use std::sync::Arc;
 
@@ -183,6 +184,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::CursorOrigin => {
+            #[cfg(feature = "cursor_origin")]
+            {
+                let p = providers::cursor_origin::CursorOriginRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "cursor_origin"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "cursor-origin provider (enable `cursor_origin` feature)",
+                    forge: ForgeKind::CursorOrigin,
+                })
+            }
+        }
     }
 }
 
@@ -260,6 +276,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "gitcafe provider (enable `gitcafe` feature)",
                     forge: ForgeKind::GitCafe,
+                })
+            }
+        }
+        ForgeKind::CursorOrigin => {
+            #[cfg(feature = "cursor_origin")]
+            {
+                let p = providers::cursor_origin::CursorOriginOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "cursor_origin"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "cursor-origin provider (enable `cursor_origin` feature)",
+                    forge: ForgeKind::CursorOrigin,
                 })
             }
         }

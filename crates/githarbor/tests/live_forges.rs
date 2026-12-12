@@ -357,3 +357,56 @@ async fn live_gitcafe_public_repo() {
         .unwrap();
     assert!(repos.iter().any(|r| r.name == "spark-rs"));
 }
+
+/// Cursor Origin has no anonymous access, so only its public error answers can be checked. The
+/// explicit `base_url` marks the host as non-default, so `CURSOR_AUTH_TOKEN` is never sent.
+#[cfg(feature = "cursor_origin")]
+#[tokio::test]
+#[ignore = "hits live Cursor Origin API (anonymous, error responses only)"]
+async fn live_cursor_origin_anonymous_errors() {
+    let opts = ClientOptions::default()
+        .with_base_url("https://api.cursor.com/v1/origin")
+        .with_cli_credentials(false);
+    let repo = open("https://cursor.com/codebase/acme/rocket", opts).unwrap();
+    assert_eq!(repo.forge(), ForgeKind::CursorOrigin);
+
+    // Published without login: the API root and the HTTP layer are the right ones.
+    let keys = repo.request_json("GET", "/keys", None).await.unwrap();
+    assert!(keys["keys"].is_array());
+
+    // Existing routes ask for a token, unknown ones are a 404.
+    assert!(matches!(repo.get_info().await, Err(Error::Auth(_))));
+    assert!(matches!(
+        repo.get_branch("feature/login").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        repo.get_commit_status("feature/login").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(repo.list_tags().await, Err(Error::Auth(_))));
+    assert!(matches!(
+        repo.get_file("README.md", None).await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        repo.compare_branches("main", "dev").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        repo.get_pull_request(1).await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(repo.list_pr_files(1).await, Err(Error::Auth(_))));
+    assert!(matches!(
+        repo.list_pr_comments(1).await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(repo.list_labels().await, Err(Error::Auth(_))));
+    assert!(matches!(repo.get_rate_limit().await, Err(Error::Auth(_))));
+    assert!(matches!(
+        repo.request_json("GET", "/repos/acme/rocket/issues", None)
+            .await,
+        Err(Error::NotFound(_))
+    ));
+}

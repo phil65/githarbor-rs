@@ -1,3 +1,5 @@
+#[cfg(feature = "cursor_origin")]
+pub mod cursor_origin;
 #[cfg(feature = "gitcafe")]
 pub mod gitcafe;
 #[cfg(feature = "gitea")]

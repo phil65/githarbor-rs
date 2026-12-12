@@ -1,7 +1,7 @@
 # `githarbor-rs`
 
 Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly** and **GitCafe** (`git.cafe`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+**Gitly**, **GitCafe** (`git.cafe`) and **Cursor Origin** (`origin.cursor.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
 (`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
@@ -12,7 +12,7 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
   Python `import githarbor_rs` loads in **< 1 ms** (vs. ~600 ms with eager Python forge SDKs).
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
   variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
-  `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`),
+  `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`, `CURSOR_AUTH_TOKEN` for `origin.cursor.com`),
   then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), and `tea`
   (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
@@ -50,14 +50,14 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.8" # optional features: "gitly", "gitcafe", "local", "schema"
+  githarbor = "0.8" # optional features: "gitly", "gitcafe", "cursor_origin", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `cursor_origin`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -164,6 +164,34 @@ author, taken (like the `cafe` CLI) from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` 
 workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
 are not available in the GitCafe API and return `NotSupported`.
 
+### Cursor Origin (`cursor_origin` feature)
+
+Git remotes (`https://origin.cursor.com/<owner>/<repo>.git`, SSH, and the older `/git/<owner>/...`
+form) and web pages (`https://cursor.com/codebase/<owner>/<repo>`, also `.../pull/<n>`) open the
+Cursor Origin provider when the `cursor_origin` feature is enabled (part of `all`). Other
+`cursor.com` pages are not treated as repositories.
+
+The API has no anonymous access. It takes a short-lived Bearer token: the access token of the
+`origin` CLI, or an Origin App installation token (`oit_...`, at most 15 minutes). Pass one
+explicitly or in `CURSOR_AUTH_TOKEN` (default host only):
+
+```bash
+origin auth login
+CURSOR_AUTH_TOKEN="$(origin auth token)" githarbor pr-context 17
+```
+
+A Cursor API key (`CURSOR_API_KEY`) is not such a token; only the `origin` CLI can exchange it.
+githarbor does not read that variable and does not run the CLI.
+
+Repositories mirrored from GitHub keep their pull requests and CI on GitHub. Their code is readable
+here; pull request, check and write methods return `NotSupported` and say so. (Origin shows the
+mirror state only to tokens with `repository:mirror:read`; without it you get its plain 403 / 404.)
+
+Merges name the head commit they were asked for, and refuse a pull request stacked on another open
+one, since Origin would merge both. Rebase merges, custom merge messages, issues, releases,
+workflow runs, milestones, languages, contributors, reactions on a pull request itself (comments
+have them) and repository descriptions do not exist there and return `NotSupported`.
+
 ## Development
 
 ```bash
@@ -172,7 +200,8 @@ mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
 
-# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe with --features gitcafe)
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe with --features gitcafe;
+# Cursor Origin only its anonymous error answers)
 mbx test -p githarbor --all-features --test live_forges -- --ignored --nocapture
 
 # Python bindings

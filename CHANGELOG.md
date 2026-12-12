@@ -5,6 +5,22 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Optional Cursor Origin provider (`feature = "cursor_origin"`, included in `all`)**:
+  - Adds `ForgeKind::CursorOrigin` (`cursor-origin`), `CursorOriginRepository` and
+    `CursorOriginOwner` for `https://origin.cursor.com` (REST `https://api.cursor.com/v1/origin`,
+    OpenAPI `v1alpha1` downloaded `2026-12-13`, Bearer auth, `pageToken` pagination).
+  - Repository info, branches, tags, commits, compare, files up to 4 MiB, trees, code search,
+    commit checks, pull requests (create, update, files, unified diff, comments, comment reactions,
+    review threads, reviews, merge pinned to the head commit), labels, repository list / create /
+    delete, `request_json`, and `create_pull_request_from_diff`.
+  - Pull request, check and write methods on a repository mirrored from GitHub say that the data is
+    on GitHub instead of returning an empty list or a bare 403 / 404.
+  - Git and web (`cursor.com/codebase/...`) URL detection, `CURSOR_AUTH_TOKEN` on the default host
+    only, CLI `--forge cursor-origin`, Python `ForgeKind` literal, and CI feature-matrix coverage.
+
 ## [0.9.1] - 2026-12-13
 
 ### Added

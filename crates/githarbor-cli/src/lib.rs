@@ -24,7 +24,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub token: Option<String>,
 
-    /// Explicit forge override for self-hosted hosts (github, gitlab, gitea, gitly, gitcafe).
+    /// Explicit forge override for self-hosted hosts (github, gitlab, gitea, gitly, gitcafe,
+    /// cursor-origin).
     #[arg(long, global = true)]
     pub forge: Option<ForgeKind>,
 
