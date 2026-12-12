@@ -402,6 +402,10 @@ pub(super) struct GlMergeRequest {
     pub(super) work_in_progress: Option<bool>,
     pub(super) source_branch: String,
     pub(super) target_branch: String,
+    pub(super) sha: Option<String>,
+    /// `null` once the source fork has been deleted.
+    pub(super) source_project_id: Option<u64>,
+    pub(super) target_project_id: Option<u64>,
     pub(super) author: Option<GlUser>,
     pub(super) assignees: Option<Vec<GlUser>>,
     pub(super) labels: Option<Vec<String>>,
@@ -436,6 +440,12 @@ impl GlMergeRequest {
             draft: self.draft.or(self.work_in_progress).unwrap_or(false),
             source_branch: self.source_branch,
             target_branch: self.target_branch,
+            head_sha: self.sha,
+            // GitLab names the source project by id only.
+            head_repo: None,
+            from_fork: self
+                .target_project_id
+                .map(|target| self.source_project_id != Some(target)),
             author: self.author.map(GlUser::into_model),
             assignees: self
                 .assignees

@@ -180,6 +180,9 @@ class PullRequest:
     draft: bool
     source_branch: str
     target_branch: str
+    head_sha: str | None
+    head_repo: str | None
+    from_fork: bool | None
     author: User | None
     assignees: list[User]
     labels: list[Label]

@@ -447,6 +447,13 @@ pub struct PullRequest {
     pub draft: bool,
     pub source_branch: String,
     pub target_branch: String,
+    /// Commit SHA at the head of the source branch, when the forge reports it.
+    pub head_sha: Option<String>,
+    /// Full name (`owner/name`) of the repository holding the source branch. `None` when the
+    /// forge does not name it or that repository was deleted.
+    pub head_repo: Option<String>,
+    /// Whether the source branch lives in another repository. `None` when the forge does not say.
+    pub from_fork: Option<bool>,
     pub author: Option<User>,
     pub assignees: Vec<User>,
     pub labels: Vec<Label>,

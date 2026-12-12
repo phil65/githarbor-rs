@@ -488,9 +488,33 @@ impl GhIssue {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GhPrRepo {
+    pub(super) full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct GhPrBranch {
     #[serde(rename = "ref")]
     pub(super) git_ref: String,
+    pub(super) sha: Option<String>,
+    /// `null` once the fork a pull request came from has been deleted.
+    pub(super) repo: Option<GhPrRepo>,
+}
+
+impl GhPrBranch {
+    pub(super) fn repo_name(&self) -> Option<&str> {
+        self.repo.as_ref()?.full_name.as_deref()
+    }
+}
+
+/// Whether `head` lives in another repository than `base`. A missing head repository next to a
+/// known base repository is a deleted fork.
+pub(super) fn is_from_fork(head: &GhPrBranch, base: &GhPrBranch) -> Option<bool> {
+    let base = base.repo_name()?;
+    Some(
+        head.repo_name()
+            .is_none_or(|head| !head.eq_ignore_ascii_case(base)),
+    )
 }
 
 #[derive(Deserialize)]
@@ -528,6 +552,7 @@ impl GhPullRequest {
         } else {
             PullRequestState::Open
         };
+        let from_fork = is_from_fork(&self.head, &self.base);
         PullRequest {
             number: self.number,
             title: self.title,
@@ -536,6 +561,9 @@ impl GhPullRequest {
             draft: self.draft.unwrap_or(false),
             source_branch: self.head.git_ref,
             target_branch: self.base.git_ref,
+            head_sha: self.head.sha,
+            head_repo: self.head.repo.and_then(|r| r.full_name),
+            from_fork,
             author: self.user.map(GhUserLite::into_model),
             assignees: self
                 .assignees

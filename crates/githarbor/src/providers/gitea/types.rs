@@ -424,9 +424,17 @@ impl GtIssue {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GtPrRepo {
+    pub(super) full_name: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub(super) struct GtPrBranch {
     #[serde(rename = "ref")]
     pub(super) git_ref: String,
+    pub(super) sha: Option<String>,
+    /// `null` once the fork a pull request came from has been deleted.
+    pub(super) repo: Option<GtPrRepo>,
 }
 
 #[derive(Deserialize)]
@@ -464,6 +472,13 @@ impl GtPullRequest {
         } else {
             PullRequestState::Open
         };
+        let head_repo = self.head.repo.and_then(|r| r.full_name);
+        // A missing head repository next to a known base repository is a deleted fork.
+        let from_fork = self.base.repo.and_then(|r| r.full_name).map(|base| {
+            head_repo
+                .as_deref()
+                .is_none_or(|head| !head.eq_ignore_ascii_case(&base))
+        });
         PullRequest {
             number: self.number,
             title: self.title,
@@ -472,6 +487,9 @@ impl GtPullRequest {
             draft: self.draft.unwrap_or(false),
             source_branch: self.head.git_ref,
             target_branch: self.base.git_ref,
+            head_sha: self.head.sha.filter(|s| !s.is_empty()),
+            head_repo,
+            from_fork,
             author: self.user.map(GtUser::into_model),
             assignees: self
                 .assignees

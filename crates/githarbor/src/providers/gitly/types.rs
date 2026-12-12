@@ -293,6 +293,9 @@ impl GitlyPull {
             draft: false,
             source_branch: self.head_branch,
             target_branch: self.base_branch,
+            head_sha: None,
+            head_repo: None,
+            from_fork: None,
             author: (!self.author.is_empty())
                 .then(|| user_from_username(self.author, web_base_url)),
             assignees: Vec::new(),

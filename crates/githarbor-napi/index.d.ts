@@ -494,6 +494,9 @@ export interface JsPullRequest {
   draft: boolean
   sourceBranch: string
   targetBranch: string
+  headSha?: string
+  headRepo?: string
+  fromFork?: boolean
   author?: JsUser
   assignees: Array<JsUser>
   labels: Array<JsLabel>

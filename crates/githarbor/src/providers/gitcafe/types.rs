@@ -1077,6 +1077,18 @@ impl CafePull {
             draft: self.draft,
             source_branch: self.source_branch.clone(),
             target_branch: self.target_branch.clone(),
+            head_sha: self.head_oid.clone(),
+            head_repo: match &self.source_repo {
+                Some(source) if !source.is_null() => source
+                    .get("owner")
+                    .and_then(|v| v.as_str())
+                    .zip(source.get("name").and_then(|v| v.as_str()))
+                    .map(|(owner, name)| format!("{owner}/{name}")),
+                _ => (!self.is_cross_fork).then(|| format!("{owner}/{repo}")),
+            },
+            from_fork: Some(
+                self.is_cross_fork || self.source_repo.as_ref().is_some_and(|v| !v.is_null()),
+            ),
             author: self.author.clone().map(|a| a.into_model(web_base_url)),
             assignees: self
                 .assignees
