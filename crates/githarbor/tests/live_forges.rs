@@ -729,3 +729,149 @@ async fn live_tanstack_source_public_repos() {
         .unwrap();
     assert!(repos.iter().any(|r| r.name == "ai"));
 }
+
+/// Anonymous read-only smoke test against public Bitbucket Cloud repositories. The explicit
+/// `base_url` marks the host as non-default, so `BITBUCKET_*` variables are never sent.
+/// Takes about 35 requests of the 60 per hour that Bitbucket allows per anonymous address.
+#[cfg(feature = "bitbucket")]
+#[tokio::test]
+#[ignore = "hits live Bitbucket API (anonymous, 60 requests / hour)"]
+async fn live_bitbucket_public_repo() {
+    use githarbor::{
+        FileKind, IssueStateFilter, ListOwnerReposOpts, ListPullRequestsOpts, ListWorkflowRunsOpts,
+        PullRequestState, PullRequestStateFilter, open_owner,
+    };
+
+    let opts = ClientOptions::default()
+        .with_base_url("https://api.bitbucket.org/2.0")
+        .with_cli_credentials(false);
+    let repo = open("https://bitbucket.org/snakeyaml/snakeyaml", opts.clone()).unwrap();
+    assert_eq!(repo.forge(), ForgeKind::Bitbucket);
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.full_name, "snakeyaml/snakeyaml");
+    assert_eq!(info.default_branch, "master");
+    assert_eq!(
+        info.clone_url.as_deref(),
+        Some("https://bitbucket.org/snakeyaml/snakeyaml.git")
+    );
+    assert_eq!(repo.get_owner_user().await.unwrap().username, "snakeyaml");
+
+    let branch = repo.get_branch("master").await.unwrap();
+    assert!(branch.default);
+    assert_eq!(branch.sha.len(), 40);
+    assert!(repo.list_tags().await.unwrap().len() > 40);
+
+    let commits = repo
+        .list_commits(&ListCommitsOpts {
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[0].sha, branch.sha, "default branch only");
+    let commit = repo.get_commit(&commits[0].sha).await.unwrap();
+    assert!(commit.stats.unwrap().total > 0);
+    let history = repo
+        .list_commits(&ListCommitsOpts {
+            path: Some("pom.xml".into()),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 2);
+
+    let tree = repo
+        .list_tree("src/main/java/org/yaml/snakeyaml/tokens", None, true)
+        .await
+        .unwrap();
+    assert!(tree.iter().any(|e| e.kind == FileKind::File));
+    let pom = repo.get_file("pom.xml", None).await.unwrap();
+    assert!(pom.text().unwrap().contains("<artifactId>snakeyaml"));
+    assert!(matches!(
+        repo.get_file("src/main", None).await,
+        Err(Error::Validation(_))
+    ));
+
+    let cmp = repo
+        .compare_branches("snakeyaml-2.3", "snakeyaml-2.4")
+        .await
+        .unwrap();
+    assert!(!cmp.commits.is_empty() && !cmp.files.is_empty());
+    assert!(cmp.files.iter().any(|f| f.patch.is_some()));
+
+    // Declined pull request from a fork: the hash of the fork resolves in the target repository.
+    let pr = repo.get_pull_request(78).await.unwrap();
+    assert_eq!(pr.state, PullRequestState::Closed);
+    assert_eq!(pr.from_fork, Some(true));
+    assert_eq!(pr.head_repo.as_deref(), Some("iku000888/snakeyaml"));
+    assert_eq!(
+        pr.head_sha.as_deref(),
+        Some("aa1433944beea72af29fff1580fbf2b010a2308c")
+    );
+    assert!(pr.closed_at.is_some());
+    let files = repo.list_pr_files(78).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].patch.as_deref().unwrap().starts_with("@@ "));
+    assert_eq!(repo.list_pr_comments(78).await.unwrap().len(), 27);
+
+    let merged = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::Closed,
+            head_branch: Some("issue-1110".into()),
+            limit: Some(5),
+        })
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].state, PullRequestState::Merged);
+    assert!(merged[0].merged_at.is_some());
+
+    let runs = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            branch: Some("master".into()),
+            status: Some("failure".into()),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!runs.is_empty());
+    assert!(
+        runs.iter()
+            .all(|r| r.conclusion.as_deref() == Some("failure"))
+    );
+    let jobs = repo.list_workflow_jobs(&runs[0].id).await.unwrap();
+    assert!(!jobs.is_empty());
+    // Logs cannot be read anonymously (404 "not a valid uuid", observed 2026-12-13).
+    assert!(matches!(
+        repo.get_job_logs(&jobs[0].id).await,
+        Err(Error::NotFound(_))
+    ));
+
+    assert!(matches!(
+        repo.list_issues(&ListIssuesOpts::default()).await,
+        Err(Error::NotSupported { .. })
+    ));
+    assert!(matches!(
+        repo.list_milestones(IssueStateFilter::All).await,
+        Err(Error::NotSupported { .. })
+    ));
+
+    let owner = open_owner("https://bitbucket.org/snakeyaml", opts.clone()).unwrap();
+    let repos = owner
+        .list_repositories(&ListOwnerReposOpts::default())
+        .await
+        .unwrap();
+    assert!(repos.iter().any(|r| r.name == "snakeyaml-engine"));
+
+    // Ref names with a slash are not routed as path segments and have to be resolved first.
+    let aui = open("https://bitbucket.org/atlassian/aui", opts).unwrap();
+    let slashed = "docs-deploy-test/test-branch";
+    let status = aui.get_commit_status(slashed).await.unwrap();
+    assert_eq!(status.sha.len(), 40);
+    let file = aui.get_file("package.json", Some(slashed)).await.unwrap();
+    assert!(!file.bytes.is_empty());
+}

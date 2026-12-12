@@ -1,6 +1,6 @@
 [package]
 name = "githarbor"
-description = "Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps, Cursor Origin, and TanStack Source repositories"
+description = "Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps, Cursor Origin, TanStack Source, and Bitbucket Cloud repositories"
 readme = "../../README.md"
 keywords = ["git", "github", "gitlab", "gitea", "forgejo"]
 categories = ["api-bindings", "asynchronous", "development-tools"]
@@ -21,10 +21,11 @@ gitcafe = ["dep:base64", "dep:sha2"]
 azure_devops = ["dep:base64", "dep:similar"]
 cursor_origin = ["dep:base64"]
 tanstack_source = ["dep:base64", "dep:sha1", "dep:sha2"]
+bitbucket = []
 diff = []
 local = ["dep:gix"]
 schema = ["dep:schemars"]
-all = ["github", "gitlab", "gitea", "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "diff", "local", "schema"]
+all = ["github", "gitlab", "gitea", "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "diff", "local", "schema"]
 
 [dependencies]
 async-trait.workspace = true

@@ -25,6 +25,8 @@ pub enum ForgeKind {
     CursorOrigin,
     #[serde(rename = "tanstack-source")]
     TanStackSource,
+    #[serde(rename = "bitbucket")]
+    Bitbucket,
 }
 
 impl fmt::Display for ForgeKind {
@@ -38,6 +40,7 @@ impl fmt::Display for ForgeKind {
             Self::AzureDevOps => f.write_str("azure-devops"),
             Self::CursorOrigin => f.write_str("cursor-origin"),
             Self::TanStackSource => f.write_str("tanstack-source"),
+            Self::Bitbucket => f.write_str("bitbucket"),
         }
     }
 }
@@ -55,6 +58,7 @@ impl FromStr for ForgeKind {
             "azure-devops" | "azure" | "azuredevops" | "ado" => Ok(Self::AzureDevOps),
             "cursor-origin" | "cursororigin" | "origin" => Ok(Self::CursorOrigin),
             "tanstack-source" | "tanstack" | "tanstacksource" => Ok(Self::TanStackSource),
+            "bitbucket" | "bb" => Ok(Self::Bitbucket),
             other => Err(Error::InvalidUrl(format!("unknown forge kind: '{other}'"))),
         }
     }

@@ -83,6 +83,10 @@ fn canonical_default_host(host: &str) -> String {
         "www.gitlab.com" => "gitlab.com".to_string(),
         "www.codeberg.org" => "codeberg.org".to_string(),
         "www.gitly.org" => "gitly.org".to_string(),
+        // Bitbucket's SSH hosts (`bitbucket.org` itself is deprecated for SSH since 2026-10).
+        "www.bitbucket.org" | "ssh.bitbucket.org" | "altssh.bitbucket.org" => {
+            "bitbucket.org".to_string()
+        }
         _ => host.to_string(),
     }
 }
@@ -140,6 +144,27 @@ fn cursor_origin_web_base(is_default_host: bool, fallback: String) -> String {
     }
 }
 
+/// Bitbucket Data Center / Server has another API (`/rest/api/1.0`) than Bitbucket Cloud.
+pub(crate) fn bitbucket_data_center_error(host: &str) -> Error {
+    Error::InvalidUrl(format!(
+        "'{host}' looks like a self-hosted Bitbucket Data Center / Server instance, which is not \
+         supported; only Bitbucket Cloud (bitbucket.org) is"
+    ))
+}
+
+fn ensure_bitbucket_cloud(forge: ForgeKind, host: &str, opts: &ClientOptions) -> Result<()> {
+    if forge != ForgeKind::Bitbucket {
+        return Ok(());
+    }
+    if host != "bitbucket.org" {
+        return Err(bitbucket_data_center_error(host));
+    }
+    match opts.base_url {
+        Some(ref base) if base.contains("/rest/api") => Err(bitbucket_data_center_error(base)),
+        _ => Ok(()),
+    }
+}
+
 fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeKind, bool)> {
     let lower = host.to_ascii_lowercase();
     let default_host = match lower.as_str() {
@@ -151,6 +176,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         h if is_azure_devops_host(h) => Some(ForgeKind::AzureDevOps),
         CURSOR_ORIGIN_GIT_HOST => Some(ForgeKind::CursorOrigin),
         "source.tanstack.com" => Some(ForgeKind::TanStackSource),
+        "bitbucket.org" => Some(ForgeKind::Bitbucket),
         _ => None,
     };
 
@@ -179,6 +205,9 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
     }
     if lower.starts_with("gitly.") {
         return Ok((ForgeKind::Gitly, false));
+    }
+    if lower.starts_with("bitbucket.") {
+        return Err(bitbucket_data_center_error(host));
     }
 
     Err(Error::InvalidUrl(format!(
@@ -213,6 +242,8 @@ fn default_api_base(
             }
         }
         ForgeKind::TanStackSource => format!("{scheme}://{host_with_port}/api/v1"),
+        // Cloud only: `ensure_bitbucket_cloud` refuses every other host.
+        ForgeKind::Bitbucket => "https://api.bitbucket.org/2.0".into(),
     }
 }
 
@@ -381,6 +412,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
     let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
+    ensure_bitbucket_cloud(forge, &host, opts)?;
     let scheme = web_scheme(&url);
 
     let raw_path = url.path().trim_matches('/');
@@ -435,6 +467,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
             }
         },
         ForgeKind::TanStackSource => (without_owner_mark(segments[0]), segments[1]),
+        ForgeKind::Bitbucket => (segments[0].to_string(), segments[1]),
     };
 
     let name = name_raw
@@ -473,6 +506,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
     let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
+    ensure_bitbucket_cloud(forge, &host, opts)?;
     let scheme = web_scheme(&url);
 
     let raw_path = url.path().trim_matches('/');
@@ -505,6 +539,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
         | ForgeKind::AzureDevOps => segments[0].to_string(),
         ForgeKind::CursorOrigin => cursor_origin_segments(&host, &segments)?[0].to_string(),
         ForgeKind::TanStackSource => without_owner_mark(segments[0]),
+        ForgeKind::Bitbucket => segments[0].to_string(),
     };
     // `@` alone names nobody.
     if name.is_empty() {
@@ -951,6 +986,65 @@ mod tests {
             serde_json::to_string(&ForgeKind::TanStackSource).unwrap(),
             "\"tanstack-source\""
         );
+    }
+
+    #[test]
+    fn parses_bitbucket_cloud_urls() {
+        let opts = ClientOptions::default();
+        for url in [
+            "https://bitbucket.org/snakeyaml/snakeyaml",
+            "https://bitbucket.org/snakeyaml/snakeyaml.git",
+            "https://someone@bitbucket.org/snakeyaml/snakeyaml.git",
+            "https://www.bitbucket.org/snakeyaml/snakeyaml/src/master/",
+            "https://bitbucket.org/snakeyaml/snakeyaml/pull-requests/88",
+            "git@bitbucket.org:snakeyaml/snakeyaml.git",
+            "git@ssh.bitbucket.org:snakeyaml/snakeyaml.git",
+            "ssh://git@altssh.bitbucket.org:443/snakeyaml/snakeyaml.git",
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap();
+            assert_eq!(r.forge, ForgeKind::Bitbucket, "{url}");
+            assert_eq!(
+                (r.owner.as_str(), r.name.as_str()),
+                ("snakeyaml", "snakeyaml")
+            );
+            assert_eq!(r.host, "bitbucket.org");
+            assert_eq!(r.api_base_url, "https://api.bitbucket.org/2.0");
+            assert_eq!(r.web_base_url, "https://bitbucket.org", "{url}");
+            assert!(r.is_default_host);
+        }
+
+        let owner = parse_owner_url("https://bitbucket.org/snakeyaml/", &opts).unwrap();
+        assert_eq!(owner.forge, ForgeKind::Bitbucket);
+        assert_eq!(owner.name, "snakeyaml");
+        assert_eq!(owner.api_base_url, "https://api.bitbucket.org/2.0");
+
+        assert_eq!(
+            "bitbucket".parse::<ForgeKind>().unwrap(),
+            ForgeKind::Bitbucket
+        );
+        assert_eq!("bb".parse::<ForgeKind>().unwrap(), ForgeKind::Bitbucket);
+        assert_eq!(ForgeKind::Bitbucket.to_string(), "bitbucket");
+        assert_eq!(
+            serde_json::to_string(&ForgeKind::Bitbucket).unwrap(),
+            "\"bitbucket\""
+        );
+    }
+
+    #[test]
+    fn refuses_bitbucket_data_center() {
+        let auto = ClientOptions::default();
+        let forced = ClientOptions::default().with_forge(ForgeKind::Bitbucket);
+        let rest = ClientOptions::default().with_base_url("https://bitbucket.corp/rest/api/1.0");
+        for (url, opts) in [
+            ("https://bitbucket.corp.example/scm/team/app.git", &auto),
+            ("https://git.corp.example/projects/TEAM/repos/app", &forced),
+            ("https://bitbucket.org/team/app", &rest),
+        ] {
+            let err = parse_repo_url(url, opts).unwrap_err().to_string();
+            assert!(err.contains("Data Center"), "{url}: {err}");
+            let err = parse_owner_url(url, opts).unwrap_err().to_string();
+            assert!(err.contains("Data Center"), "{url}: {err}");
+        }
     }
 
     #[test]

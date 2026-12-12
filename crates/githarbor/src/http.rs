@@ -78,6 +78,21 @@ pub enum AuthScheme {
     Basic,
 }
 
+/// Bitbucket API token from its environment variable pair: `email:token` (sent as Basic auth) when
+/// `BITBUCKET_EMAIL` is set, the bare token (sent as Bearer) otherwise.
+fn bitbucket_api_token(var: impl Fn(&str) -> Option<String>) -> Option<SecretString> {
+    let read = |name: &str| {
+        var(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let token = read("BITBUCKET_API_TOKEN")?;
+    Some(SecretString::from(match read("BITBUCKET_EMAIL") {
+        Some(email) => format!("{email}:{token}"),
+        None => token,
+    }))
+}
+
 /// Resolve an API token from explicit options, default-host environment variables,
 /// or host-scoped CLI credential configs (`gh`, `glab`, `tea`, `src`).
 ///
@@ -115,6 +130,7 @@ pub fn resolve_token(
             ForgeKind::TanStackSource => {
                 src_env_vars(std::env::var("SRC_HOST").ok().as_deref(), &lower_host)
             }
+            ForgeKind::Bitbucket => &["BITBUCKET_TOKEN", "BITBUCKET_ACCESS_TOKEN"],
         };
 
         for var in env_vars {
@@ -124,6 +140,11 @@ pub fn resolve_token(
                     return Some(SecretString::from(trimmed.to_string()));
                 }
             }
+        }
+        if forge == ForgeKind::Bitbucket
+            && let Some(token) = bitbucket_api_token(|name| std::env::var(name).ok())
+        {
+            return Some(token);
         }
     }
 
@@ -838,6 +859,41 @@ impl HttpClient {
         extra_req_headers: Option<&HeaderMap>,
         bytes: Vec<u8>,
     ) -> Result<T> {
+        let resp = self
+            .send_bytes_response(
+                method,
+                path_or_url,
+                query,
+                content_type,
+                extra_req_headers,
+                bytes,
+            )
+            .await?;
+        decode_json(path_or_url, resp).await
+    }
+
+    /// Execute a `POST` request with raw binary body and explicit `Content-Type`, ignoring the
+    /// response body.
+    pub async fn post_bytes_empty(
+        &self,
+        path: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.send_bytes_response(Method::POST, path, &[], content_type, None, bytes)
+            .await?;
+        Ok(())
+    }
+
+    async fn send_bytes_response(
+        &self,
+        method: Method,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        extra_req_headers: Option<&HeaderMap>,
+        bytes: Vec<u8>,
+    ) -> Result<Response> {
         let url = self.build_url(path_or_url);
         let mut req = self.client.request(method, &url);
         req = self.apply_headers(req, extra_req_headers, true);
@@ -853,7 +909,7 @@ impl HttpClient {
         if !resp.status().is_success() {
             return Err(map_error_response(resp).await);
         }
-        decode_json(path_or_url, resp).await
+        Ok(resp)
     }
 
     /// Execute a `POST` request with a single-file `multipart/form-data` payload.
@@ -942,6 +998,21 @@ impl HttpClient {
             .await?;
         let headers = resp.headers().clone();
         Ok((decode_json(path, resp).await?, headers))
+    }
+
+    /// Execute a `POST` request and return the success status, headers, and raw body, for endpoints
+    /// that answer either with a result (`200`) or with a task to poll (`202` + `Location`).
+    pub async fn post_json_raw(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(StatusCode, HeaderMap, String)> {
+        let resp = self
+            .send_raw(Method::POST, path, &[], Some(body), None)
+            .await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        Ok((status, headers, resp.text().await?))
     }
 
     pub async fn post_empty(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
@@ -1045,8 +1116,9 @@ impl HttpClient {
         })
     }
 
-    /// Resolve a `Link: rel="next"` target against `self.base_url` and verify same-origin.
-    fn resolve_next_link(&self, next_url: &str) -> Result<String> {
+    /// Resolve a pagination target (`Link: rel="next"` or a body `next` URL) against
+    /// `self.base_url` and verify same-origin.
+    pub fn resolve_next_link(&self, next_url: &str) -> Result<String> {
         let base = url::Url::parse(&format!("{}/", self.base_url))
             .map_err(|e| Error::InvalidUrl(format!("invalid base URL '{}': {e}", self.base_url)))?;
         let resolved = base
@@ -1680,6 +1752,17 @@ fn extract_error_message(body: &str) -> Option<String> {
     if let Some(msg) = val.get("error").and_then(|v| v.as_str()) {
         return Some(msg.to_string());
     }
+    // Bitbucket Cloud: `{"type": "error", "error": {"message": ..., "detail": ...}}`.
+    if let Some(err) = val.get("error").filter(|e| e.is_object())
+        && let Some(msg) = err.get("message").and_then(|v| v.as_str())
+    {
+        return Some(match err.get("detail").and_then(|v| v.as_str()) {
+            Some(detail) if !detail.trim().is_empty() && detail != msg => {
+                format!("{msg}: {detail}")
+            }
+            _ => msg.to_string(),
+        });
+    }
     // RFC 9457 `application/problem+json` (GitCafe): prefer `detail`, fall back to `title`.
     if let Some(msg) = val.get("detail").and_then(|v| v.as_str()) {
         return Some(match val.get("code").and_then(|v| v.as_str()) {
@@ -1793,6 +1876,17 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         if is_cafe_problem || is_cafe_principal {
             return Ok(ForgeKind::GitCafe);
         }
+    }
+
+    // 6. Bitbucket Data Center / Server: recognized only to refuse it with a clear message.
+    if let Ok(resp) = client
+        .get(format!("{base}/rest/api/1.0/application-properties"))
+        .send()
+        .await
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && val.get("displayName").and_then(|v| v.as_str()) == Some("Bitbucket")
+    {
+        return Err(crate::url::bitbucket_data_center_error(base));
     }
 
     if gitlab_401_fallback {
@@ -2152,6 +2246,51 @@ mod tests {
             "localhost"
         );
         assert!(cli_host(source, "not a url").is_none());
+    }
+
+    #[test]
+    fn bitbucket_api_token_needs_the_email_only_for_basic_auth() {
+        let resolve = |vars: &[(&str, &str)]| {
+            bitbucket_api_token(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            })
+            .map(|t| t.expose_secret().to_string())
+        };
+        assert_eq!(resolve(&[("BITBUCKET_EMAIL", "me@example.com")]), None);
+        assert_eq!(resolve(&[("BITBUCKET_API_TOKEN", " ")]), None);
+        assert_eq!(
+            resolve(&[("BITBUCKET_API_TOKEN", "ATATT\n")]).as_deref(),
+            Some("ATATT")
+        );
+        assert_eq!(
+            resolve(&[
+                ("BITBUCKET_API_TOKEN", "ATATT"),
+                ("BITBUCKET_EMAIL", "me@example.com")
+            ])
+            .as_deref(),
+            Some("me@example.com:ATATT")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_bitbucket_data_center() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/1.0/application-properties"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "version": "9.4.0",
+                "buildNumber": "9004000",
+                "buildDate": "1723680000000",
+                "displayName": "Bitbucket"
+            })))
+            .mount(&server)
+            .await;
+        let err = probe_forge(&server.uri(), &ClientOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Data Center"), "{err}");
     }
 
     #[test]

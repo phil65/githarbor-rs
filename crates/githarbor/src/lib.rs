@@ -1,5 +1,5 @@
 //! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps,
-//! Cursor Origin, and TanStack Source repositories.
+//! Cursor Origin, TanStack Source, and Bitbucket Cloud repositories.
 
 #[cfg(any(feature = "gitcafe", feature = "cursor_origin"))]
 mod commit_author;
@@ -28,7 +28,8 @@ use std::path::Path;
     feature = "gitcafe",
     feature = "azure_devops",
     feature = "cursor_origin",
-    feature = "tanstack_source"
+    feature = "tanstack_source",
+    feature = "bitbucket"
 ))]
 use std::sync::Arc;
 
@@ -232,6 +233,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::Bitbucket => {
+            #[cfg(feature = "bitbucket")]
+            {
+                let p = providers::bitbucket::BitbucketRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "bitbucket"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "bitbucket provider (enable `bitbucket` feature)",
+                    forge: ForgeKind::Bitbucket,
+                })
+            }
+        }
     }
 }
 
@@ -354,6 +370,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "tanstack_source provider (enable `tanstack_source` feature)",
                     forge: ForgeKind::TanStackSource,
+                })
+            }
+        }
+        ForgeKind::Bitbucket => {
+            #[cfg(feature = "bitbucket")]
+            {
+                let p = providers::bitbucket::BitbucketOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "bitbucket"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "bitbucket provider (enable `bitbucket` feature)",
+                    forge: ForgeKind::Bitbucket,
                 })
             }
         }

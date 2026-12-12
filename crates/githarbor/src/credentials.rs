@@ -154,6 +154,7 @@ pub(crate) fn parse_cli_config(forge: ForgeKind, content: &str, host: &str) -> O
         ForgeKind::Gitly | ForgeKind::GitCafe | ForgeKind::AzureDevOps => None,
         ForgeKind::CursorOrigin => None,
         ForgeKind::TanStackSource => parse_src_hosts_json(content, &target),
+        ForgeKind::Bitbucket => None,
     }
 }
 
@@ -250,6 +251,7 @@ fn candidate_config_paths(forge: ForgeKind) -> Vec<PathBuf> {
                 paths.push(PathBuf::from(appdata).join("src").join("hosts.json"));
             }
         }
+        ForgeKind::Bitbucket => {}
     }
     paths
 }
