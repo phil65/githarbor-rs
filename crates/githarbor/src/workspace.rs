@@ -392,17 +392,14 @@ impl Workspace {
             })
             .await?;
         // GitLab and Gitea also list pull requests from forks whose branch has the same name. One of
-        // those is ours only if it is checked out here.
+        // those is ours only if its head is checked out here, which then also beats our own branch.
         let head_sha = self.head_sha()?;
-        let (forks, own): (Vec<_>, Vec<_>) = prs
+        let checked_out = |pr: &PullRequest| pr.head_sha.is_some() && pr.head_sha == head_sha;
+        Ok(prs
             .into_iter()
             .filter(|pr| pr.source_branch == branch)
-            .partition(|pr| pr.from_fork == Some(true));
-        Ok(own.into_iter().next().or_else(|| {
-            forks
-                .into_iter()
-                .find(|pr| pr.head_sha.is_some() && pr.head_sha == head_sha)
-        }))
+            .filter(|pr| pr.from_fork != Some(true) || checked_out(pr))
+            .min_by_key(|pr| (!checked_out(pr), pr.from_fork == Some(true))))
     }
 
     /// Fetch the remote CI / commit status checks for the local `HEAD` commit.
@@ -757,6 +754,8 @@ mod tests {
             (vec![pr(1, "other", "fork/r"), pr(2, "any", "o/r")], Some(2)),
             // The fork's branch itself is checked out here.
             (vec![pr(1, &head, "fork/r")], Some(1)),
+            (vec![pr(2, "any", "o/r"), pr(1, &head, "fork/r")], Some(1)),
+            (vec![pr(1, &head, "fork/r"), pr(2, &head, "o/r")], Some(2)),
         ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))

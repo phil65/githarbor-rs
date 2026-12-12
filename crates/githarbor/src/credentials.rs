@@ -8,6 +8,7 @@
 //! - Gitea/Forgejo CLI (`tea`): `$TEA_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/tea/config.yml` or `~/.config/tea/config.yml`
 
 use std::collections::HashMap;
+use std::io::BufRead as _;
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::model::ForgeKind;
@@ -66,12 +67,12 @@ fn cached_gh_token(host: &str) -> Option<SecretString> {
     type Answers = HashMap<String, (Instant, Option<SecretString>)>;
     static CACHE: Mutex<Option<Answers>> = Mutex::new(None);
 
-    // Held while `gh` runs, so clients opened together ask it once.
-    let mut guard = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let cache = guard.get_or_insert_default();
-    if let Some((read_at, token)) = cache.get(host) {
+    let lock = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some((read_at, token)) = lock().get_or_insert_default().get(host) {
         let ttl = if token.is_some() {
             GH_TOKEN_TTL
         } else {
@@ -81,8 +82,11 @@ fn cached_gh_token(host: &str) -> Option<SecretString> {
             return token.clone();
         }
     }
+    // Not locked while `gh` runs: a keyring that hangs for one host must not block the others.
     let token = gh_auth_token(Command::new("gh"), host, GH_TIMEOUT);
-    cache.insert(host.to_string(), (Instant::now(), token.clone()));
+    lock()
+        .get_or_insert_default()
+        .insert(host.to_string(), (Instant::now(), token.clone()));
     token
 }
 
@@ -107,31 +111,33 @@ fn gh_auth_token(mut gh: Command, host: &str, timeout: Duration) -> Option<Secre
         gh.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = gh.spawn().ok()?;
     let deadline = Instant::now() + timeout;
-    // A locked keyring can block on a dialog nobody sees. A token fits the pipe buffer, so the
-    // output can wait until the process has ended.
-    loop {
+    let mut child = gh.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // Read on a thread and only one line: a locked keyring can block on a dialog nobody sees, and
+    // a daemon started by `gh` can keep the pipe open after `gh` has ended.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send(read.map(|_| SecretString::from(line.trim().to_string())));
+    });
+    let token = receiver.recv_timeout(timeout).ok().and_then(Result::ok);
+    let succeeded = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if token.is_some() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
             }
             Ok(None) | Err(_) => {
                 tracing::debug!(host, "`gh auth token` did not answer in time");
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break false;
             }
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let token = String::from_utf8(output.stdout).ok()?;
-    let token = token.trim();
-    (!token.is_empty()).then(|| SecretString::from(token.to_string()))
+    };
+    token.filter(|token| succeeded && !token.expose_secret().is_empty())
 }
 
 /// Parse a CLI config file's contents for a token matching `(forge, host)`.
@@ -449,10 +455,10 @@ fn parse_gh_hosts_yml(content: &str, target_host: &str) -> Option<String> {
     if let Some(token) = direct_token {
         return Some(token);
     }
-    if let Some(ref user) = active_user
-        && let Some(token) = user_tokens.get(user)
-    {
-        return Some(token.clone());
+    if let Some(ref user) = active_user {
+        // Without a token here, the active login's token is in the keyring. Another user's must not
+        // stand in for it.
+        return user_tokens.get(user).cloned();
     }
     if user_tokens.len() == 1 {
         return user_tokens.into_values().next();
@@ -655,7 +661,6 @@ pub(crate) fn discover_cli_token_from_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use secrecy::ExposeSecret;
 
     #[test]
     fn parses_gh_hosts_direct_and_multi_user() {
@@ -771,6 +776,11 @@ preferences:
         assert!(gh_knows_host(yaml, "github.com"));
         assert!(!gh_knows_host(yaml, "alice"));
         assert!(!gh_knows_host(yaml, "ghe.corp.internal"));
+
+        // The active login is in the keyring: the other user's token is not a substitute.
+        let yaml = "github.com:\n    users:\n        alice:\n            oauth_token: gho_alice\n        bob:\n    user: bob\n";
+        assert!(parse_cli_config(ForgeKind::GitHub, yaml, "github.com").is_none());
+        assert!(gh_knows_host(yaml, "github.com"));
     }
 
     #[cfg(unix)]
@@ -800,6 +810,10 @@ preferences:
             Duration::from_millis(50),
         );
         assert!(hung.is_none());
+
+        // A background process that keeps the pipe open does not hold the answer back.
+        let token = gh_auth_token(fake("sleep 30 & echo tok"), "github.com", timeout).unwrap();
+        assert_eq!(token.expose_secret(), "tok");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

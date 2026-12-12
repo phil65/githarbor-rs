@@ -196,7 +196,6 @@ impl ForgeRepository for GiteaRepository {
             sha: String,
             state: String,
             statuses: Option<Vec<GtStatusEntry>>,
-            total_count: Option<usize>,
         }
         #[derive(Deserialize)]
         struct GtStatusEntry {
@@ -207,29 +206,28 @@ impl ForgeRepository for GiteaRepository {
             created_at: Option<DateTime<Utc>>,
             updated_at: Option<DateTime<Utc>>,
         }
-        // The server computes `state` from the statuses of the requested page only, so later pages
-        // have to be read and counted here.
-        const PAGE_SIZE: usize = 50;
+        // The server computes `state` and `total_count` from the requested page only, and may serve
+        // fewer entries per page than asked for. `X-Total-Count` has the real number.
         let path = self.repo_path(&format!("/commits/{}/status", encode_segment(git_ref)));
-        let mut sha = String::new();
-        let mut states = Vec::new();
+        let mut first: Option<(String, String)> = None;
         let mut checks: Vec<StatusCheck> = Vec::new();
         let mut seen = HashSet::new();
         for page in 1usize.. {
-            let query = [("page", page.to_string()), ("limit", PAGE_SIZE.to_string())];
-            let raw: GtCombinedStatus = self.http.get_json(&path, &query).await?;
-            if page == 1 {
-                sha = raw.sha;
-            }
-            let entries = raw.statuses.unwrap_or_default();
-            let page_len = entries.len();
+            let query = [("page", page.to_string()), ("limit", "50".to_string())];
+            let (raw, headers): (GtCombinedStatus, HeaderMap) =
+                self.http.get_json_with_headers(&path, &query).await?;
+            first.get_or_insert((raw.sha, raw.state));
             let before = checks.len();
-            for s in entries {
+            for s in raw.statuses.unwrap_or_default() {
                 // One status per context: a repeated one means the server ignored `page`.
                 if seen.insert(s.context.clone()) {
+                    let state = match s.status.as_str() {
+                        "skipped" => CommitStatusState::Success,
+                        other => CommitStatusState::parse_loose(other),
+                    };
                     checks.push(StatusCheck {
                         context: s.context,
-                        state: CommitStatusState::parse_loose(&s.status),
+                        state,
                         description: s.description,
                         target_url: s.target_url,
                         created_at: s.created_at,
@@ -237,24 +235,28 @@ impl ForgeRepository for GiteaRepository {
                     });
                 }
             }
-            if page == 1 || checks.len() > before {
-                states.push(CommitStatusState::parse_loose(&raw.state));
-            }
-            let more =
-                page_len >= PAGE_SIZE || raw.total_count.is_some_and(|total| total > checks.len());
-            if checks.len() == before || !more {
+            let total = headers
+                .get("x-total-count")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<usize>().ok());
+            if checks.len() == before || total.is_some_and(|total| checks.len() >= total) {
                 break;
             }
         }
-        let state = [
-            CommitStatusState::Error,
-            CommitStatusState::Failure,
-            CommitStatusState::Pending,
-            CommitStatusState::Unknown,
-        ]
-        .into_iter()
-        .find(|s| states.contains(s))
-        .unwrap_or(CommitStatusState::Success);
+        let (sha, server_state) = first.unwrap_or_default();
+        let state = if checks.is_empty() {
+            CommitStatusState::parse_loose(&server_state)
+        } else {
+            [
+                CommitStatusState::Error,
+                CommitStatusState::Failure,
+                CommitStatusState::Pending,
+                CommitStatusState::Unknown,
+            ]
+            .into_iter()
+            .find(|state| checks.iter().any(|check| check.state == *state))
+            .unwrap_or(CommitStatusState::Success)
+        };
         Ok(CommitStatus { sha, state, checks })
     }
 

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::http::{
     AuthScheme, HttpClient, encode_file_path, encode_segment, header_map, resolve_token,
+    retry_at_from_headers,
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -62,14 +63,26 @@ impl GitHubRepository {
         Self { http, repo_ref }
     }
 
-    /// Map the `errors` of a GraphQL answer, which GitHub sends with HTTP 200, onto [`Error`].
-    fn check_graphql_errors(&self, operation: &str, resp: &serde_json::Value) -> Result<()> {
+    /// Send a GraphQL request, mapping the `errors` GitHub reports with HTTP 200 onto [`Error`].
+    async fn graphql(
+        &self,
+        operation: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let path = self
+            .repo_ref
+            .api_base_url
+            .strip_suffix("/api/v3")
+            .map(|prefix| format!("{prefix}/api/graphql"))
+            .unwrap_or_else(|| "/graphql".to_string());
+        let (resp, headers): (serde_json::Value, _) =
+            self.http.post_json_with_headers(&path, payload).await?;
         let Some(errors) = resp
             .get("errors")
             .and_then(|e| e.as_array())
             .filter(|e| !e.is_empty())
         else {
-            return Ok(());
+            return Ok(resp);
         };
         let has_type = |wanted: &str| {
             errors
@@ -84,12 +97,15 @@ impl GitHubRepository {
         Err(
             if has_type("RATE_LIMITED") || message.to_ascii_lowercase().contains("rate limit") {
                 Error::RateLimited {
-                    reset_at: self.http.last_rate_limit().and_then(|r| r.reset_at),
+                    reset_at: retry_at_from_headers(&headers),
                     message,
                 }
             } else if has_type("NOT_FOUND") {
                 Error::NotFound(message)
-            } else if has_type("FORBIDDEN") {
+            } else if ["FORBIDDEN", "INSUFFICIENT_SCOPES", "UNAUTHORIZED"]
+                .into_iter()
+                .any(has_type)
+            {
                 Error::Auth(message)
             } else {
                 Error::Decode {
@@ -1765,12 +1781,6 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
-        let gql_path = self
-            .repo_ref
-            .api_base_url
-            .strip_suffix("/api/v3")
-            .map(|prefix| format!("{prefix}/api/graphql"))
-            .unwrap_or_else(|| "/graphql".to_string());
         let query = r#"query($owner: String!, $name: String!, $number: Int!, $after: String) {
             repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
@@ -1812,8 +1822,7 @@ impl ForgeRepository for GitHubRepository {
                     "after": cursor,
                 }
             });
-            let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-            self.check_graphql_errors("reviewThreads", &resp)?;
+            let resp = self.graphql("reviewThreads", &payload).await?;
             if resp
                 .pointer("/data/repository/pullRequest")
                 .is_some_and(serde_json::Value::is_null)
@@ -1958,12 +1967,6 @@ impl ForgeRepository for GitHubRepository {
             let raw: GhComment = self.http.post_json(&path, &Body { body }).await?;
             return Ok(raw.into_model());
         }
-        let gql_path = self
-            .repo_ref
-            .api_base_url
-            .strip_suffix("/api/v3")
-            .map(|prefix| format!("{prefix}/api/graphql"))
-            .unwrap_or_else(|| "/graphql".to_string());
         let mutation = r#"mutation($threadId: ID!, $body: String!) {
             addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
                 comment {
@@ -1981,8 +1984,9 @@ impl ForgeRepository for GitHubRepository {
             "query": mutation,
             "variables": { "threadId": trimmed, "body": body }
         });
-        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-        self.check_graphql_errors("addPullRequestReviewThreadReply", &resp)?;
+        let resp = self
+            .graphql("addPullRequestReviewThreadReply", &payload)
+            .await?;
         let c = resp
             .pointer("/data/addPullRequestReviewThreadReply/comment")
             .ok_or_else(|| Error::Decode {
@@ -2052,12 +2056,6 @@ impl ForgeRepository for GitHubRepository {
         thread_id: &str,
         resolved: bool,
     ) -> Result<()> {
-        let gql_path = self
-            .repo_ref
-            .api_base_url
-            .strip_suffix("/api/v3")
-            .map(|prefix| format!("{prefix}/api/graphql"))
-            .unwrap_or_else(|| "/graphql".to_string());
         let mutation = if resolved {
             r#"mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } } }"#
         } else {
@@ -2067,8 +2065,7 @@ impl ForgeRepository for GitHubRepository {
             "query": mutation,
             "variables": { "threadId": thread_id }
         });
-        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-        self.check_graphql_errors("resolveReviewThread", &resp)?;
+        self.graphql("resolveReviewThread", &payload).await?;
         Ok(())
     }
 

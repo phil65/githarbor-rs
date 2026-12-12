@@ -869,6 +869,7 @@ async fn gitea_owner_list_repository_summaries_dirty_gate() {
     assert!(clean.unchanged);
 }
 
+#[tokio::test]
 async fn gitea_commit_status_counts_every_page() {
     let server = MockServer::start().await;
     let statuses = |range: std::ops::Range<usize>, status: &str| -> Vec<serde_json::Value> {
@@ -876,17 +877,23 @@ async fn gitea_commit_status_counts_every_page() {
             .map(|i| serde_json::json!({"context": format!("ci/{i}"), "status": status}))
             .collect()
     };
-    // Each answer's `state` covers its own page only.
+    // Each answer's `state` and `total_count` cover its own page only, and this server serves 30
+    // entries at most.
     for (page, state, entries) in [
-        ("1", "success", statuses(0..50, "success")),
-        ("2", "failure", statuses(50..53, "failure")),
+        ("1", "success", statuses(0..30, "success")),
+        ("2", "failure", statuses(30..33, "failure")),
     ] {
         Mock::given(method("GET"))
             .and(path("/repos/forgejo/forgejo/commits/abc/status"))
             .and(query_param("page", page))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "sha": "abc", "state": state, "statuses": entries, "total_count": entries.len()
-            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", "33")
+                    .set_body_json(serde_json::json!({
+                        "sha": "abc", "state": state, "statuses": entries,
+                        "total_count": entries.len()
+                    })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -899,6 +906,6 @@ async fn gitea_commit_status_counts_every_page() {
     )
     .unwrap();
     let status = repo.get_commit_status("abc").await.unwrap();
-    assert_eq!(status.checks.len(), 53);
+    assert_eq!(status.checks.len(), 33);
     assert_eq!(status.state, CommitStatusState::Failure);
 }

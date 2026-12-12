@@ -1296,6 +1296,7 @@ async fn github_owner_list_repository_summaries_graphql() {
     assert_eq!(s.languages, vec!["Python", "Rust"]);
 }
 
+#[tokio::test]
 async fn github_commit_status_counts_every_page() {
     let server = MockServer::start().await;
     let status_path = "/repos/phil65/githarbor/commits/abc/status";
@@ -1464,6 +1465,10 @@ async fn github_graphql_errors_keep_their_meaning() {
             "FORBIDDEN",
             "Resource not accessible by personal access token",
         ),
+        (
+            "INSUFFICIENT_SCOPES",
+            "Your token has not been granted the required scopes.",
+        ),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1498,9 +1503,11 @@ async fn github_graphql_errors_keep_their_meaning() {
         ] {
             match (kind, err) {
                 ("RATE_LIMITED", Error::RateLimited { reset_at, .. }) => {
-                    assert_eq!(reset_at.unwrap().timestamp(), 1_893_456_000);
+                    let off = reset_at.unwrap().timestamp() - 1_893_456_000;
+                    assert!(off.abs() <= 2, "{off}");
                 }
-                ("NOT_FOUND", Error::NotFound(_)) | ("FORBIDDEN", Error::Auth(_)) => {}
+                ("NOT_FOUND", Error::NotFound(_))
+                | ("FORBIDDEN" | "INSUFFICIENT_SCOPES", Error::Auth(_)) => {}
                 (kind, err) => panic!("{kind} became {err:?}"),
             }
         }

@@ -804,6 +804,23 @@ impl HttpClient {
         decode_json(path, resp).await
     }
 
+    /// Like [`Self::post_json`], also returning the response headers.
+    pub async fn post_json_with_headers<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<(T, HeaderMap)> {
+        let val = serde_json::to_value(body).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: e.to_string(),
+        })?;
+        let resp = self
+            .send_raw(Method::POST, path, &[], Some(&val), None)
+            .await?;
+        let headers = resp.headers().clone();
+        Ok((decode_json(path, resp).await?, headers))
+    }
+
     pub async fn post_empty(&self, path: &str, body: Option<&serde_json::Value>) -> Result<()> {
         self.send_raw(Method::POST, path, &[], body, None).await?;
         Ok(())
@@ -1425,6 +1442,12 @@ pub fn parse_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// When a rate-limited request may be sent again: `Retry-After`, else the quota's reset time.
+pub fn retry_at_from_headers(headers: &HeaderMap) -> Option<DateTime<Utc>> {
+    let wait = chrono::TimeDelta::from_std(parse_retry_after(headers)?).ok()?;
+    Utc::now().checked_add_signed(wait)
+}
+
 async fn map_error_response(resp: Response) -> Error {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -1444,11 +1467,9 @@ async fn map_error_response(resp: Response) -> Error {
                 || rl.is_some_and(|r| r.remaining == 0)
                 || message.to_ascii_lowercase().contains("rate limit")))
     {
-        let reset_at = rl.and_then(|r| r.reset_at).or_else(|| {
-            parse_retry_after(&headers)
-                .and_then(|d| chrono::TimeDelta::from_std(d).ok())
-                .map(|delta| Utc::now() + delta)
-        });
+        let reset_at = rl
+            .and_then(|r| r.reset_at)
+            .or_else(|| retry_at_from_headers(&headers));
         return Error::RateLimited { reset_at, message };
     }
 
