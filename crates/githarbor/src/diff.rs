@@ -10,6 +10,7 @@ pub enum FileChangeKind {
     Added,
     Modified,
     Deleted,
+    Renamed { old_path: String },
 }
 
 /// Single line inside a unified diff hunk.
@@ -46,26 +47,55 @@ fn strip_diff_prefix(raw: &str) -> String {
     let unquoted;
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
+        let mut raw_bytes = Vec::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                match bytes[idx + 1] {
+                    b'"' => {
+                        raw_bytes.push(b'"');
+                        idx += 2;
                     }
-                    None => out.push('\\'),
+                    b'\\' => {
+                        raw_bytes.push(b'\\');
+                        idx += 2;
+                    }
+                    b't' => {
+                        raw_bytes.push(b'\t');
+                        idx += 2;
+                    }
+                    b'n' => {
+                        raw_bytes.push(b'\n');
+                        idx += 2;
+                    }
+                    b'r' => {
+                        raw_bytes.push(b'\r');
+                        idx += 2;
+                    }
+                    b'0'..=b'3'
+                        if idx + 3 < bytes.len()
+                            && matches!(bytes[idx + 2], b'0'..=b'7')
+                            && matches!(bytes[idx + 3], b'0'..=b'7') =>
+                    {
+                        let val = ((bytes[idx + 1] - b'0') << 6)
+                            | ((bytes[idx + 2] - b'0') << 3)
+                            | (bytes[idx + 3] - b'0');
+                        raw_bytes.push(val);
+                        idx += 4;
+                    }
+                    other => {
+                        raw_bytes.push(b'\\');
+                        raw_bytes.push(other);
+                        idx += 2;
+                    }
                 }
             } else {
-                out.push(c);
+                raw_bytes.push(bytes[idx]);
+                idx += 1;
             }
         }
-        unquoted = out;
+        unquoted = String::from_utf8_lossy(&raw_bytes).into_owned();
         trimmed = &unquoted;
     }
     trimmed
@@ -136,6 +166,8 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
             (FileChangeKind::Added, new_path)
         } else if new_path == "/dev/null" {
             (FileChangeKind::Deleted, old_path)
+        } else if old_path != new_path {
+            (FileChangeKind::Renamed { old_path }, new_path)
         } else {
             (FileChangeKind::Modified, new_path)
         };
@@ -145,24 +177,38 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
             let (old_start, old_count, new_start, new_count) = parse_hunk_header(lines[i])?;
             i += 1;
             let mut hunk_lines = Vec::new();
+            let mut old_rem = old_count;
+            let mut new_rem = new_count;
             while i < lines.len() {
                 let l = lines[i];
-                if l.starts_with("@@ ") || l.starts_with("diff --git ") || l.starts_with("--- ") {
-                    break;
-                }
                 if l.starts_with('\\') {
                     // "\ No newline at end of file"
                     i += 1;
                     continue;
                 }
+                if old_rem == 0 && new_rem == 0 {
+                    break;
+                }
                 if let Some(rest) = l.strip_prefix(' ') {
                     hunk_lines.push(HunkLine::Context(rest.to_string()));
+                    old_rem = old_rem.saturating_sub(1);
+                    new_rem = new_rem.saturating_sub(1);
                 } else if let Some(rest) = l.strip_prefix('-') {
+                    if old_rem == 0 {
+                        break;
+                    }
                     hunk_lines.push(HunkLine::Remove(rest.to_string()));
+                    old_rem = old_rem.saturating_sub(1);
                 } else if let Some(rest) = l.strip_prefix('+') {
+                    if new_rem == 0 {
+                        break;
+                    }
                     hunk_lines.push(HunkLine::Add(rest.to_string()));
-                } else if l.is_empty() {
+                    new_rem = new_rem.saturating_sub(1);
+                } else if l.is_empty() && old_rem > 0 && new_rem > 0 {
                     hunk_lines.push(HunkLine::Context(String::new()));
+                    old_rem = old_rem.saturating_sub(1);
+                    new_rem = new_rem.saturating_sub(1);
                 } else {
                     break;
                 }
@@ -204,7 +250,13 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
     let mut orig_idx: usize = 0; // 0-based index into orig_lines
 
     for hunk in hunks {
-        let target_idx = hunk.old_start.saturating_sub(1);
+        // In unified diff format, when `old_count == 0` (zero-context insertion), `old_start`
+        // denotes the 1-based line *after* which to insert (`0` = before line 1).
+        let target_idx = if hunk.old_count == 0 {
+            hunk.old_start
+        } else {
+            hunk.old_start.saturating_sub(1)
+        };
         if target_idx < orig_idx {
             return Err(Error::Diff("overlapping hunks in patch".into()));
         }
@@ -330,6 +382,28 @@ pub(crate) async fn create_pr_from_diff(
                     path: patch.path.clone(),
                     content: updated.into_bytes(),
                     message: format!("Update {}", patch.path),
+                    existing_sha: existing.sha,
+                });
+            }
+            FileChangeKind::Renamed { ref old_path } => {
+                let existing = repo.get_file(old_path, Some(&base.sha)).await?;
+                let content = if patch.hunks.is_empty() {
+                    existing.bytes.clone()
+                } else {
+                    let orig_text = existing.text().map_err(|e| {
+                        Error::Diff(format!("file '{old_path}' is not valid UTF-8: {e}"))
+                    })?;
+                    apply_hunks(orig_text, &patch.hunks)?.into_bytes()
+                };
+                planned.push(PlannedChange::Upsert {
+                    path: patch.path.clone(),
+                    content,
+                    message: format!("Rename {old_path} to {}", patch.path),
+                    existing_sha: None,
+                });
+                planned.push(PlannedChange::Delete {
+                    path: old_path.clone(),
+                    message: format!("Rename {old_path} to {}", patch.path),
                     existing_sha: existing.sha,
                 });
             }
@@ -519,6 +593,7 @@ diff --git a/old.txt b/old.txt
         assert_eq!(updated, "first\r\nSECOND\r\n");
     }
 
+    #[cfg(feature = "github")]
     #[tokio::test]
     async fn pr_from_diff_prevalidates_before_creating_branch() {
         use crate::{ClientOptions, open_url};
@@ -577,5 +652,33 @@ diff --git a/old.txt b/old.txt
             .unwrap_err();
 
         assert!(matches!(err, Error::Diff(_)));
+    }
+
+    #[test]
+    fn parses_deleted_double_dash_lines_zero_context_inserts_and_renames() {
+        // 1. Deleting a line starting with "-- " must not terminate the hunk.
+        let sql_diff = "--- a/query.sql\n+++ b/query.sql\n@@ -1,3 +1,2 @@\n SELECT 1;\n--- old comment\n SELECT 2;\n";
+        let patches = parse_unified_diff(sql_diff).unwrap();
+        assert_eq!(patches.len(), 1);
+        let applied =
+            apply_hunks("SELECT 1;\n-- old comment\nSELECT 2;\n", &patches[0].hunks).unwrap();
+        assert_eq!(applied, "SELECT 1;\nSELECT 2;\n");
+
+        // 2. Zero-context insertion (old_count == 0) inserts AFTER old_start.
+        let zero_ctx = "--- a/list.txt\n+++ b/list.txt\n@@ -2,0 +3,1 @@\n+inserted\n";
+        let patches = parse_unified_diff(zero_ctx).unwrap();
+        let applied = apply_hunks("line1\nline2\nline3\n", &patches[0].hunks).unwrap();
+        assert_eq!(applied, "line1\nline2\ninserted\nline3\n");
+
+        // 3. Octal UTF-8 path escapes and renames.
+        let rename_diff = "--- \"a/caf\\303\\251.txt\"\n+++ \"b/menu/caf\\303\\251.txt\"\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+        let patches = parse_unified_diff(rename_diff).unwrap();
+        assert_eq!(
+            patches[0].kind,
+            FileChangeKind::Renamed {
+                old_path: "café.txt".to_string()
+            }
+        );
+        assert_eq!(patches[0].path, "menu/café.txt");
     }
 }

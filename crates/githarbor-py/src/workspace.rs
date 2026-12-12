@@ -40,37 +40,40 @@ impl PyWorkspace {
         }
     }
 
-    fn current_branch(&self) -> PyResult<Option<String>> {
-        self.inner.current_branch().map_err(err_to_py)
+    fn current_branch(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.detach(|| self.inner.current_branch()).map_err(err_to_py)
     }
 
-    fn head_sha(&self) -> PyResult<Option<String>> {
-        self.inner.head_sha().map_err(err_to_py)
+    fn head_sha(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        py.detach(|| self.inner.head_sha()).map_err(err_to_py)
     }
 
-    fn local_branches(&self) -> PyResult<Vec<String>> {
-        self.inner.local_branches().map_err(err_to_py)
+    fn local_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        py.detach(|| self.inner.local_branches()).map_err(err_to_py)
     }
 
-    fn local_tags(&self) -> PyResult<Vec<String>> {
-        self.inner.local_tags().map_err(err_to_py)
+    fn local_tags(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        py.detach(|| self.inner.local_tags()).map_err(err_to_py)
     }
 
-    fn is_dirty(&self) -> PyResult<bool> {
-        self.inner.is_dirty().map_err(err_to_py)
+    fn is_dirty(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| self.inner.is_dirty()).map_err(err_to_py)
     }
 
-    fn status(&self) -> PyResult<PyWorkspaceStatus> {
-        self.inner
-            .status()
+    fn status(&self, py: Python<'_>) -> PyResult<PyWorkspaceStatus> {
+        py.detach(|| self.inner.status())
             .map(PyWorkspaceStatus::from)
             .map_err(err_to_py)
     }
 
     #[pyo3(signature = (*, base_ref = None, include_untracked = false))]
-    fn local_diff(&self, base_ref: Option<&str>, include_untracked: bool) -> PyResult<String> {
-        self.inner
-            .local_diff(base_ref, include_untracked)
+    fn local_diff(
+        &self,
+        py: Python<'_>,
+        base_ref: Option<&str>,
+        include_untracked: bool,
+    ) -> PyResult<String> {
+        py.detach(|| self.inner.local_diff(base_ref, include_untracked))
             .map_err(err_to_py)
     }
 

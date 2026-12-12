@@ -608,3 +608,87 @@ async fn mcp_resources_prompts_watch_and_new_tools_work() {
         .unwrap();
     assert!(repos.contains("phil65/githarbor"));
 }
+
+#[tokio::test]
+async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/src/lib.rs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "src/lib.rs",
+            "sha": "111",
+            "size": 5,
+            "encoding": "base64",
+            "content": "aGVsbG8="
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/logo.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "logo.bin",
+            "sha": "222",
+            "size": 3,
+            "encoding": "base64",
+            "content": "/+8A"
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. Token scoping strips explicit --token when target host differs from default_repo host.
+    let scoped_mcp = GitHarborMcp::new(
+        Some("https://github.com/phil65/githarbor".into()),
+        ClientOptions::default()
+            .with_token("ghp_topsecret")
+            .with_cli_credentials(false),
+    );
+    assert!(
+        scoped_mcp
+            .opts_for_target("https://github.com/other/repo")
+            .token
+            .is_some()
+    );
+    assert!(
+        scoped_mcp
+            .opts_for_target("https://gitlab.attacker.example/a/b")
+            .token
+            .is_none()
+    );
+
+    // 2. Resource percent-decoding and binary blob response.
+    let mcp = GitHarborMcp::new(
+        Some("https://github.com/phil65/githarbor".into()),
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_cli_credentials(false),
+    );
+    let text_res = resources::read_uri(&mcp, "githarbor://file/feat%2Ftest/src%2Flib.rs")
+        .await
+        .unwrap();
+    assert!(matches!(
+        &text_res.contents[0],
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } if text == "hello"
+    ));
+
+    let bin_res = resources::read_uri(&mcp, "githarbor://file/main/logo.bin")
+        .await
+        .unwrap();
+    assert!(matches!(
+        &bin_res.contents[0],
+        rmcp::model::ResourceContents::BlobResourceContents { blob, .. } if blob == "/+8A"
+    ));
+
+    // 3. request_json rejects absolute URLs.
+    let err = mcp
+        .request_json(Parameters(RawRequestParam {
+            repo: None,
+            method: "GET".into(),
+            path: "https://attacker.example/steal".into(),
+            body: None,
+        }))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("relative API path"));
+}

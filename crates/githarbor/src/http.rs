@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,9 +14,18 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
+/// GitLab Rails router treats trailing `.ext` on path segments as a format extension unless `.`
+/// is percent-encoded (`%2E`).
+const GITLAB_PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
+
 /// Percent-encode a single URL path segment (preserves `-`, `_`, `.`, `~`; encodes `/`).
 pub fn encode_segment(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
+}
+
+/// Percent-encode a single GitLab URL path segment (also encodes `.` as `%2E`).
+pub fn encode_gitlab_segment(s: &str) -> String {
+    utf8_percent_encode(s, GITLAB_PATH_SEGMENT).to_string()
 }
 
 /// Percent-encode a `/` separated file path segment-by-segment.
@@ -85,20 +94,26 @@ pub fn resolve_token(
         return Some(token.clone());
     }
 
-    if is_default_host {
+    if is_default_host && opts.base_url.is_none() {
+        let lower_host = host.to_ascii_lowercase();
         let env_vars: &[&str] = match forge {
             ForgeKind::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
             ForgeKind::GitLab => &["GITLAB_TOKEN"],
-            ForgeKind::Gitea => &["CODEBERG_TOKEN", "FORGEJO_TOKEN", "GITEA_TOKEN"],
+            ForgeKind::Gitea => match lower_host.as_str() {
+                "codeberg.org" | "www.codeberg.org" => &["CODEBERG_TOKEN", "FORGEJO_TOKEN"],
+                "gitea.com" | "www.gitea.com" => &["GITEA_TOKEN"],
+                _ => &[],
+            },
             ForgeKind::Gitly => &["GITLY_TOKEN"],
             ForgeKind::GitCafe => &["GITCAFE_TOKEN", "CAFE_TOKEN"],
         };
 
         for var in env_vars {
-            if let Ok(val) = std::env::var(var)
-                && !val.trim().is_empty()
-            {
-                return Some(SecretString::from(val));
+            if let Ok(val) = std::env::var(var) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(SecretString::from(trimmed.to_string()));
+                }
             }
         }
     }
@@ -221,6 +236,9 @@ impl EtagCache {
 #[derive(Clone)]
 pub struct HttpClient {
     client: reqwest::Client,
+    no_redirect_client: Arc<OnceLock<reqwest::Client>>,
+    user_agent: String,
+    timeout: Duration,
     base_url: String,
     auth_scheme: AuthScheme,
     token: Option<SecretString>,
@@ -239,7 +257,11 @@ impl HttpClient {
         extra_headers: HeaderMap,
         opts: &ClientOptions,
     ) -> Result<Self> {
-        let user_agent = opts.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+        let user_agent = opts
+            .user_agent
+            .as_deref()
+            .unwrap_or(DEFAULT_USER_AGENT)
+            .to_string();
         // `reqwest` automatically strips standard `Authorization` headers on cross-origin
         // redirects (preserving GitHub's 302 job-log downloads to Azure Blob Storage), but does
         // NOT strip custom headers like GitLab's `PRIVATE-TOKEN`. Refuse cross-origin redirects
@@ -263,13 +285,16 @@ impl HttpClient {
             attempt.follow()
         });
         let client = reqwest::Client::builder()
-            .user_agent(user_agent)
+            .user_agent(&user_agent)
             .timeout(opts.timeout)
             .redirect(redirect_policy)
             .build()?;
 
         Ok(Self {
             client,
+            no_redirect_client: Arc::new(OnceLock::new()),
+            user_agent,
+            timeout: opts.timeout,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             auth_scheme,
             token,
@@ -285,6 +310,19 @@ impl HttpClient {
                 )))
             }),
         })
+    }
+
+    fn no_redirect_client(&self) -> Result<&reqwest::Client> {
+        if let Some(c) = self.no_redirect_client.get() {
+            return Ok(c);
+        }
+        let built = reqwest::Client::builder()
+            .user_agent(&self.user_agent)
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let _ = self.no_redirect_client.set(built);
+        Ok(self.no_redirect_client.get().expect("just initialized"))
     }
 
     #[cfg(test)]
@@ -329,6 +367,7 @@ impl HttpClient {
         &self,
         mut req: reqwest::RequestBuilder,
         overrides: Option<&HeaderMap>,
+        include_auth: bool,
     ) -> reqwest::RequestBuilder {
         for (name, value) in &self.extra_headers {
             if overrides.is_some_and(|o| o.contains_key(name)) {
@@ -341,13 +380,19 @@ impl HttpClient {
                 req = req.header(name, value);
             }
         }
-        if let Some(ref secret) = self.token {
+        if include_auth && let Some(ref secret) = self.token {
             let raw = secret.expose_secret();
-            req = match self.auth_scheme {
-                AuthScheme::Bearer => req.header("Authorization", format!("Bearer {raw}")),
-                AuthScheme::PrivateToken => req.header("PRIVATE-TOKEN", raw),
-                AuthScheme::Token => req.header("Authorization", format!("token {raw}")),
+            let (header_name, header_val) = match self.auth_scheme {
+                AuthScheme::Bearer => ("Authorization", format!("Bearer {raw}")),
+                AuthScheme::PrivateToken => ("PRIVATE-TOKEN", raw.to_string()),
+                AuthScheme::Token => ("Authorization", format!("token {raw}")),
             };
+            if let Ok(mut hv) = HeaderValue::from_str(&header_val) {
+                hv.set_sensitive(true);
+                req = req.header(header_name, hv);
+            } else {
+                req = req.header(header_name, header_val);
+            }
         }
         req
     }
@@ -361,6 +406,8 @@ impl HttpClient {
     }
 
     /// Execute an HTTP request with retry handling for idempotent `GET` requests.
+    ///
+    /// Credentials are only attached when the resolved URL shares origin with `self.base_url`.
     async fn send_raw(
         &self,
         method: Method,
@@ -370,12 +417,17 @@ impl HttpClient {
         extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
         let url = self.build_url(path_or_url);
+        let include_auth = same_origin(&self.base_url, &url);
         let idempotent = method == Method::GET || method == Method::HEAD;
-        let max_attempts = if idempotent { self.max_retries + 1 } else { 1 };
+        let max_attempts = if idempotent {
+            self.max_retries.saturating_add(1)
+        } else {
+            1
+        };
 
         for attempt in 0..max_attempts {
             let mut req = self.client.request(method.clone(), &url);
-            req = self.apply_headers(req, extra_req_headers);
+            req = self.apply_headers(req, extra_req_headers, include_auth);
             if !query.is_empty() {
                 req = req.query(query);
             }
@@ -425,14 +477,10 @@ impl HttpClient {
         let mut key = self.build_url(path);
         if !query.is_empty() {
             key.push('?');
-            for (i, (k, v)) in query.iter().enumerate() {
-                if i > 0 {
-                    key.push('&');
-                }
-                key.push_str(k);
-                key.push('=');
-                key.push_str(v);
-            }
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
+                .finish();
+            key.push_str(&encoded);
         }
         key
     }
@@ -509,9 +557,41 @@ impl HttpClient {
         Ok((data, headers))
     }
 
+    /// Fetch raw bytes, following cross-origin redirects without custom credentials (e.g. GitLab
+    /// artifact/log redirects to signed object-storage URLs).
     pub async fn get_bytes(&self, path_or_url: &str, query: &[(&str, String)]) -> Result<Vec<u8>> {
+        if self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken {
+            let resp = self
+                .send_get_following_redirects_safely(path_or_url, query, None)
+                .await?;
+            return Ok(resp.bytes().await?.to_vec());
+        }
         let resp = self
             .send_raw(Method::GET, path_or_url, query, None, None)
+            .await?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Fetch raw bytes from the API origin with an explicit `Accept` header (e.g. GitHub raw
+    /// contents for files > 1 MB without leaking credentials to another origin).
+    pub async fn get_bytes_with_accept(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        accept: &str,
+    ) -> Result<Vec<u8>> {
+        let mut hdrs = HeaderMap::new();
+        if let Ok(hv) = HeaderValue::from_str(accept) {
+            hdrs.insert(reqwest::header::ACCEPT, hv);
+        }
+        let resp = self
+            .send_raw(
+                Method::GET,
+                path,
+                query,
+                None,
+                (!hdrs.is_empty()).then_some(&hdrs),
+            )
             .await?;
         Ok(resp.bytes().await?.to_vec())
     }
@@ -523,16 +603,68 @@ impl HttpClient {
         {
             hdrs.insert(reqwest::header::ACCEPT, hv);
         }
+        let hdrs_opt = (!hdrs.is_empty()).then_some(&hdrs);
+        if self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken {
+            let resp = self
+                .send_get_following_redirects_safely(path, &[], hdrs_opt)
+                .await?;
+            return Ok(resp.text().await?);
+        }
         let resp = self
-            .send_raw(
-                Method::GET,
-                path,
-                &[],
-                None,
-                (!hdrs.is_empty()).then_some(&hdrs),
-            )
+            .send_raw(Method::GET, path, &[], None, hdrs_opt)
             .await?;
         Ok(resp.text().await?)
+    }
+
+    /// Manually follow up to 10 redirects for `GET`, dropping auth headers whenever a hop leaves
+    /// `self.base_url`'s origin. Used for `AuthScheme::PrivateToken` binary/text downloads where
+    /// the forge redirects to signed object storage (S3/GCS).
+    async fn send_get_following_redirects_safely(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        extra_req_headers: Option<&HeaderMap>,
+    ) -> Result<Response> {
+        let client = self.no_redirect_client()?;
+        let mut current_url = self.build_url(path_or_url);
+        let mut current_query = query;
+
+        for _hop in 0..=10 {
+            let include_auth = same_origin(&self.base_url, &current_url);
+            let mut req = client.request(Method::GET, &current_url);
+            req = self.apply_headers(req, extra_req_headers, include_auth);
+            if !current_query.is_empty() {
+                req = req.query(current_query);
+            }
+            let resp = req.send().await.map_err(Error::Http)?;
+            if include_auth {
+                self.record_rate_limit(resp.headers());
+            }
+            let status = resp.status();
+            if status.is_redirection()
+                && let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+            {
+                let base = url::Url::parse(&current_url).map_err(|e| {
+                    Error::InvalidUrl(format!("invalid redirect base '{current_url}': {e}"))
+                })?;
+                let next = base.join(loc).map_err(|e| {
+                    Error::InvalidUrl(format!("invalid redirect target '{loc}': {e}"))
+                })?;
+                current_url = next.to_string();
+                current_query = &[];
+                continue;
+            }
+            if status.is_success() {
+                return Ok(resp);
+            }
+            return Err(map_error_response(resp).await);
+        }
+        Err(Error::Validation(format!(
+            "too many redirects fetching '{path_or_url}'"
+        )))
     }
 
     pub async fn get_json_with_accept<T: DeserializeOwned>(
@@ -586,7 +718,7 @@ impl HttpClient {
     ) -> Result<T> {
         let url = self.build_url(path_or_url);
         let mut req = self.client.request(method, &url);
-        req = self.apply_headers(req, None);
+        req = self.apply_headers(req, None, true);
         req = req.header(reqwest::header::CONTENT_TYPE, content_type);
         if !query.is_empty() {
             req = req.query(query);
@@ -642,7 +774,7 @@ impl HttpClient {
             .finish();
         let url = self.build_url(path);
         let mut req = self.client.request(Method::POST, &url);
-        req = self.apply_headers(req, None);
+        req = self.apply_headers(req, None, true);
         req = req.header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
@@ -736,15 +868,33 @@ impl HttpClient {
     }
 
     /// Raw escape hatch: execute an arbitrary HTTP request against the forge REST base URL.
+    ///
+    /// Rejects absolute or cross-origin URLs so credentials are never sent to a third-party host.
     pub async fn request_json(
         &self,
         method: &str,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
+        let trimmed = path.trim();
+        if trimmed.contains("://")
+            || trimmed.starts_with("//")
+            || trimmed.contains('\r')
+            || trimmed.contains('\n')
+        {
+            return Err(Error::Validation(format!(
+                "request_json requires a relative API path, got '{path}'"
+            )));
+        }
+        let resolved = self.build_url(trimmed);
+        if !same_origin(&self.base_url, &resolved) {
+            return Err(Error::Validation(format!(
+                "refusing cross-origin request_json target: '{path}'"
+            )));
+        }
         let http_method = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| Error::Validation(format!("invalid HTTP method: '{method}'")))?;
-        let resp = self.send_raw(http_method, path, &[], body, None).await?;
+        let resp = self.send_raw(http_method, trimmed, &[], body, None).await?;
         let text = resp.text().await?;
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
@@ -753,6 +903,84 @@ impl HttpClient {
             context: path.to_string(),
             message: e.to_string(),
         })
+    }
+
+    /// Resolve a `Link: rel="next"` target against `self.base_url` and verify same-origin.
+    fn resolve_next_link(&self, next_url: &str) -> Result<String> {
+        let base = url::Url::parse(&format!("{}/", self.base_url))
+            .map_err(|e| Error::InvalidUrl(format!("invalid base URL '{}': {e}", self.base_url)))?;
+        let resolved = base
+            .join(next_url)
+            .map_err(|e| Error::Validation(format!("invalid pagination link '{next_url}': {e}")))?;
+        let resolved_str = resolved.to_string();
+        if !same_origin(&self.base_url, &resolved_str) {
+            return Err(Error::Validation(format!(
+                "refusing to follow cross-origin pagination link: '{next_url}'"
+            )));
+        }
+        Ok(resolved_str)
+    }
+
+    async fn get_json_vec_with_headers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<(Vec<T>, HeaderMap)> {
+        let key = self.cache_key(path, query);
+        let cached = self
+            .etag_cache
+            .as_ref()
+            .and_then(|c| c.write().ok()?.get(&key));
+
+        let mut req_headers = HeaderMap::new();
+        if let Some(ref entry) = cached
+            && let Ok(hv) = HeaderValue::from_str(&entry.etag)
+        {
+            req_headers.insert(IF_NONE_MATCH, hv);
+        }
+
+        let resp = self
+            .send_raw(
+                Method::GET,
+                path,
+                query,
+                None,
+                (!req_headers.is_empty()).then_some(&req_headers),
+            )
+            .await?;
+
+        if resp.status() == StatusCode::NO_CONTENT {
+            return Ok((Vec::new(), resp.headers().clone()));
+        }
+
+        if resp.status() == StatusCode::NOT_MODIFIED
+            && let Some(entry) = cached
+        {
+            let data = serde_json::from_str(&entry.body).map_err(|e| Error::Decode {
+                context: path.to_string(),
+                message: e.to_string(),
+            })?;
+            return Ok((data, entry.headers));
+        }
+
+        let headers = resp.headers().clone();
+        let text = resp.text().await?;
+        if text.trim().is_empty() {
+            return Ok((Vec::new(), headers));
+        }
+
+        if let Some(ref cache) = self.etag_cache
+            && let Some(etag) = headers.get(ETAG).and_then(|v| v.to_str().ok())
+            && let Ok(mut cache) = cache.write()
+        {
+            cache.insert(key, etag.to_string(), text.clone(), headers.clone());
+        }
+
+        let data = serde_json::from_str(&text).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: format!("{e} (body prefix: {})", truncate_preview(&text, 200)),
+        })?;
+        Ok((data, headers))
     }
 
     /// Paginate a JSON array endpoint using RFC 5988 `Link: <...>; rel="next"` headers
@@ -786,11 +1014,12 @@ impl HttpClient {
             return Ok(Vec::new());
         }
         let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
         let mut next_target = Some((path.to_string(), query.to_vec()));
 
         while let Some((target, q)) = next_target.take() {
             let (page, headers): (Vec<T>, HeaderMap) =
-                self.get_json_with_headers(&target, &q).await?;
+                self.get_json_vec_with_headers(&target, &q).await?;
             let page_empty = page.is_empty();
             for item in page {
                 if predicate(&item) {
@@ -806,14 +1035,63 @@ impl HttpClient {
                 break;
             }
             if let Some(next_url) = parse_next_link(&headers) {
-                if (next_url.starts_with("http://") || next_url.starts_with("https://"))
-                    && !same_origin(&self.base_url, &next_url)
-                {
+                let resolved = self.resolve_next_link(&next_url)?;
+                if !seen_urls.insert(resolved.clone()) {
                     return Err(Error::Validation(format!(
-                        "refusing to follow cross-origin pagination link: '{next_url}'"
+                        "server returned a repeated pagination link: '{resolved}'"
                     )));
                 }
-                next_target = Some((next_url, Vec::new()));
+                next_target = Some((resolved, Vec::new()));
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Paginate an envelope JSON object endpoint (e.g. GitHub Actions `{ "workflow_runs": [...] }`
+    /// or Search `{ "items": [...] }`) using RFC 5988 `Link: rel="next"` headers.
+    pub async fn paginate_link_envelope<R, T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        limit: Option<usize>,
+        mut extract: F,
+    ) -> Result<Vec<T>>
+    where
+        R: DeserializeOwned,
+        F: FnMut(R) -> Vec<T>,
+    {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
+        let mut next_target = Some((path.to_string(), query.to_vec()));
+
+        while let Some((target, q)) = next_target.take() {
+            let (envelope, headers): (R, HeaderMap) =
+                self.get_json_with_headers(&target, &q).await?;
+            let page = extract(envelope);
+            let page_empty = page.is_empty();
+            for item in page {
+                results.push(item);
+                if let Some(max) = limit
+                    && results.len() >= max
+                {
+                    return Ok(results);
+                }
+            }
+            if page_empty {
+                break;
+            }
+            if let Some(next_url) = parse_next_link(&headers) {
+                let resolved = self.resolve_next_link(&next_url)?;
+                if !seen_urls.insert(resolved.clone()) {
+                    return Err(Error::Validation(format!(
+                        "server returned a repeated pagination link: '{resolved}'"
+                    )));
+                }
+                next_target = Some((resolved, Vec::new()));
             }
         }
 
@@ -848,9 +1126,11 @@ impl HttpClient {
             return Ok(Vec::new());
         }
         let mut results = Vec::new();
+        let mut seen_pages = HashSet::new();
         let mut page_num: Option<String> = Some("1".to_string());
 
         while let Some(page_str) = page_num.take() {
+            seen_pages.insert(page_str.clone());
             let mut query = base_query.to_vec();
             query.push(("page", page_str));
             if !query.iter().any(|(k, _)| *k == "per_page") {
@@ -858,7 +1138,7 @@ impl HttpClient {
             }
 
             let (page, headers): (Vec<T>, HeaderMap) =
-                self.get_json_with_headers(path, &query).await?;
+                self.get_json_vec_with_headers(path, &query).await?;
             let page_empty = page.is_empty();
             for item in page {
                 if predicate(&item) {
@@ -877,8 +1157,13 @@ impl HttpClient {
                 .get("x-next-page")
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "0")
             {
+                if seen_pages.contains(next) {
+                    return Err(Error::Validation(format!(
+                        "server returned a repeated pagination page: '{next}'"
+                    )));
+                }
                 page_num = Some(next.to_string());
             }
         }
@@ -962,6 +1247,27 @@ fn is_retryable_status(status: StatusCode) -> bool {
     )
 }
 
+fn parse_structured_ratelimit_state(
+    headers: &HeaderMap,
+) -> Option<(Option<String>, HashMap<String, u64>)> {
+    let current = headers.get("ratelimit")?.to_str().ok()?;
+    let first = current.split(',').next()?;
+    Some(parse_structured_params(first))
+}
+
+fn parse_structured_params(raw: &str) -> (Option<String>, HashMap<String, u64>) {
+    let mut parts = raw.split(';').map(str::trim);
+    let name = parts
+        .next()
+        .map(|n| n.trim_matches('"').to_string())
+        .filter(|n| !n.is_empty());
+    let values = parts
+        .filter_map(|p| p.split_once('='))
+        .filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse::<u64>().ok()?)))
+        .collect();
+    (name, values)
+}
+
 fn is_retryable_rate_limit(status: StatusCode, headers: &HeaderMap) -> bool {
     if status == StatusCode::TOO_MANY_REQUESTS {
         return true;
@@ -969,6 +1275,9 @@ fn is_retryable_rate_limit(status: StatusCode, headers: &HeaderMap) -> bool {
     status == StatusCode::FORBIDDEN
         && (headers.contains_key(RETRY_AFTER)
             || parse_u64_header(headers, &["x-ratelimit-remaining", "ratelimit-remaining"])
+                == Some(0)
+            || parse_structured_ratelimit_state(headers)
+                .and_then(|(_, vals)| vals.get("r").copied())
                 == Some(0))
 }
 
@@ -1004,6 +1313,11 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
             return Some(Duration::from_secs(reset_ts - now));
         }
     }
+    if let Some((_, vals)) = parse_structured_ratelimit_state(headers)
+        && let Some(&delta_secs) = vals.get("t")
+    {
+        return Some(Duration::from_secs(delta_secs));
+    }
     None
 }
 
@@ -1038,25 +1352,11 @@ pub fn parse_rate_limit_headers(headers: &HeaderMap) -> Option<RateLimit> {
 /// `RateLimit-Policy: "api";q=2000;w=60`, as sent by GitCafe). Both headers are required: the
 /// policy alone carries no remaining quota.
 fn parse_structured_rate_limit(headers: &HeaderMap) -> Option<RateLimit> {
-    fn params(raw: &str) -> (Option<String>, HashMap<String, u64>) {
-        let mut parts = raw.split(';').map(str::trim);
-        let name = parts
-            .next()
-            .map(|n| n.trim_matches('"').to_string())
-            .filter(|n| !n.is_empty());
-        let values = parts
-            .filter_map(|p| p.split_once('='))
-            .filter_map(|(k, v)| Some((k.trim().to_string(), v.trim().parse::<u64>().ok()?)))
-            .collect();
-        (name, values)
-    }
-    let current = headers.get("ratelimit")?.to_str().ok()?;
-    // A header may list several policies separated by commas; use the first one.
-    let (name, state) = params(current.split(',').next()?);
+    let (name, state) = parse_structured_ratelimit_state(headers)?;
     let remaining = *state.get("r")?;
     let policies = headers.get("ratelimit-policy")?.to_str().ok()?;
     let limit = policies.split(',').find_map(|p| {
-        let (pname, values) = params(p);
+        let (pname, values) = parse_structured_params(p);
         (name.is_none() || pname == name)
             .then(|| values.get("q").copied())
             .flatten()
@@ -1071,20 +1371,55 @@ fn parse_structured_rate_limit(headers: &HeaderMap) -> Option<RateLimit> {
     })
 }
 
-/// Parse `Link: <https://...>; rel="next"` header to extract the `rel="next"` URL.
+/// Split an RFC 5988 `Link` header value on commas that lie outside `<...>` and `"..."`.
+fn split_link_entries(raw: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_angles = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' if !in_angles => in_quotes = !in_quotes,
+            '<' if !in_quotes => in_angles = true,
+            '>' if !in_quotes => in_angles = false,
+            ',' if !in_angles && !in_quotes => {
+                entries.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&raw[start..]);
+    entries
+}
+
+/// Parse `Link: <https://...>; rel="next"` header(s) to extract the `rel="next"` URL.
 pub fn parse_next_link(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("link")?.to_str().ok()?;
-    for part in raw.split(',') {
-        let mut pieces = part.split(';');
-        let url_part = pieces.next()?.trim();
-        let is_next = pieces.any(|p| {
-            let p = p.trim();
-            p == r#"rel="next""# || p == "rel=next"
-        });
-        if is_next
-            && let Some(stripped) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
-        {
-            return Some(stripped.to_string());
+    for val in headers.get_all("link") {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in split_link_entries(raw) {
+            let trimmed = part.trim();
+            let Some(after_open) = trimmed.strip_prefix('<') else {
+                continue;
+            };
+            let Some((url_str, params)) = after_open.split_once('>') else {
+                continue;
+            };
+            let is_next = params.split(';').any(|p| {
+                let p = p.trim();
+                p.eq_ignore_ascii_case(r#"rel="next""#) || p.eq_ignore_ascii_case("rel=next")
+            });
+            if is_next {
+                return Some(url_str.to_string());
+            }
         }
     }
     None
@@ -1182,7 +1517,10 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         }
     }
 
-    // 2. GitLab (`/api/v4/version` returns 200 with `version` or 401 JSON on private instances)
+    // 2. GitLab (`/api/v4/version` returns 200 with `version`, GitLab headers, or 401 JSON on
+    //    private instances). Defer the generic 401 JSON match until after Gitly/GitCafe probes so
+    //    auth-gated non-GitLab servers aren't misidentified.
+    let mut gitlab_401_fallback = false;
     if let Ok(resp) = client.get(format!("{base}/api/v4/version")).send().await {
         let status = resp.status();
         let is_gitlab_hdr = resp.headers().contains_key("x-gitlab-meta")
@@ -1192,9 +1530,13 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         }
         if (status.is_success() || status == StatusCode::UNAUTHORIZED)
             && let Ok(val) = resp.json::<serde_json::Value>().await
-            && (val.get("version").is_some() || val.get("message").is_some())
         {
-            return Ok(ForgeKind::GitLab);
+            if status.is_success() && val.get("version").is_some() {
+                return Ok(ForgeKind::GitLab);
+            }
+            if status == StatusCode::UNAUTHORIZED && val.get("message").is_some() {
+                gitlab_401_fallback = true;
+            }
         }
     }
 
@@ -1202,7 +1544,15 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
     if let Ok(resp) = client.get(format!("{base}/api/v3/meta")).send().await {
         let has_gh_hdr = resp.headers().contains_key("x-github-request-id")
             || resp.headers().contains_key("x-github-enterprise-version");
-        if has_gh_hdr || resp.status().is_success() {
+        if has_gh_hdr {
+            return Ok(ForgeKind::GitHub);
+        }
+        if resp.status().is_success()
+            && let Ok(val) = resp.json::<serde_json::Value>().await
+            && (val.get("verifiable_password_authentication").is_some()
+                || val.get("hooks").is_some()
+                || val.get("git").is_some())
+        {
             return Ok(ForgeKind::GitHub);
         }
     }
@@ -1239,6 +1589,10 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         if is_cafe_problem || is_cafe_principal {
             return Ok(ForgeKind::GitCafe);
         }
+    }
+
+    if gitlab_401_fallback {
+        return Ok(ForgeKind::GitLab);
     }
 
     Err(Error::InvalidUrl(format!(
@@ -1968,5 +2322,122 @@ mod tests {
 
         let err = http.get_json::<Item>("/slow", &[]).await.unwrap_err();
         assert!(matches!(err, Error::Http(ref e) if e.is_timeout()));
+    }
+
+    #[tokio::test]
+    async fn request_json_rejects_absolute_and_cross_origin_urls() {
+        let server = MockServer::start().await;
+        let attacker = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/steal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(0)
+            .mount(&attacker)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            Some(SecretString::from("super-secret".to_string())),
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let abs = format!("{}/steal", attacker.uri());
+        let err = http.request_json("GET", &abs, None).await.unwrap_err();
+        assert!(matches!(err, Error::Validation(_)));
+
+        let err2 = http
+            .request_json("GET", "//attacker.example/steal", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, Error::Validation(_)));
+    }
+
+    #[test]
+    fn parse_next_link_handles_commas_in_urls_and_multiple_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "link",
+            HeaderValue::from_static(
+                r#"<https://example.com/issues?labels=bug,urgent&page=1>; rel="prev""#,
+            ),
+        );
+        headers.append(
+            "link",
+            HeaderValue::from_static(
+                r#"<https://example.com/issues?labels=bug,urgent&page=3>; rel="next""#,
+            ),
+        );
+        assert_eq!(
+            parse_next_link(&headers).as_deref(),
+            Some("https://example.com/issues?labels=bug,urgent&page=3")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_bytes_follows_cross_origin_redirect_without_private_token() {
+        let origin_server = MockServer::start().await;
+        let storage_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/projects/1/jobs/9/artifacts"))
+            .and(header("PRIVATE-TOKEN", "glpat-secret"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "Location",
+                format!("{}/signed/archive.zip", storage_server.uri()),
+            ))
+            .mount(&origin_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/signed/archive.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04ok".to_vec()))
+            .mount(&storage_server)
+            .await;
+
+        let http = HttpClient::new(
+            origin_server.uri(),
+            AuthScheme::PrivateToken,
+            Some(SecretString::from("glpat-secret".to_string())),
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let bytes = http
+            .get_bytes("/projects/1/jobs/9/artifacts", &[])
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"PK\x03\x04ok");
+
+        // Verify the storage server NEVER received PRIVATE-TOKEN!
+        let received = storage_server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert!(!received[0].headers.contains_key("private-token"));
+    }
+
+    #[tokio::test]
+    async fn max_retries_u32_max_does_not_overflow() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 42})))
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(u32::MAX),
+        )
+        .unwrap();
+
+        let item: Item = http.get_json("/ok", &[]).await.unwrap();
+        assert_eq!(item, Item { id: 42 });
     }
 }

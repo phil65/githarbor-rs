@@ -122,9 +122,15 @@ impl ForgeRepository for GitHubRepository {
 
     async fn get_contributors(&self, opts: &ListContributorsOpts) -> Result<Vec<User>> {
         let query = vec![("per_page", "100".to_string())];
+        // GitHub returns contributors ordered by commit count; when sorting by name we must fetch
+        // all pages before sorting and truncating to `opts.limit`.
+        let fetch_limit = match opts.sort_by {
+            ContributorSort::Commits => opts.limit,
+            ContributorSort::Name => None,
+        };
         let mut raw: Vec<GhContributor> = self
             .http
-            .paginate_link(&self.repo_path("/contributors"), &query, opts.limit)
+            .paginate_link(&self.repo_path("/contributors"), &query, fetch_limit)
             .await?;
 
         match opts.sort_by {
@@ -137,6 +143,9 @@ impl ForgeRepository for GitHubRepository {
                         .to_ascii_lowercase()
                         .cmp(&b.login.to_ascii_lowercase())
                 });
+                if let Some(max) = opts.limit {
+                    raw.truncate(max);
+                }
             }
         }
         Ok(raw.into_iter().map(GhContributor::into_model).collect())
@@ -412,14 +421,18 @@ impl ForgeRepository for GitHubRepository {
             "{query_str} repo:{}/{}",
             self.repo_ref.owner, self.repo_ref.name
         );
-        let per_page = opts.limit.unwrap_or(30).min(100).to_string();
+        let per_page = opts.limit.unwrap_or(100).clamp(1, 100).to_string();
         let query = vec![("q", q), ("per_page", per_page)];
-        let resp: GhSearchCommitsResp = self.http.get_json("/search/commits", &query).await?;
-        let mut commits: Vec<Commit> = resp.items.into_iter().map(GhCommit::into_model).collect();
-        if let Some(max) = opts.limit {
-            commits.truncate(max);
-        }
-        Ok(commits)
+        let raw: Vec<GhCommit> = self
+            .http
+            .paginate_link_envelope(
+                "/search/commits",
+                &query,
+                opts.limit,
+                |resp: GhSearchCommitsResp| resp.items,
+            )
+            .await?;
+        Ok(raw.into_iter().map(GhCommit::into_model).collect())
     }
 
     async fn get_file(&self, path: &str, git_ref: Option<&str>) -> Result<FileContent> {
@@ -429,14 +442,35 @@ impl ForgeRepository for GitHubRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: GhContentFile = self.http.get_json(&api_path, &query).await?;
-        let bytes = if let Some(encoded) = raw.content {
+        let has_inline_base64 = raw.encoding.as_deref() != Some("none")
+            && raw
+                .content
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty() || raw.size == Some(0));
+
+        let bytes = if has_inline_base64 && let Some(encoded) = raw.content {
             let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
             BASE64.decode(cleaned).map_err(|e| Error::Decode {
                 context: format!("base64 content for '{path}'"),
                 message: e.to_string(),
             })?
-        } else if let Some(dl) = raw.download_url {
-            self.http.get_bytes(&dl, &[]).await?
+        } else if raw.size.unwrap_or(0) > 0 || raw.download_url.is_some() {
+            // Files > 1 MB return `encoding: "none", content: ""` from `/contents/{path}`.
+            // Request raw bytes from the API origin directly (keeps auth on-origin, up to 100 MB)
+            // and fall back to `download_url` (which never receives API credentials cross-origin).
+            match self
+                .http
+                .get_bytes_with_accept(&api_path, &query, "application/vnd.github.raw+json")
+                .await
+            {
+                Ok(b) => b,
+                Err(_) if raw.download_url.is_some() => {
+                    self.http
+                        .get_bytes(raw.download_url.as_deref().unwrap(), &[])
+                        .await?
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             Vec::new()
         };
@@ -464,13 +498,18 @@ impl ForgeRepository for GitHubRepository {
             let api_path = self.repo_path(&format!("/git/trees/{}", encode_segment(&target_ref)));
             let query = vec![("recursive", "1".to_string())];
             let resp: GhGitTreeResp = self.http.get_json(&api_path, &query).await?;
+            let prefix_with_slash = format!("{prefix}/");
             let entries = resp
                 .tree
                 .into_iter()
                 .filter(|e| {
-                    prefix.is_empty()
-                        || e.path == prefix
-                        || e.path.starts_with(&format!("{prefix}/"))
+                    if prefix.is_empty() {
+                        true
+                    } else if e.path == prefix {
+                        e.kind != "tree"
+                    } else {
+                        e.path.starts_with(&prefix_with_slash)
+                    }
                 })
                 .map(|e| {
                     let name = e
@@ -479,9 +518,10 @@ impl ForgeRepository for GitHubRepository {
                         .next()
                         .unwrap_or(e.path.as_str())
                         .to_string();
-                    let kind = match e.kind.as_str() {
-                        "tree" => FileKind::Dir,
-                        "commit" => FileKind::Submodule,
+                    let kind = match (e.kind.as_str(), e.mode.as_deref()) {
+                        ("tree", _) => FileKind::Dir,
+                        ("commit", _) => FileKind::Submodule,
+                        (_, Some("120000")) => FileKind::Symlink,
                         _ => FileKind::File,
                     };
                     FileEntry {
@@ -542,7 +582,11 @@ impl ForgeRepository for GitHubRepository {
         if let Some(ref p) = opts.path {
             let p = p.trim();
             if !p.is_empty() {
-                q.push_str(&format!(" path:{p}"));
+                if p.contains(' ') {
+                    q.push_str(&format!(" path:\"{p}\""));
+                } else {
+                    q.push_str(&format!(" path:{p}"));
+                }
             }
         }
         if let Some(ref ext) = opts.extension {
@@ -551,7 +595,10 @@ impl ForgeRepository for GitHubRepository {
                 q.push_str(&format!(" extension:{ext}"));
             }
         }
-        let per_page = opts.limit.unwrap_or(30).min(100);
+        let per_page = opts.limit.unwrap_or(30).clamp(1, 100);
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let params = vec![("q", q), ("per_page", per_page.to_string())];
         let resp: GhCodeSearchResp = self
             .http
@@ -572,7 +619,8 @@ impl ForgeRepository for GitHubRepository {
                     path: item.path,
                     name: item.name,
                     sha: item.sha,
-                    git_ref: opts.git_ref.clone(),
+                    // GitHub code search always searches the default branch, not an arbitrary ref.
+                    git_ref: None,
                     line: None,
                     snippet,
                     url: item.html_url,
@@ -641,19 +689,23 @@ impl ForgeRepository for GitHubRepository {
                 }
             }
         }
-        let per_page = opts.limit.unwrap_or(30).min(100);
+        let per_page = opts.limit.unwrap_or(100).clamp(1, 100);
         let params = vec![("q", q), ("per_page", per_page.to_string())];
-        let resp: GhIssueSearchResp = self.http.get_json("/search/issues", &params).await?;
-        let mut issues: Vec<Issue> = resp
-            .items
-            .into_iter()
-            .filter(|i| i.pull_request.is_none())
-            .map(GhIssue::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            issues.truncate(max);
-        }
-        Ok(issues)
+        let raw: Vec<GhIssue> = self
+            .http
+            .paginate_link_envelope(
+                "/search/issues",
+                &params,
+                opts.limit,
+                |resp: GhIssueSearchResp| {
+                    resp.items
+                        .into_iter()
+                        .filter(|i| i.pull_request.is_none())
+                        .collect()
+                },
+            )
+            .await?;
+        Ok(raw.into_iter().map(GhIssue::into_model).collect())
     }
 
     async fn create_issue(&self, req: &CreateIssue) -> Result<Issue> {
@@ -874,7 +926,7 @@ impl ForgeRepository for GitHubRepository {
         struct ReviewResp {
             id: u64,
             body: Option<String>,
-            user: GhUserLite,
+            user: Option<GhUserLite>,
             submitted_at: Option<DateTime<Utc>>,
             html_url: Option<String>,
         }
@@ -897,7 +949,10 @@ impl ForgeRepository for GitHubRepository {
         Ok(Comment {
             id: resp.id.to_string(),
             body: resp.body.unwrap_or_else(|| req.body.clone()),
-            author: resp.user.into_model(),
+            author: resp
+                .user
+                .map(GhUserLite::into_model)
+                .unwrap_or_else(ghost_user),
             created_at: resp.submitted_at.unwrap_or_else(Utc::now),
             updated_at: None,
             reply_to: None,
@@ -914,6 +969,35 @@ impl ForgeRepository for GitHubRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             commit_message: Option<&'a str>,
         }
+        #[derive(Deserialize)]
+        struct PrHeadRepo {
+            full_name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct PrHead {
+            #[serde(rename = "ref")]
+            git_ref: String,
+            repo: Option<PrHeadRepo>,
+        }
+        #[derive(Deserialize)]
+        struct PrHeadOnly {
+            head: PrHead,
+        }
+
+        let head_branch_to_delete = if req.delete_branch {
+            let pr_path = self.repo_path(&format!("/pulls/{number}"));
+            let pr: PrHeadOnly = self.http.get_json(&pr_path, &[]).await?;
+            let expected_full = format!("{}/{}", self.repo_ref.owner, self.repo_ref.name);
+            let same_repo = pr
+                .head
+                .repo
+                .and_then(|r| r.full_name)
+                .is_none_or(|f| f.eq_ignore_ascii_case(&expected_full));
+            same_repo.then_some(pr.head.git_ref)
+        } else {
+            None
+        };
+
         let merge_method = match req.method {
             MergeMethod::Merge => "merge",
             MergeMethod::Squash => "squash",
@@ -929,7 +1013,17 @@ impl ForgeRepository for GitHubRepository {
                     commit_message: req.commit_message.as_deref(),
                 },
             )
-            .await
+            .await?;
+
+        if let Some(head_ref) = head_branch_to_delete {
+            let ref_path =
+                self.repo_path(&format!("/git/refs/heads/{}", encode_file_path(&head_ref)));
+            match self.http.delete(&ref_path).await {
+                Ok(()) | Err(Error::NotFound(_)) | Err(Error::Validation(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     async fn get_release(&self, tag: &str) -> Result<Release> {
@@ -1005,7 +1099,24 @@ impl ForgeRepository for GitHubRepository {
 
     async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
         let rel_path = self.repo_path(&format!("/releases/tags/{}", encode_segment(&req.tag_name)));
-        let release: GhRelease = self.http.get_json(&rel_path, &[]).await?;
+        let release: GhRelease = match self.http.get_json(&rel_path, &[]).await {
+            Ok(r) => r,
+            Err(Error::NotFound(_)) => {
+                // Draft releases are omitted from `/releases/tags/{tag}` on GitHub; scan `/releases`.
+                let all: Vec<GhRelease> = self
+                    .http
+                    .paginate_link(
+                        &self.repo_path("/releases"),
+                        &[("per_page", "100".to_string())],
+                        None,
+                    )
+                    .await?;
+                all.into_iter()
+                    .find(|r| r.tag_name == req.tag_name)
+                    .ok_or_else(|| Error::NotFound(format!("release tag '{}'", req.tag_name)))?
+            }
+            Err(e) => return Err(e),
+        };
         let upload_base = if let Some(ref tpl) = release.upload_url
             && !tpl.trim().is_empty()
         {
@@ -1037,15 +1148,16 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn list_workflows(&self) -> Result<Vec<Workflow>> {
-        let resp: GhWorkflowsResp = self
+        let raw: Vec<GhWorkflow> = self
             .http
-            .get_json(&self.repo_path("/actions/workflows"), &[])
+            .paginate_link_envelope(
+                &self.repo_path("/actions/workflows"),
+                &[("per_page", "100".to_string())],
+                None,
+                |resp: GhWorkflowsResp| resp.workflows,
+            )
             .await?;
-        Ok(resp
-            .workflows
-            .into_iter()
-            .map(GhWorkflow::into_model)
-            .collect())
+        Ok(raw.into_iter().map(GhWorkflow::into_model).collect())
     }
 
     async fn get_workflow(&self, workflow_id: &str) -> Result<Workflow> {
@@ -1074,23 +1186,21 @@ impl ForgeRepository for GitHubRepository {
             }
             _ => self.repo_path("/actions/runs"),
         };
-        let mut query = vec![("per_page", opts.limit.unwrap_or(30).min(100).to_string())];
+        let per_page = opts.limit.unwrap_or(100).clamp(1, 100);
+        let mut query = vec![("per_page", per_page.to_string())];
         if let Some(ref branch) = opts.branch {
             query.push(("branch", branch.clone()));
         }
         if let Some(ref status) = opts.status {
             query.push(("status", status.clone()));
         }
-        let resp: RunsResp = self.http.get_json(&path, &query).await?;
-        let mut runs: Vec<WorkflowRun> = resp
-            .workflow_runs
-            .into_iter()
-            .map(GhWorkflowRun::into_model)
-            .collect();
-        if let Some(max) = opts.limit {
-            runs.truncate(max);
-        }
-        Ok(runs)
+        let raw: Vec<GhWorkflowRun> = self
+            .http
+            .paginate_link_envelope(&path, &query, opts.limit, |resp: RunsResp| {
+                resp.workflow_runs
+            })
+            .await?;
+        Ok(raw.into_iter().map(GhWorkflowRun::into_model).collect())
     }
 
     async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {
@@ -1120,12 +1230,16 @@ impl ForgeRepository for GitHubRepository {
             jobs: Vec<GhJob>,
         }
         let path = self.repo_path(&format!("/actions/runs/{}/jobs", encode_segment(run_id)));
-        let resp: JobsResp = self
+        let raw: Vec<GhJob> = self
             .http
-            .get_json(&path, &[("per_page", "100".to_string())])
+            .paginate_link_envelope(
+                &path,
+                &[("per_page", "100".to_string())],
+                None,
+                |resp: JobsResp| resp.jobs,
+            )
             .await?;
-        Ok(resp
-            .jobs
+        Ok(raw
             .into_iter()
             .map(|j| WorkflowJob {
                 id: j.id.to_string(),
@@ -1210,12 +1324,16 @@ impl ForgeRepository for GitHubRepository {
             "/actions/runs/{}/artifacts",
             encode_segment(run_id)
         ));
-        let resp: GhArtifactsResp = self
+        let raw: Vec<GhArtifact> = self
             .http
-            .get_json(&path, &[("per_page", "100".to_string())])
+            .paginate_link_envelope(
+                &path,
+                &[("per_page", "100".to_string())],
+                None,
+                |resp: GhArtifactsResp| resp.artifacts,
+            )
             .await?;
-        Ok(resp
-            .artifacts
+        Ok(raw
             .into_iter()
             .map(|a| WorkflowArtifact {
                 id: a.id.to_string(),
@@ -1612,10 +1730,11 @@ impl ForgeRepository for GitHubRepository {
             .strip_suffix("/api/v3")
             .map(|prefix| format!("{prefix}/api/graphql"))
             .unwrap_or_else(|| "/graphql".to_string());
-        let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+        let query = r#"query($owner: String!, $name: String!, $number: Int!, $after: String) {
             repository(owner: $owner, name: $name) {
                 pullRequest(number: $number) {
-                    reviewThreads(first: 100) {
+                    reviewThreads(first: 100, after: $after) {
+                        pageInfo { hasNextPage endCursor }
                         nodes {
                             id
                             isResolved
@@ -1639,127 +1758,162 @@ impl ForgeRepository for GitHubRepository {
                 }
             }
         }"#;
-        let payload = serde_json::json!({
-            "query": query,
-            "variables": {
-                "owner": self.repo_ref.owner,
-                "name": self.repo_ref.name,
-                "number": number,
+        let mut threads = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        loop {
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": {
+                    "owner": self.repo_ref.owner,
+                    "name": self.repo_ref.name,
+                    "number": number,
+                    "after": cursor,
+                }
+            });
+            let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
+            if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+                && !errors.is_empty()
+            {
+                let is_not_found = errors.iter().any(|e| {
+                    e.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t == "NOT_FOUND")
+                });
+                let msg = errors
+                    .iter()
+                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if is_not_found {
+                    return Err(Error::NotFound(msg));
+                }
+                return Err(Error::Decode {
+                    context: "github graphql reviewThreads".to_string(),
+                    message: msg,
+                });
             }
-        });
-        let resp: serde_json::Value = self.http.post_json(&gql_path, &payload).await?;
-        if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
-            && !errors.is_empty()
-        {
-            let msg = errors
-                .iter()
-                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return Err(Error::Decode {
-                context: "github graphql reviewThreads".to_string(),
-                message: msg,
-            });
-        }
-        let nodes = resp
-            .pointer("/data/repository/pullRequest/reviewThreads/nodes")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut threads = Vec::with_capacity(nodes.len());
-        for node in nodes {
-            let id = node
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let path = node.get("path").and_then(|v| v.as_str()).map(String::from);
-            let line = node
-                .get("line")
-                .and_then(|v| v.as_u64())
-                .or_else(|| node.get("originalLine").and_then(|v| v.as_u64()));
-            let is_resolved = node
-                .get("isResolved")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let is_outdated = node
-                .get("isOutdated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let comments = node
-                .pointer("/comments/nodes")
+            if resp
+                .pointer("/data/repository/pullRequest")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                return Err(Error::NotFound(format!("pull request #{number}")));
+            }
+            let rt = resp.pointer("/data/repository/pullRequest/reviewThreads");
+            let nodes = rt
+                .and_then(|v| v.get("nodes"))
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|c| {
-                            let cid = c
-                                .get("databaseId")
-                                .and_then(|v| v.as_u64())
-                                .map(|n| n.to_string())
-                                .or_else(|| c.get("id").and_then(|v| v.as_str()).map(String::from))
-                                .unwrap_or_default();
-                            let author_login = c
-                                .pointer("/author/login")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("ghost")
-                                .to_string();
-                            let created_at = c
-                                .get("createdAt")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                                .map(|dt| dt.with_timezone(&Utc))
-                                .unwrap_or_else(Utc::now);
-                            let updated_at = c
-                                .get("updatedAt")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                                .map(|dt| dt.with_timezone(&Utc));
-                            Comment {
-                                id: cid,
-                                body: c
-                                    .get("body")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                author: User {
-                                    username: author_login,
-                                    name: None,
-                                    email: None,
-                                    avatar_url: c
-                                        .pointer("/author/avatarUrl")
-                                        .and_then(|v| v.as_str())
-                                        .map(String::from),
-                                    bio: None,
-                                    location: None,
-                                    company: None,
-                                    blog: None,
-                                    url: c
-                                        .pointer("/author/url")
-                                        .and_then(|v| v.as_str())
-                                        .map(String::from),
-                                    is_admin: None,
-                                    followers: None,
-                                    following: None,
-                                    public_repos: None,
-                                    created_at: None,
-                                },
-                                created_at,
-                                updated_at,
-                                reply_to: None,
-                                url: c.get("url").and_then(|v| v.as_str()).map(String::from),
-                            }
-                        })
-                        .collect()
-                })
+                .cloned()
                 .unwrap_or_default();
-            threads.push(ReviewThread {
-                id,
-                path,
-                line,
-                is_resolved,
-                is_outdated,
-                comments,
-            });
+            for node in nodes {
+                let id = node
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let path = node.get("path").and_then(|v| v.as_str()).map(String::from);
+                let line = node
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| node.get("originalLine").and_then(|v| v.as_u64()));
+                let is_resolved = node
+                    .get("isResolved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_outdated = node
+                    .get("isOutdated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let comments = node
+                    .pointer("/comments/nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|c| {
+                                let cid = c
+                                    .get("databaseId")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n.to_string())
+                                    .or_else(|| {
+                                        c.get("id").and_then(|v| v.as_str()).map(String::from)
+                                    })
+                                    .unwrap_or_default();
+                                let author_login = c
+                                    .pointer("/author/login")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("ghost")
+                                    .to_string();
+                                let created_at = c
+                                    .get("createdAt")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.with_timezone(&Utc))
+                                    .unwrap_or_else(Utc::now);
+                                let updated_at = c
+                                    .get("updatedAt")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                    .map(|dt| dt.with_timezone(&Utc));
+                                Comment {
+                                    id: cid,
+                                    body: c
+                                        .get("body")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    author: User {
+                                        username: author_login,
+                                        name: None,
+                                        email: None,
+                                        avatar_url: c
+                                            .pointer("/author/avatarUrl")
+                                            .and_then(|v| v.as_str())
+                                            .map(String::from),
+                                        bio: None,
+                                        location: None,
+                                        company: None,
+                                        blog: None,
+                                        url: c
+                                            .pointer("/author/url")
+                                            .and_then(|v| v.as_str())
+                                            .map(String::from),
+                                        is_admin: None,
+                                        followers: None,
+                                        following: None,
+                                        public_repos: None,
+                                        created_at: None,
+                                    },
+                                    created_at,
+                                    updated_at,
+                                    reply_to: None,
+                                    url: c.get("url").and_then(|v| v.as_str()).map(String::from),
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                threads.push(ReviewThread {
+                    id,
+                    path,
+                    line,
+                    is_resolved,
+                    is_outdated,
+                    comments,
+                });
+            }
+            let has_next = rt
+                .and_then(|v| v.pointer("/pageInfo/hasNextPage"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next_cursor = rt
+                .and_then(|v| v.pointer("/pageInfo/endCursor"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match (has_next, next_cursor) {
+                (true, Some(c)) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                _ => break,
+            }
         }
         Ok(threads)
     }
@@ -2034,8 +2188,36 @@ impl ForgeOwner for GitHubOwner {
     }
 
     async fn list_repositories(&self, opts: &ListOwnerReposOpts) -> Result<Vec<RepoInfo>> {
-        let path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
         let query = vec![("per_page", "100".to_string())];
+        // Prefer `/orgs/{name}/repos` for organizations (includes private repos when authorized)
+        // and `/user/repos?affiliation=owner` when authenticated as this user, falling back to
+        // `/users/{name}/repos`.
+        let org_path = format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name));
+        match self
+            .http
+            .paginate_link::<GhRepo>(&org_path, &query, opts.limit)
+            .await
+        {
+            Ok(raw) => return Ok(raw.into_iter().map(GhRepo::into_model).collect()),
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        if let Ok(me) = self.http.get_json::<GhUser>("/user", &[]).await
+            && me.login.eq_ignore_ascii_case(&self.owner_ref.name)
+        {
+            let auth_query = vec![
+                ("per_page", "100".to_string()),
+                ("affiliation", "owner".to_string()),
+            ];
+            if let Ok(raw) = self
+                .http
+                .paginate_link::<GhRepo>("/user/repos", &auth_query, opts.limit)
+                .await
+            {
+                return Ok(raw.into_iter().map(GhRepo::into_model).collect());
+            }
+        }
+        let path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
         let raw: Vec<GhRepo> = self.http.paginate_link(&path, &query, opts.limit).await?;
         Ok(raw.into_iter().map(GhRepo::into_model).collect())
     }

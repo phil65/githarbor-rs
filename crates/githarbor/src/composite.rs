@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 #[cfg(feature = "local")]
 use crate::error::Error;
 use crate::error::Result;
-#[cfg(any(feature = "local", test))]
+#[cfg(any(feature = "local", all(test, feature = "github")))]
 use crate::model::CommitStatusState;
 use crate::model::{
     CommitStatus, DiffFile, ListWorkflowRunsOpts, PullRequest, ReviewThread, WorkflowJob,
@@ -195,12 +195,18 @@ pub fn strip_ansi_codes(input: &str) -> String {
                     continue;
                 }
                 // Other 2-byte ESC sequence (e.g. ESC ( B)
-                b'(' | b')' | b'*' | b'+' if i + 2 < bytes.len() => {
+                b'(' | b')' | b'*' | b'+' if i + 2 < bytes.len() && bytes[i + 2].is_ascii() => {
                     i += 3;
                     continue;
                 }
-                _ => {
+                b if b.is_ascii() => {
                     i += 2;
+                    continue;
+                }
+                _ => {
+                    // Bare ESC followed by a non-ASCII UTF-8 character: drop only the ESC byte so
+                    // `i` stays on a valid UTF-8 character boundary.
+                    i += 1;
                     continue;
                 }
             }
@@ -1038,5 +1044,12 @@ mod tests {
             triage.failed_jobs[0].log_tail.as_deref(),
             Some("warning: unused variable\n")
         );
+    }
+
+    #[test]
+    fn strip_ansi_codes_handles_esc_before_multibyte_utf8() {
+        assert_eq!(strip_ansi_codes("\x1bé"), "é");
+        assert_eq!(strip_ansi_codes("\x1b(é"), "é");
+        assert_eq!(strip_ansi_codes("ok\x1b[31mred\x1b[0m café"), "okred café");
     }
 }

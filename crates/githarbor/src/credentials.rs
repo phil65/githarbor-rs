@@ -461,6 +461,7 @@ fn parse_tea_config_yml(content: &str, target_host: &str) -> Option<String> {
     }
 
     let mut in_logins = false;
+    let mut login_item_indent: Option<usize> = None;
     let mut logins: Vec<TeaLogin> = Vec::new();
 
     for raw_line in content.lines() {
@@ -471,6 +472,7 @@ fn parse_tea_config_yml(content: &str, target_host: &str) -> Option<String> {
         if indent == 0 && !line.starts_with("- ") && line != "-" {
             if let Some((key, val)) = split_yaml_kv(line) {
                 in_logins = key == "logins" && val.is_none();
+                login_item_indent = None;
             } else {
                 in_logins = false;
             }
@@ -481,12 +483,20 @@ fn parse_tea_config_yml(content: &str, target_host: &str) -> Option<String> {
             continue;
         }
 
-        let kv_part = if let Some(after_dash) = line.strip_prefix("- ") {
-            logins.push(TeaLogin::default());
-            after_dash.trim_start()
-        } else if line == "-" {
-            logins.push(TeaLogin::default());
-            continue;
+        let is_seq_item = line.starts_with("- ") || line == "-";
+        let kv_part = if is_seq_item {
+            let item_indent = *login_item_indent.get_or_insert(indent);
+            if indent == item_indent {
+                logins.push(TeaLogin::default());
+                if let Some(after_dash) = line.strip_prefix("- ") {
+                    after_dash.trim_start()
+                } else {
+                    continue;
+                }
+            } else {
+                // Nested sequence item inside a login entry (e.g. scopes/mirrors) — ignore.
+                continue;
+            }
         } else {
             line
         };

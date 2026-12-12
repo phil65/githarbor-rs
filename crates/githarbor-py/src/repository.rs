@@ -96,12 +96,18 @@ impl PyRepository {
         sort_by: &str,
         limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let sort_by = match sort_by {
-            "name" => ContributorSort::Name,
-            _ => ContributorSort::Commits,
-        };
+        let sort_by = sort_by.to_string();
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let sort_by = match sort_by.trim().to_ascii_lowercase().as_str() {
+                "commits" => ContributorSort::Commits,
+                "name" => ContributorSort::Name,
+                other => {
+                    return Err(err_to_py(githarbor::Error::Validation(format!(
+                        "invalid sort_by '{other}' (expected 'commits' or 'name')"
+                    ))));
+                }
+            };
             let users = repo
                 .get_contributors(&ListContributorsOpts { sort_by, limit })
                 .await

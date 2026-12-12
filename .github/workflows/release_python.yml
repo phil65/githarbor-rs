@@ -36,7 +36,7 @@ jobs:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: ${{ matrix.target }}
           manylinux: "2_28"
-          args: --release --out dist -i python3.14
+          args: --release --locked --out dist -i python3.14
           sccache: "true"
 
       - name: Upload wheel
@@ -49,10 +49,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [x86_64, aarch64]
+        include:
+          - target: x86_64
+            rust_target: x86_64-apple-darwin
+          - target: aarch64
+            rust_target: aarch64-apple-darwin
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - uses: actions/setup-python@v7
         with:
@@ -63,7 +71,7 @@ jobs:
         with:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.14
+          args: --release --locked --out dist -i python3.14
           sccache: "true"
 
       - name: Upload wheel
@@ -77,6 +85,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
@@ -86,7 +96,7 @@ jobs:
         with:
           working-directory: ${{ env.PACKAGE_DIR }}
           target: x64
-          args: --release --out dist -i python3.14
+          args: --release --locked --out dist -i python3.14
           # No sccache on Windows: it passes the full rustc arg list and hits os error 206.
           sccache: "false"
 

@@ -220,6 +220,22 @@ impl GitHarborMcp {
         self.tool_router.list_all()
     }
 
+    /// Scope an explicit `--token` to the host of `default_repo` (when `base_url` is unset) so
+    /// per-call `repo` / `owner_url` overrides cannot exfiltrate the configured token to another host.
+    fn opts_for_target(&self, target: &str) -> ClientOptions {
+        let mut opts = self.base_opts.clone();
+        if opts.token.is_none() || opts.base_url.is_some() {
+            return opts;
+        }
+        let default_target = self.default_repo.as_deref().unwrap_or(".");
+        let allowed_host = extract_target_host(default_target);
+        let target_host = extract_target_host(target);
+        if allowed_host.is_none() || target_host != allowed_host {
+            opts.token = None;
+        }
+        opts
+    }
+
     pub(crate) async fn resolve_repo(
         &self,
         repo_arg: Option<&str>,
@@ -228,7 +244,8 @@ impl GitHarborMcp {
         if let Some(cached) = self.repos.read().await.get(target).cloned() {
             return Ok(cached);
         }
-        let repo = open_auto(target, self.base_opts.clone())
+        let opts = self.opts_for_target(target);
+        let repo = open_auto(target, opts)
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let mut cache = self.repos.write().await;
@@ -244,12 +261,19 @@ impl GitHarborMcp {
         path_arg: Option<&str>,
         remote: Option<&str>,
     ) -> Result<Workspace, McpError> {
-        let path = path_arg.unwrap_or(".");
+        let path = path_arg
+            .or_else(|| {
+                self.default_repo
+                    .as_deref()
+                    .filter(|t| githarbor::local::looks_like_local_path(t))
+            })
+            .unwrap_or(".");
         let key = (path.to_string(), remote.map(str::to_string));
         if let Some(cached) = self.workspaces.read().await.get(&key).cloned() {
             return Ok(cached);
         }
-        let ws = open_workspace_auto(path, remote, self.base_opts.clone())
+        let opts = self.opts_for_target(path);
+        let ws = open_workspace_auto(path, remote, opts)
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let mut cache = self.workspaces.write().await;
@@ -265,9 +289,10 @@ impl GitHarborMcp {
         p: WatchWorkflowRunParam,
         ctx: Option<&RequestContext<RoleServer>>,
     ) -> Result<String, McpError> {
+        const MAX_WATCH_SECS: u64 = 86_400 * 7;
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
-        let interval = Duration::from_secs(p.interval_secs.unwrap_or(5).max(1));
-        let max_wait = Duration::from_secs(p.timeout_secs.unwrap_or(600).max(1));
+        let interval = Duration::from_secs(p.interval_secs.unwrap_or(5).clamp(1, MAX_WATCH_SECS));
+        let max_wait = Duration::from_secs(p.timeout_secs.unwrap_or(600).clamp(1, MAX_WATCH_SECS));
         let include_triage = p.include_triage.unwrap_or(true);
         let progress_token = ctx.and_then(|c| c.meta.get_progress_token());
 
@@ -313,7 +338,8 @@ impl GitHarborMcp {
             if is_terminal_run_status(&run.status) {
                 break run;
             }
-            if start.elapsed() >= max_wait {
+            let remaining = max_wait.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Err(McpError::internal_error(
                     format!(
                         "timed out after {}s waiting for workflow run {}",
@@ -323,6 +349,7 @@ impl GitHarborMcp {
                     None,
                 ));
             }
+            let sleep_for = interval.min(remaining);
 
             if let Some(c) = ctx {
                 tokio::select! {
@@ -332,10 +359,10 @@ impl GitHarborMcp {
                             None,
                         ));
                     }
-                    () = tokio::time::sleep(interval) => {}
+                    () = tokio::time::sleep(sleep_for) => {}
                 }
             } else {
-                tokio::time::sleep(interval).await;
+                tokio::time::sleep(sleep_for).await;
             }
         };
 
@@ -358,6 +385,24 @@ impl GitHarborMcp {
             "triage": triage,
         }))
     }
+}
+
+fn extract_target_host(target: &str) -> Option<String> {
+    let raw = if githarbor::local::looks_like_local_path(target) {
+        githarbor::resolve_local_remote(target, None).ok()?
+    } else {
+        target.trim().to_string()
+    };
+    if !raw.contains("://")
+        && let Some((user_host, _)) = raw.split_once(':')
+        && let Some((_, host)) = user_host.split_once('@')
+        && !host.is_empty()
+    {
+        return Some(host.to_ascii_lowercase());
+    }
+    url::Url::parse(&raw)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
 }
 
 fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
@@ -1209,7 +1254,8 @@ impl GitHarborMcp {
     ) -> Result<String, McpError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let logs = repo.get_job_logs(&p.job_id).await.map_err(map_err)?;
-        Ok(truncate_utf8_with_notice(logs, DEFAULT_MAX_DIFF_BYTES))
+        let max_bytes = p.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES);
+        Ok(truncate_utf8_with_notice(logs, max_bytes))
     }
 
     /// Trigger a manual CI/CD workflow dispatch / pipeline run on a branch or tag.
@@ -1242,7 +1288,7 @@ impl GitHarborMcp {
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,
-        idempotent_hint = true,
+        idempotent_hint = false,
         open_world_hint = true
     ))]
     pub async fn rerun_workflow_run(
@@ -1294,7 +1340,7 @@ impl GitHarborMcp {
     /// Download a workflow or pipeline artifact archive to a local file path.
     #[tool(annotations(
         read_only_hint = false,
-        destructive_hint = false,
+        destructive_hint = true,
         idempotent_hint = true,
         open_world_hint = true
     ))]
@@ -2061,7 +2107,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<OwnerParam>,
     ) -> Result<String, McpError> {
-        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let user = owner.get_user().await.map_err(map_err)?;
         to_json_text(&user)
@@ -2078,7 +2124,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListOwnerReposParam>,
     ) -> Result<String, McpError> {
-        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let repos = owner
             .list_repositories(&ListOwnerReposOpts {
@@ -2100,7 +2146,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CreateRepoParam>,
     ) -> Result<String, McpError> {
-        let owner = open_owner(&p.owner_url, self.base_opts.clone())
+        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let repo = owner
             .create_repository(&CreateRepoRequest {

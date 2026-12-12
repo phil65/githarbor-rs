@@ -1070,3 +1070,94 @@ async fn github_check_runs_merge_and_workflow_artifacts() {
     assert_eq!(written, 12);
     assert_eq!(std::fs::read(&dest).unwrap(), b"PK\x03\x04artifact");
 }
+
+#[tokio::test]
+async fn github_get_file_large_file_with_encoding_none_and_nullable_comment_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/big.bin"))
+        .and(header("accept", "application/vnd.github.raw+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"LARGE_CONTENT".to_vec()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/contents/big.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "path": "big.bin",
+            "sha": "abc123",
+            "size": 13,
+            "encoding": "none",
+            "content": "",
+            "download_url": "https://raw.githubusercontent.com/phil65/githarbor/main/big.bin"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/issues/1/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "id": 100,
+                "body": "from deleted user",
+                "user": null,
+                "created_at": "2026-01-01T00:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    let file = repo.get_file("big.bin", None).await.unwrap();
+    assert_eq!(file.bytes, b"LARGE_CONTENT");
+    assert_eq!(file.size, 13);
+
+    let comments = repo.list_issue_comments(1).await.unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].author.username, "ghost");
+}
+
+#[tokio::test]
+async fn recursive_download_rejects_path_traversal_entries() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tree": [
+                {"path": "../../escape.txt", "sha": "111", "type": "blob", "mode": "100644"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://github.com/phil65/githarbor",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let err = repo
+        .download(
+            "",
+            tmp.path(),
+            &crate::DownloadOpts {
+                git_ref: Some("main".into()),
+                recursive: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation(_)));
+}

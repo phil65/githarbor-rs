@@ -69,6 +69,7 @@ impl GlProject {
 
 #[derive(Deserialize)]
 pub(super) struct GlUser {
+    pub(super) id: Option<u64>,
     pub(super) username: String,
     pub(super) name: Option<String>,
     pub(super) email: Option<String>,
@@ -107,6 +108,7 @@ impl GlUser {
 
 #[derive(Deserialize)]
 pub(super) struct GlGroup {
+    pub(super) id: Option<u64>,
     pub(super) full_path: String,
     pub(super) name: Option<String>,
     pub(super) avatar_url: Option<String>,
@@ -272,6 +274,7 @@ pub(super) struct GlCompare {
 
 #[derive(Deserialize)]
 pub(super) struct GlDiff {
+    pub(super) old_path: Option<String>,
     pub(super) new_path: String,
     pub(super) diff: Option<String>,
     pub(super) new_file: Option<bool>,
@@ -315,6 +318,7 @@ pub(super) struct GlTreeEntry {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) path: String,
+    pub(super) mode: Option<String>,
     #[serde(rename = "type")]
     pub(super) kind: String,
 }
@@ -385,6 +389,7 @@ impl GlIssue {
 pub(super) struct GlDiffRefs {
     pub(super) base_sha: Option<String>,
     pub(super) start_sha: Option<String>,
+    pub(super) head_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -418,7 +423,11 @@ impl GlMergeRequest {
             "closed" => PullRequestState::Closed,
             _ => PullRequestState::Open,
         };
-        let mergeable = self.merge_status.as_deref().map(|s| s == "can_be_merged");
+        let mergeable = match self.merge_status.as_deref() {
+            Some("can_be_merged") => Some(true),
+            Some("cannot_be_merged" | "cannot_be_merged_recheck") => Some(false),
+            _ => None,
+        };
         PullRequest {
             number: self.iid,
             title: self.title,

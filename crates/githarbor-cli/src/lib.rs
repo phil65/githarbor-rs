@@ -13,7 +13,7 @@ use githarbor::{
     ReviewEvent, open_auto,
 };
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "githarbor",
     version,
@@ -50,6 +50,21 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("forge", &self.forge)
+            .field("base_url", &self.base_url)
+            .field("no_cli_credentials", &self.no_cli_credentials)
+            .field("http_timeout", &self.http_timeout)
+            .field("max_retries", &self.max_retries)
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -721,7 +736,18 @@ pub(crate) async fn open_repo(target: &str, cli: &Cli) -> githarbor::Result<Repo
 pub(crate) fn is_terminal_run_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "success" | "failed" | "failure" | "canceled" | "cancelled" | "skipped"
+        "completed"
+            | "success"
+            | "failed"
+            | "failure"
+            | "canceled"
+            | "cancelled"
+            | "skipped"
+            | "timed_out"
+            | "action_required"
+            | "neutral"
+            | "stale"
+            | "startup_failure"
     )
 }
 
@@ -729,7 +755,13 @@ pub(crate) fn is_failed_run(status: &str, conclusion: Option<&str>) -> bool {
     let failed_word = |s: &str| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
-            "failure" | "failed" | "timed_out" | "cancelled" | "canceled" | "action_required"
+            "failure"
+                | "failed"
+                | "timed_out"
+                | "cancelled"
+                | "canceled"
+                | "action_required"
+                | "startup_failure"
         )
     };
     failed_word(status) || conclusion.is_some_and(failed_word)

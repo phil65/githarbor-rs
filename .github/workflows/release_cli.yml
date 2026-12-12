@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,7 +60,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${GITHUB_REF_NAME//\//-}"
           STAGE="githarbor-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${STAGE}/"
@@ -71,7 +71,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $tag = "$env:GITHUB_REF_NAME"
+          $tag = "$env:GITHUB_REF_NAME" -replace '/', '-'
           $stage = "githarbor-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/"
@@ -90,6 +90,8 @@ jobs:
     name: Attach binaries to GitHub Release
     if: github.event_name == 'release'
     needs: [build]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

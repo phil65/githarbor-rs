@@ -245,6 +245,23 @@ impl ForgeRepository for GitlyRepository {
     }
 
     async fn create_issue(&self, req: &CreateIssue) -> Result<Issue> {
+        if !req.assignees.is_empty() {
+            return Err(not_supported("issue assignees"));
+        }
+        let repo_labels = if req.labels.is_empty() {
+            Vec::new()
+        } else {
+            let all = self.list_raw_labels().await?;
+            for wanted in &req.labels {
+                if !all.iter().any(|l| l.name.eq_ignore_ascii_case(wanted)) {
+                    return Err(Error::Validation(format!(
+                        "Gitly repository label not found: '{wanted}'"
+                    )));
+                }
+            }
+            all
+        };
+
         let mut raw: GitlyIssue = self
             .http
             .post_form(
@@ -254,7 +271,6 @@ impl ForgeRepository for GitlyRepository {
             .await?;
 
         if !req.labels.is_empty() {
-            let repo_labels = self.list_raw_labels().await?;
             let label_path = self.repo_path(&format!("/issues/{}/labels", raw.id));
             for wanted in &req.labels {
                 if let Some(found) = repo_labels
@@ -278,13 +294,17 @@ impl ForgeRepository for GitlyRepository {
     }
 
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
-        let mut latest: Option<Issue> = None;
+        if req.assignees.as_ref().is_some_and(|a| !a.is_empty()) {
+            return Err(not_supported("issue assignees"));
+        }
+        let mut latest_raw: Option<GitlyIssue> = None;
 
         if req.title.is_some() || req.body.is_some() {
             let (title, body) = match (&req.title, &req.body) {
                 (Some(t), Some(b)) => (t.clone(), b.clone()),
                 _ => {
-                    let current = self.get_issue(number).await?;
+                    let current_path = self.repo_path(&format!("/issues/{number}"));
+                    let current: GitlyIssue = self.http.get_json(&current_path, &[]).await?;
                     (
                         req.title.clone().unwrap_or(current.title),
                         req.body.clone().unwrap_or(current.body),
@@ -296,11 +316,7 @@ impl ForgeRepository for GitlyRepository {
                 .http
                 .post_form(&path, &[("title", title.as_str()), ("body", body.as_str())])
                 .await?;
-            latest = Some(raw.into_model(
-                &self.repo_ref.web_base_url,
-                &self.repo_ref.owner,
-                &self.repo_ref.name,
-            ));
+            latest_raw = Some(raw);
         }
 
         if let Some(state) = req.state {
@@ -310,46 +326,54 @@ impl ForgeRepository for GitlyRepository {
             };
             let path = self.repo_path(&format!("/issues/{number}/{action}"));
             let raw: GitlyIssue = self.http.post_form(&path, &[]).await?;
-            latest = Some(raw.into_model(
-                &self.repo_ref.web_base_url,
-                &self.repo_ref.owner,
-                &self.repo_ref.name,
-            ));
+            latest_raw = Some(raw);
         }
 
         if let Some(ref desired_labels) = req.labels {
-            let current = match latest {
-                Some(ref i) => i.clone(),
-                None => self.get_issue(number).await?,
-            };
             let repo_labels = self.list_raw_labels().await?;
+            for wanted in desired_labels {
+                if !repo_labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(wanted))
+                {
+                    return Err(Error::Validation(format!(
+                        "Gitly repository label not found: '{wanted}'"
+                    )));
+                }
+            }
+            let current = match latest_raw {
+                Some(ref raw) => (raw.id, raw.labels.clone()),
+                None => {
+                    let current_path = self.repo_path(&format!("/issues/{number}"));
+                    let raw: GitlyIssue = self.http.get_json(&current_path, &[]).await?;
+                    let res = (raw.id, raw.labels.clone());
+                    latest_raw = Some(raw);
+                    res
+                }
+            };
+            let (issue_id, current_labels) = current;
 
-            for existing in &current.labels {
+            for existing in &current_labels {
                 let still_wanted = desired_labels
                     .iter()
-                    .any(|w| w.eq_ignore_ascii_case(&existing.name));
+                    .any(|w| w.eq_ignore_ascii_case(existing));
                 if !still_wanted
                     && let Some(found) = repo_labels
                         .iter()
-                        .find(|l| l.name.eq_ignore_ascii_case(&existing.name))
+                        .find(|l| l.name.eq_ignore_ascii_case(existing))
                 {
                     let del_path =
-                        self.repo_path(&format!("/issues/{number}/labels/{}/delete", found.id));
+                        self.repo_path(&format!("/issues/{issue_id}/labels/{}/delete", found.id));
                     let raw: GitlyIssue = self.http.post_form(&del_path, &[]).await?;
-                    latest = Some(raw.into_model(
-                        &self.repo_ref.web_base_url,
-                        &self.repo_ref.owner,
-                        &self.repo_ref.name,
-                    ));
+                    latest_raw = Some(raw);
                 }
             }
 
-            let add_path = self.repo_path(&format!("/issues/{number}/labels"));
+            let add_path = self.repo_path(&format!("/issues/{issue_id}/labels"));
             for wanted in desired_labels {
-                let already_present = current
-                    .labels
+                let already_present = current_labels
                     .iter()
-                    .any(|l| l.name.eq_ignore_ascii_case(wanted));
+                    .any(|l| l.eq_ignore_ascii_case(wanted));
                 if !already_present
                     && let Some(found) = repo_labels
                         .iter()
@@ -360,17 +384,17 @@ impl ForgeRepository for GitlyRepository {
                         .http
                         .post_form(&add_path, &[("label_id", id_str.as_str())])
                         .await?;
-                    latest = Some(raw.into_model(
-                        &self.repo_ref.web_base_url,
-                        &self.repo_ref.owner,
-                        &self.repo_ref.name,
-                    ));
+                    latest_raw = Some(raw);
                 }
             }
         }
 
-        match latest {
-            Some(issue) => Ok(issue),
+        match latest_raw {
+            Some(raw) => Ok(raw.into_model(
+                &self.repo_ref.web_base_url,
+                &self.repo_ref.owner,
+                &self.repo_ref.name,
+            )),
             None => self.get_issue(number).await,
         }
     }

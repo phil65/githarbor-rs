@@ -69,8 +69,17 @@ impl JsRepository {
     ) -> napi::Result<Vec<JsUser>> {
         let o = options.unwrap_or_default();
         let sort_by = match o.sort_by.as_deref() {
-            Some("name") => ContributorSort::Name,
-            _ => ContributorSort::Commits,
+            None => ContributorSort::Commits,
+            Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "commits" => ContributorSort::Commits,
+                "name" => ContributorSort::Name,
+                other => {
+                    return Err(NapiError::new(
+                        Status::InvalidArg,
+                        format!("invalid sortBy '{other}' (expected 'commits' or 'name')"),
+                    ));
+                }
+            },
         };
         let users = self
             .inner

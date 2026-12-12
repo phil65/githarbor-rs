@@ -56,12 +56,23 @@ fn parse_git_url(raw: &str) -> Result<Url> {
     }
 }
 
+fn canonical_default_host(host: &str) -> String {
+    match host.to_ascii_lowercase().as_str() {
+        "www.github.com" => "github.com".to_string(),
+        "www.gitlab.com" => "gitlab.com".to_string(),
+        "www.codeberg.org" => "codeberg.org".to_string(),
+        "www.gitly.org" => "gitly.org".to_string(),
+        _ => host.to_string(),
+    }
+}
+
 fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeKind, bool)> {
     let lower = host.to_ascii_lowercase();
     let default_host = match lower.as_str() {
         "github.com" | "www.github.com" => Some(ForgeKind::GitHub),
         "gitlab.com" | "www.gitlab.com" => Some(ForgeKind::GitLab),
         "codeberg.org" | "www.codeberg.org" | "gitea.com" => Some(ForgeKind::Gitea),
+        "gitly.org" | "www.gitly.org" => Some(ForgeKind::Gitly),
         "git.cafe" => Some(ForgeKind::GitCafe),
         _ => None,
     };
@@ -89,7 +100,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
     if lower.starts_with("gitea.") || lower.starts_with("forgejo.") {
         return Ok((ForgeKind::Gitea, false));
     }
-    if lower == "gitly.org" || lower == "www.gitly.org" || lower.starts_with("gitly.") {
+    if lower.starts_with("gitly.") {
         return Ok((ForgeKind::Gitly, false));
     }
 
@@ -119,13 +130,16 @@ fn default_api_base(
 }
 
 fn host_with_port(url: &Url) -> Result<(String, String)> {
-    let host = url
+    let raw_host = url
         .host_str()
-        .ok_or_else(|| Error::InvalidUrl(format!("URL missing host: '{url}'")))?
-        .to_string();
-    let hwp = match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.clone(),
+        .ok_or_else(|| Error::InvalidUrl(format!("URL missing host: '{url}'")))?;
+    let host = canonical_default_host(raw_host);
+    // Only preserve explicit ports from HTTP(S) URLs; SSH/Git ports (e.g. :22 or :2222) are not
+    // the HTTPS API port.
+    let preserve_port = matches!(url.scheme(), "http" | "https");
+    let hwp = match (preserve_port, url.port()) {
+        (true, Some(port)) => format!("{host}:{port}"),
+        _ => host.clone(),
     };
     Ok((host, hwp))
 }
@@ -386,5 +400,30 @@ mod tests {
         let gl = parse_owner_url("https://gitlab.com/org/sub", &opts).unwrap();
         assert_eq!(gl.forge, ForgeKind::GitLab);
         assert_eq!(gl.name, "org/sub");
+    }
+
+    #[test]
+    fn ssh_ports_are_not_reused_as_https_api_ports_and_www_canonicalizes() {
+        let opts = ClientOptions::default();
+
+        let ssh_port =
+            parse_repo_url("ssh://git@gitlab.example.com:2222/org/repo.git", &opts).unwrap();
+        assert_eq!(ssh_port.forge, ForgeKind::GitLab);
+        assert_eq!(ssh_port.api_base_url, "https://gitlab.example.com/api/v4");
+        assert_eq!(ssh_port.web_base_url, "https://gitlab.example.com");
+
+        let www_gl = parse_repo_url("https://www.gitlab.com/org/repo", &opts).unwrap();
+        assert_eq!(www_gl.host, "gitlab.com");
+        assert_eq!(www_gl.api_base_url, "https://gitlab.com/api/v4");
+        assert!(www_gl.is_default_host);
+
+        let www_cb = parse_repo_url("https://www.codeberg.org/alice/demo", &opts).unwrap();
+        assert_eq!(www_cb.host, "codeberg.org");
+        assert_eq!(www_cb.api_base_url, "https://codeberg.org/api/v1");
+        assert!(www_cb.is_default_host);
+
+        let gitly = parse_repo_url("https://gitly.org/alice/demo", &opts).unwrap();
+        assert_eq!(gitly.forge, ForgeKind::Gitly);
+        assert!(gitly.is_default_host);
     }
 }

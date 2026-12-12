@@ -379,6 +379,7 @@ pub(super) struct GhContentFile {
     pub(super) path: String,
     pub(super) sha: String,
     pub(super) size: Option<u64>,
+    pub(super) encoding: Option<String>,
     pub(super) content: Option<String>,
     pub(super) download_url: Option<String>,
 }
@@ -403,6 +404,7 @@ pub(super) struct GhGitTreeResp {
 pub(super) struct GhGitTreeEntry {
     pub(super) path: String,
     pub(super) sha: String,
+    pub(super) mode: Option<String>,
     pub(super) size: Option<u64>,
     #[serde(rename = "type")]
     pub(super) kind: String,
@@ -563,11 +565,30 @@ impl GhPullRequest {
     }
 }
 
+pub(super) fn ghost_user() -> User {
+    User {
+        username: "ghost".to_string(),
+        name: None,
+        email: None,
+        avatar_url: None,
+        bio: None,
+        location: None,
+        company: None,
+        blog: None,
+        url: None,
+        is_admin: None,
+        followers: None,
+        following: None,
+        public_repos: None,
+        created_at: None,
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct GhComment {
     pub(super) id: u64,
     pub(super) body: Option<String>,
-    pub(super) user: GhUserLite,
+    pub(super) user: Option<GhUserLite>,
     pub(super) created_at: DateTime<Utc>,
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) in_reply_to_id: Option<u64>,
@@ -579,7 +600,10 @@ impl GhComment {
         Comment {
             id: self.id.to_string(),
             body: self.body.unwrap_or_default(),
-            author: self.user.into_model(),
+            author: self
+                .user
+                .map(GhUserLite::into_model)
+                .unwrap_or_else(ghost_user),
             created_at: self.created_at,
             updated_at: self.updated_at,
             reply_to: self.in_reply_to_id.map(|id| id.to_string()),

@@ -238,14 +238,19 @@ fn resolve_commit_author(
     }
 }
 
-/// `git config --get <key>`; `None` if git is missing or the key is unset.
+/// `git config --get <key>`, falling back to `--global` if CWD has a broken repo or safe.directory
+/// error; `None` if git is missing or the key is unset.
 fn git_config_value(key: &str) -> Option<String> {
-    std::process::Command::new("git")
-        .args(["config", "--get", key])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
+    let read = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .filter(|s| !s.trim().is_empty())
+    };
+    read(&["config", "--get", key]).or_else(|| read(&["config", "--global", "--get", key]))
 }
 
 /// GitCafe (`https://git.cafe`) repository provider.
@@ -471,7 +476,7 @@ impl GitCafeRepository {
         loop {
             match status.state.as_str() {
                 "succeeded" if status.accounted => return Ok(status),
-                "failed" | "cancelled" | "superseded" => {
+                "failed" | "cancelled" | "canceled" | "superseded" => {
                     return Err(Error::Validation(status.failure_message()));
                 }
                 _ => {}
@@ -492,7 +497,7 @@ impl GitCafeRepository {
         loop {
             match outcome.state.as_str() {
                 "completed" => return Ok(()),
-                "failed" => {
+                "failed" | "cancelled" | "canceled" | "refused" => {
                     return Err(Error::Validation(format!(
                         "merge of pull request #{number} failed: {}",
                         outcome.failure_message()
@@ -706,7 +711,14 @@ impl GitCafeRepository {
             version.get_or_insert(page.version);
             files.extend(page.items);
             match page.next {
-                Some(n) if !n.is_empty() && seen.insert(n.clone()) => cursor = Some(n),
+                Some(n) if !n.is_empty() => {
+                    if !seen.insert(n.clone()) {
+                        return Err(Error::Validation(format!(
+                            "GitCafe returned a repeated pagination cursor for '{path}'"
+                        )));
+                    }
+                    cursor = Some(n);
+                }
                 _ => break,
             }
         }
@@ -838,7 +850,14 @@ impl ForgeRepository for GitCafeRepository {
             }
             checks.extend(page.items.into_iter().map(CafeCheck::into_model));
             match page.next {
-                Some(n) if !n.is_empty() && seen.insert(n.clone()) => cursor = Some(n),
+                Some(n) if !n.is_empty() => {
+                    if !seen.insert(n.clone()) {
+                        return Err(Error::Validation(format!(
+                            "GitCafe returned a repeated pagination cursor for '{path}'"
+                        )));
+                    }
+                    cursor = Some(n);
+                }
                 _ => break,
             }
         }
@@ -927,7 +946,14 @@ impl ForgeRepository for GitCafeRepository {
             oids.get_or_insert((page.base, page.head));
             files.extend(page.items);
             match page.next {
-                Some(n) if !n.is_empty() && seen.insert(n.clone()) => cursor = Some(n),
+                Some(n) if !n.is_empty() => {
+                    if !seen.insert(n.clone()) {
+                        return Err(Error::Validation(format!(
+                            "GitCafe returned a repeated pagination cursor for '{path}'"
+                        )));
+                    }
+                    cursor = Some(n);
+                }
                 _ => break,
             }
         }
@@ -1145,7 +1171,14 @@ impl ForgeRepository for GitCafeRepository {
                     entries.push(entry);
                 }
                 match page.next {
-                    Some(n) if !n.is_empty() && seen.insert(n.clone()) => cursor = Some(n),
+                    Some(n) if !n.is_empty() => {
+                        if !seen.insert(n.clone()) {
+                            return Err(Error::Validation(format!(
+                                "GitCafe returned a repeated pagination cursor for '{tree_path}'"
+                            )));
+                        }
+                        cursor = Some(n);
+                    }
                     _ => break,
                 }
             }
@@ -1158,10 +1191,22 @@ impl ForgeRepository for GitCafeRepository {
         query: &str,
         opts: &SearchCodeOpts,
     ) -> Result<Vec<CodeSearchResult>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let max = opts.limit.unwrap_or(100).clamp(1, 1000);
+        let ext = opts
+            .extension
+            .as_deref()
+            .map(|e| e.trim().trim_start_matches('.'))
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(".{e}"));
+        // When filtering by extension client-side, ask GitCafe for the maximum match window so
+        // earlier non-matching files don't starve the requested `limit`.
+        let server_max = if ext.is_some() { 1000 } else { max };
         let mut q = vec![
             ("pattern", query.to_string()),
-            ("maxMatches", max.to_string()),
+            ("maxMatches", server_max.to_string()),
             ("contextLines", "0".to_string()),
         ];
         if let Some(ref r) = opts.git_ref {
@@ -1172,10 +1217,6 @@ impl ForgeRepository for GitCafeRepository {
         }
         let raw: CafeSearch = self.http.get_json(&self.repo_path("/search"), &q).await?;
         let commit = raw.commit;
-        let ext = opts
-            .extension
-            .as_deref()
-            .map(|e| format!(".{}", e.trim_start_matches('.')));
         let blob_ref = commit
             .clone()
             .or_else(|| opts.git_ref.clone())
@@ -2291,14 +2332,14 @@ impl ForgeOwner for GitCafeOwner {
         loop {
             match admission.state.as_str() {
                 "complete" => break,
-                "blocked" => {
+                "blocked" | "failed" | "cancelled" | "canceled" | "rejected" => {
                     let detail = admission
                         .last_error
                         .map(|e| format!("{}: {}", e.code, e.message))
-                        .unwrap_or_else(|| "blocked".to_string());
+                        .unwrap_or_else(|| admission.state.clone());
                     return Err(Error::Validation(format!(
-                        "repository '{}' admission blocked ({detail})",
-                        req.name
+                        "repository '{}' admission {} ({detail})",
+                        req.name, admission.state
                     )));
                 }
                 _ => {}

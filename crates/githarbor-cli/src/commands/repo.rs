@@ -30,7 +30,8 @@ pub(crate) async fn run_repo_commands(cli: &Cli) -> Result<bool, Box<dyn std::er
             } else {
                 for b in branches {
                     let marker = if b.default { "*" } else { " " };
-                    println!("{marker} {:<30} {}", b.name, &b.sha[..b.sha.len().min(10)]);
+                    let short = &b.sha[..b.sha.floor_char_boundary(b.sha.len().min(10))];
+                    println!("{marker} {:<30} {short}", b.name);
                 }
             }
         }
@@ -40,7 +41,8 @@ pub(crate) async fn run_repo_commands(cli: &Cli) -> Result<bool, Box<dyn std::er
                 print_json(&tags)?;
             } else {
                 for t in tags {
-                    println!("{:<24} {}", t.name, &t.sha[..t.sha.len().min(10)]);
+                    let short = &t.sha[..t.sha.floor_char_boundary(t.sha.len().min(10))];
+                    println!("{:<24} {short}", t.name);
                 }
             }
         }
@@ -65,7 +67,7 @@ pub(crate) async fn run_repo_commands(cli: &Cli) -> Result<bool, Box<dyn std::er
                 print_json(&commits)?;
             } else {
                 for c in commits {
-                    let short = &c.sha[..c.sha.len().min(8)];
+                    let short = &c.sha[..c.sha.floor_char_boundary(c.sha.len().min(8))];
                     let first_line = c.message.lines().next().unwrap_or("");
                     println!("{short} {first_line}");
                 }

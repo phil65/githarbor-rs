@@ -905,7 +905,7 @@ async fn files_tree_and_code_search() {
     Mock::given(method("GET"))
         .and(path("/repos/alice/demo/search"))
         .and(query_param("pattern", "fn main"))
-        .and(query_param("maxMatches", "5"))
+        .and(query_param("maxMatches", "1000"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "ref": "HEAD", "commit": OID_A, "truncated": false,
             "matches": [

@@ -768,9 +768,11 @@ dependencies = [
 name = "githarbor-cli"
 version = "0.8.1"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "clap_complete",
  "githarbor",
+ "percent-encoding",
  "rmcp",
  "schemars",
  "serde",
@@ -778,6 +780,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "url",
  "wiremock",
 ]
 

@@ -218,6 +218,7 @@ pub struct RerunWorkflowParam {
 pub struct JobIdParam {
     pub repo: Option<String>,
     pub job_id: String,
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

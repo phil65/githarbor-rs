@@ -53,6 +53,13 @@ pub(crate) fn list_templates() -> ListResourceTemplatesResult {
     ])
 }
 
+fn map_resource_err(e: githarbor::Error) -> McpError {
+    match e {
+        githarbor::Error::NotFound(msg) => McpError::resource_not_found(msg, None),
+        other => map_err(other),
+    }
+}
+
 fn json_resource(uri: &str, text: String) -> ReadResourceResult {
     ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
         uri: uri.to_string(),
@@ -78,13 +85,13 @@ pub(crate) async fn read_uri(
         let brief = ws
             .brief(&WorkspaceBriefOpts::default())
             .await
-            .map_err(map_err)?;
+            .map_err(map_resource_err)?;
         return Ok(json_resource(uri, to_json_text(&brief)?));
     }
 
     if rest == "repo/info" {
         let repo = mcp.resolve_repo(None).await?;
-        let info = repo.get_info().await.map_err(map_err)?;
+        let info = repo.get_info().await.map_err(map_resource_err)?;
         return Ok(json_resource(uri, to_json_text(&info)?));
     }
 
@@ -93,7 +100,7 @@ pub(crate) async fn read_uri(
         let triage = repo
             .ci_triage(&CiTriageOpts::default())
             .await
-            .map_err(map_err)?;
+            .map_err(map_resource_err)?;
         return Ok(json_resource(uri, to_json_text(&triage)?));
     }
 
@@ -105,7 +112,7 @@ pub(crate) async fn read_uri(
         let ctx = repo
             .pr_context(number, &PrContextOpts::default())
             .await
-            .map_err(map_err)?;
+            .map_err(map_resource_err)?;
         return Ok(json_resource(uri, to_json_text(&ctx)?));
     }
 
@@ -116,7 +123,7 @@ pub(crate) async fn read_uri(
         let repo = mcp.resolve_repo(None).await?;
         let (issue, comments) =
             tokio::try_join!(repo.get_issue(number), repo.list_issue_comments(number),)
-                .map_err(map_err)?;
+                .map_err(map_resource_err)?;
         let payload = serde_json::json!({ "issue": issue, "comments": comments });
         return Ok(json_resource(uri, to_json_text(&payload)?));
     }
@@ -131,26 +138,50 @@ pub(crate) async fn read_uri(
                 ..Default::default()
             })
             .await
-            .map_err(map_err)?;
+            .map_err(map_resource_err)?;
         return Ok(json_resource(uri, to_json_text(&triage)?));
     }
 
     if let Some(file_rest) = rest.strip_prefix("file/") {
-        let Some((git_ref, path)) = file_rest.split_once('/') else {
+        let Some((raw_ref, raw_path)) = file_rest.split_once('/') else {
             return Err(McpError::invalid_params(
                 format!("expected githarbor://file/{{git_ref}}/{{path}}, got '{uri}'"),
                 None,
             ));
         };
+        let git_ref = percent_encoding::percent_decode_str(raw_ref)
+            .decode_utf8()
+            .map_err(|_| {
+                McpError::invalid_params(format!("invalid UTF-8 git_ref in '{uri}'"), None)
+            })?;
+        let path = percent_encoding::percent_decode_str(raw_path)
+            .decode_utf8()
+            .map_err(|_| {
+                McpError::invalid_params(format!("invalid UTF-8 path in '{uri}'"), None)
+            })?;
+        if path.trim().is_empty() {
+            return Err(McpError::invalid_params(
+                format!("empty file path in '{uri}'"),
+                None,
+            ));
+        }
         let repo = mcp.resolve_repo(None).await?;
         let file = repo
-            .get_file(path, (!git_ref.is_empty()).then_some(git_ref))
+            .get_file(
+                path.as_ref(),
+                (!git_ref.is_empty()).then_some(git_ref.as_ref()),
+            )
             .await
-            .map_err(map_err)?;
-        let text = file.text().unwrap_or_default().to_string();
-        return Ok(ReadResourceResult::new(vec![ResourceContents::text(
-            text, uri,
-        )]));
+            .map_err(map_resource_err)?;
+        let contents = match file.text() {
+            Ok(text) => ResourceContents::text(text.to_string(), uri),
+            Err(_) => {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+                ResourceContents::blob(encoded, uri)
+            }
+        };
+        return Ok(ReadResourceResult::new(vec![contents]));
     }
 
     Err(McpError::resource_not_found(

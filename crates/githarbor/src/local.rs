@@ -6,10 +6,15 @@ use crate::error::{Error, Result};
 
 /// Locate the `.git` directory (and common git dir for worktrees) starting from `path`.
 fn find_git_config(start: &Path) -> Result<PathBuf> {
-    let canonical = if start.is_file() {
-        start.parent().unwrap_or(start).to_path_buf()
-    } else {
+    let abs = if start.is_absolute() {
         start.to_path_buf()
+    } else {
+        fs::canonicalize(start).or_else(|_| std::env::current_dir().map(|cwd| cwd.join(start)))?
+    };
+    let canonical = if abs.is_file() {
+        abs.parent().unwrap_or(&abs).to_path_buf()
+    } else {
+        abs
     };
 
     let mut current = canonical.as_path();
@@ -67,14 +72,33 @@ fn find_git_config(start: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Strip an unquoted inline `#` or `;` comment from a git config line.
+fn strip_git_comment(s: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' | ';' if !in_quotes => return s[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    s.trim_end()
+}
+
 /// Parse `[remote "<name>"]` URLs from a git config file's contents.
 fn parse_remotes(config_text: &str) -> BTreeMap<String, String> {
     let mut remotes = BTreeMap::new();
     let mut current_remote: Option<String> = None;
 
     for raw_line in config_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let line = strip_git_comment(raw_line.trim());
+        if line.is_empty() {
             continue;
         }
 
@@ -99,7 +123,10 @@ fn parse_remotes(config_text: &str) -> BTreeMap<String, String> {
 }
 
 fn parse_remote_header(header: &str) -> Option<String> {
-    let rest = header.strip_prefix("remote")?.trim();
+    if header.len() < 6 || !header[..6].eq_ignore_ascii_case("remote") {
+        return None;
+    }
+    let rest = header[6..].trim();
     let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
     if inner.is_empty() {
         None
@@ -240,5 +267,32 @@ mod tests {
         assert!(looks_like_local_path("/tmp"));
         assert!(!looks_like_local_path("https://github.com/a/b"));
         assert!(!looks_like_local_path("git@github.com:a/b.git"));
+    }
+
+    #[test]
+    fn parses_case_insensitive_remote_and_inline_comments() {
+        let cfg = r#"
+[Remote "origin"] # primary remote
+    url = https://github.com/org/repo.git ; inline comment
+[remote "upstream"]
+    url = "https://github.com/up/repo.git#keep-in-quotes"
+"#;
+        let remotes = parse_remotes(cfg);
+        assert_eq!(
+            remotes.get("origin").map(String::as_str),
+            Some("https://github.com/org/repo.git")
+        );
+        assert_eq!(
+            remotes.get("upstream").map(String::as_str),
+            Some("https://github.com/up/repo.git#keep-in-quotes")
+        );
+    }
+
+    #[test]
+    fn resolves_relative_subdir_path_upward() {
+        // Cargo runs tests with CWD at crate root (`crates/githarbor`), whose `.git` lives two
+        // levels up — resolving `"."` must walk parent directories cleanly.
+        let url = resolve_local_remote(".", None).unwrap();
+        assert!(!url.is_empty());
     }
 }

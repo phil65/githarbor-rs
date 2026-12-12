@@ -265,7 +265,7 @@ impl GtCommit {
 #[derive(Deserialize)]
 pub(super) struct GtCompare {
     pub(super) total_commits: Option<u64>,
-    pub(super) commits: Vec<GtCommit>,
+    pub(super) commits: Option<Vec<GtCommit>>,
     pub(super) files: Option<Vec<GtCompareFile>>,
 }
 
@@ -311,6 +311,7 @@ pub(super) struct GtContentFile {
     pub(super) path: String,
     pub(super) sha: String,
     pub(super) size: Option<u64>,
+    pub(super) encoding: Option<String>,
     pub(super) content: Option<String>,
     pub(super) download_url: Option<String>,
 }
@@ -328,13 +329,17 @@ pub(super) struct GtContentEntry {
 
 #[derive(Deserialize)]
 pub(super) struct GtGitTreeResp {
-    pub(super) tree: Vec<GtGitTreeEntry>,
+    pub(super) tree: Option<Vec<GtGitTreeEntry>>,
+    #[serde(default)]
+    pub(super) truncated: bool,
+    pub(super) total_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct GtGitTreeEntry {
     pub(super) path: String,
     pub(super) sha: String,
+    pub(super) mode: Option<String>,
     pub(super) size: Option<u64>,
     #[serde(rename = "type")]
     pub(super) kind: String,
@@ -496,11 +501,66 @@ impl GtPullRequest {
     }
 }
 
+pub(super) fn ghost_user() -> User {
+    User {
+        username: "ghost".to_string(),
+        name: None,
+        email: None,
+        avatar_url: None,
+        bio: None,
+        location: None,
+        company: None,
+        blog: None,
+        url: None,
+        is_admin: None,
+        followers: None,
+        following: None,
+        public_repos: None,
+        created_at: None,
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct GtOrg {
+    pub(super) username: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) full_name: Option<String>,
+    pub(super) email: Option<String>,
+    pub(super) avatar_url: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) location: Option<String>,
+    pub(super) website: Option<String>,
+}
+
+impl GtOrg {
+    pub(super) fn into_user(self, fallback_name: &str) -> User {
+        User {
+            username: self
+                .username
+                .or(self.name)
+                .unwrap_or_else(|| fallback_name.to_string()),
+            name: self.full_name.filter(|s| !s.is_empty()),
+            email: self.email.filter(|s| !s.is_empty()),
+            avatar_url: self.avatar_url.filter(|s| !s.is_empty()),
+            bio: self.description.filter(|s| !s.is_empty()),
+            location: self.location.filter(|s| !s.is_empty()),
+            company: None,
+            blog: self.website.filter(|s| !s.is_empty()),
+            url: None,
+            is_admin: None,
+            followers: None,
+            following: None,
+            public_repos: None,
+            created_at: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct GtComment {
     pub(super) id: u64,
     pub(super) body: Option<String>,
-    pub(super) user: GtUser,
+    pub(super) user: Option<GtUser>,
     pub(super) created_at: DateTime<Utc>,
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) html_url: Option<String>,
@@ -511,7 +571,7 @@ impl GtComment {
         Comment {
             id: self.id.to_string(),
             body: self.body.unwrap_or_default(),
-            author: self.user.into_model(),
+            author: self.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
             created_at: self.created_at,
             updated_at: self.updated_at,
             reply_to: None,

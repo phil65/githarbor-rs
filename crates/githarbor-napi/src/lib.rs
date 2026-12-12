@@ -16,7 +16,13 @@ pub(crate) fn dt_opt(dt: Option<DateTime<Utc>>) -> Option<String> {
 }
 
 pub(crate) fn to_napi_err(err: githarbor::Error) -> NapiError {
-    NapiError::new(Status::GenericFailure, err.to_string())
+    let status = match &err {
+        githarbor::Error::Validation(_)
+        | githarbor::Error::InvalidUrl(_)
+        | githarbor::Error::Diff(_) => Status::InvalidArg,
+        _ => Status::GenericFailure,
+    };
+    NapiError::new(status, err.to_string())
 }
 
 #[napi(object)]
@@ -53,7 +59,9 @@ pub(crate) fn build_opts(opts: Option<JsClientOptions>) -> napi::Result<ClientOp
                     "timeoutSecs must be a positive finite number",
                 ));
             }
-            out = out.with_timeout(std::time::Duration::from_secs_f64(secs));
+            let dur = std::time::Duration::try_from_secs_f64(secs)
+                .map_err(|_| NapiError::new(Status::InvalidArg, "timeoutSecs is out of range"))?;
+            out = out.with_timeout(dur);
         }
         if let Some(retries) = o.max_retries {
             out = out.with_max_retries(retries);

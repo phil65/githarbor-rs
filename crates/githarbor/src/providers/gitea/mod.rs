@@ -61,6 +61,36 @@ impl GiteaRepository {
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
+
+    async fn resolve_label_ids(&self, names: &[String]) -> Result<Vec<u64>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repo_labels: Vec<GtLabel> = self
+            .http
+            .paginate_link(
+                &self.repo_path("/labels"),
+                &[("limit", "50".to_string())],
+                None,
+            )
+            .await?;
+        let mut ids = Vec::with_capacity(names.len());
+        for wanted in names {
+            let trimmed = wanted.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let id = repo_labels
+                .iter()
+                .find(|l| l.name.eq_ignore_ascii_case(trimmed))
+                .and_then(|l| l.id)
+                .ok_or_else(|| {
+                    Error::Validation(format!("Gitea repository label not found: '{trimmed}'"))
+                })?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
 }
 
 #[async_trait]
@@ -95,9 +125,16 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_owner_user(&self) -> Result<User> {
-        let path = format!("/users/{}", encode_segment(&self.repo_ref.owner));
-        let raw: GtUser = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        let user_path = format!("/users/{}", encode_segment(&self.repo_ref.owner));
+        match self.http.get_json::<GtUser>(&user_path, &[]).await {
+            Ok(raw) => Ok(raw.into_model()),
+            Err(Error::NotFound(_)) => {
+                let org_path = format!("/orgs/{}", encode_segment(&self.repo_ref.owner));
+                let org: GtOrg = self.http.get_json(&org_path, &[]).await?;
+                Ok(org.into_user(&self.repo_ref.owner))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn get_languages(&self) -> Result<LanguageStats> {
@@ -232,7 +269,12 @@ impl ForgeRepository for GiteaRepository {
             encode_segment(head)
         ));
         let raw: GtCompare = self.http.get_json(&path, &[]).await?;
-        let commits: Vec<Commit> = raw.commits.into_iter().map(GtCommit::into_model).collect();
+        let commits: Vec<Commit> = raw
+            .commits
+            .unwrap_or_default()
+            .into_iter()
+            .map(GtCommit::into_model)
+            .collect();
         let mut total_additions = 0u64;
         let mut total_deletions = 0u64;
         let files = raw
@@ -293,46 +335,57 @@ impl ForgeRepository for GiteaRepository {
         if let Some(ref path) = opts.path {
             query.push(("path", path.clone()));
         }
+        let author_needle = opts.author.as_deref().map(str::to_ascii_lowercase);
         let raw: Vec<GtCommit> = self
             .http
-            .paginate_link(&self.repo_path("/commits"), &query, None)
-            .await?;
-        let mut commits: Vec<Commit> = raw
-            .into_iter()
-            .map(GtCommit::into_model)
-            .filter(|c| {
-                if let Some(since) = opts.since
-                    && c.created_at.is_some_and(|d| d < since)
-                {
-                    return false;
-                }
-                if let Some(until) = opts.until
-                    && c.created_at.is_some_and(|d| d > until)
-                {
-                    return false;
-                }
-                if let Some(ref author) = opts.author {
-                    let needle = author.to_ascii_lowercase();
-                    let matches = c.author.as_ref().is_some_and(|u| {
-                        u.username.to_ascii_lowercase().contains(&needle)
-                            || u.name
-                                .as_deref()
-                                .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
-                            || u.email
-                                .as_deref()
-                                .is_some_and(|e| e.to_ascii_lowercase().contains(&needle))
-                    });
-                    if !matches {
+            .paginate_link_filtered(
+                &self.repo_path("/commits"),
+                &query,
+                opts.limit,
+                |raw_c: &GtCommit| {
+                    let c_date = raw_c
+                        .created
+                        .or_else(|| raw_c.commit.author.as_ref().and_then(|a| a.date));
+                    if let Some(since) = opts.since
+                        && c_date.is_some_and(|d| d < since)
+                    {
                         return false;
                     }
-                }
-                true
-            })
-            .collect();
-        if let Some(max) = opts.limit {
-            commits.truncate(max);
-        }
-        Ok(commits)
+                    if let Some(until) = opts.until
+                        && c_date.is_some_and(|d| d > until)
+                    {
+                        return false;
+                    }
+                    if let Some(ref needle) = author_needle {
+                        let matches_user = raw_c.author.as_ref().is_some_and(|u| {
+                            u.login.to_ascii_lowercase().contains(needle)
+                                || u.full_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+                                || u.email
+                                    .as_deref()
+                                    .is_some_and(|e| e.to_ascii_lowercase().contains(needle))
+                        });
+                        let matches_git = raw_c.commit.author.as_ref().is_some_and(|a| {
+                            a.username
+                                .as_deref()
+                                .is_some_and(|u| u.to_ascii_lowercase().contains(needle))
+                                || a.name
+                                    .as_deref()
+                                    .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+                                || a.email
+                                    .as_deref()
+                                    .is_some_and(|e| e.to_ascii_lowercase().contains(needle))
+                        });
+                        if !matches_user && !matches_git {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .await?;
+        Ok(raw.into_iter().map(GtCommit::into_model).collect())
     }
 
     async fn search_commits(
@@ -341,21 +394,23 @@ impl ForgeRepository for GiteaRepository {
         opts: &SearchCommitsOpts,
     ) -> Result<Vec<Commit>> {
         let needle = query_str.to_ascii_lowercase();
-        let all = self
-            .list_commits(&ListCommitsOpts {
-                branch: opts.branch.clone(),
-                path: opts.path.clone(),
-                ..Default::default()
-            })
-            .await?;
-        let mut matched: Vec<Commit> = all
-            .into_iter()
-            .filter(|c| c.message.to_ascii_lowercase().contains(&needle))
-            .collect();
-        if let Some(max) = opts.limit {
-            matched.truncate(max);
+        let mut query = vec![("limit", "50".to_string())];
+        if let Some(ref branch) = opts.branch {
+            query.push(("sha", branch.clone()));
         }
-        Ok(matched)
+        if let Some(ref path) = opts.path {
+            query.push(("path", path.clone()));
+        }
+        let raw: Vec<GtCommit> = self
+            .http
+            .paginate_link_filtered(
+                &self.repo_path("/commits"),
+                &query,
+                opts.limit,
+                |raw_c: &GtCommit| raw_c.commit.message.to_ascii_lowercase().contains(&needle),
+            )
+            .await?;
+        Ok(raw.into_iter().map(GtCommit::into_model).collect())
     }
 
     async fn get_file(&self, path: &str, git_ref: Option<&str>) -> Result<FileContent> {
@@ -365,7 +420,12 @@ impl ForgeRepository for GiteaRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: GtContentFile = self.http.get_json(&api_path, &query).await?;
-        let bytes = if let Some(encoded) = raw.content {
+        let has_inline_base64 = raw.encoding.as_deref() != Some("none")
+            && raw
+                .content
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty() || raw.size == Some(0));
+        let bytes = if has_inline_base64 && let Some(encoded) = raw.content {
             let cleaned: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
             BASE64.decode(cleaned).map_err(|e| Error::Decode {
                 context: format!("base64 content for '{path}'"),
@@ -397,15 +457,37 @@ impl ForgeRepository for GiteaRepository {
                 None => self.resolve_default_branch().await?,
             };
             let api_path = self.repo_path(&format!("/git/trees/{}", encode_segment(&target_ref)));
-            let query = vec![("recursive", "true".to_string())];
-            let resp: GtGitTreeResp = self.http.get_json(&api_path, &query).await?;
-            return Ok(resp
-                .tree
+            let mut all_entries = Vec::new();
+            let mut page: usize = 1;
+            loop {
+                let query = vec![
+                    ("recursive", "true".to_string()),
+                    ("page", page.to_string()),
+                    ("per_page", "1000".to_string()),
+                ];
+                let resp: GtGitTreeResp = self.http.get_json(&api_path, &query).await?;
+                let batch = resp.tree.unwrap_or_default();
+                let batch_len = batch.len();
+                all_entries.extend(batch);
+                let more_pages = resp.truncated
+                    && batch_len > 0
+                    && resp.total_count.is_none_or(|tot| all_entries.len() < tot);
+                if !more_pages {
+                    break;
+                }
+                page += 1;
+            }
+            let prefix_with_slash = format!("{prefix}/");
+            return Ok(all_entries
                 .into_iter()
                 .filter(|e| {
-                    prefix.is_empty()
-                        || e.path == prefix
-                        || e.path.starts_with(&format!("{prefix}/"))
+                    if prefix.is_empty() {
+                        true
+                    } else if e.path == prefix {
+                        e.kind != "tree"
+                    } else {
+                        e.path.starts_with(&prefix_with_slash)
+                    }
                 })
                 .map(|e| {
                     let name = e
@@ -414,9 +496,10 @@ impl ForgeRepository for GiteaRepository {
                         .next()
                         .unwrap_or(e.path.as_str())
                         .to_string();
-                    let kind = match e.kind.as_str() {
-                        "tree" => FileKind::Dir,
-                        "commit" => FileKind::Submodule,
+                    let kind = match (e.kind.as_str(), e.mode.as_deref()) {
+                        ("tree", _) => FileKind::Dir,
+                        ("commit", _) => FileKind::Submodule,
+                        (_, Some("120000")) => FileKind::Symlink,
                         _ => FileKind::File,
                     };
                     FileEntry {
@@ -529,11 +612,19 @@ impl ForgeRepository for GiteaRepository {
             body: &'a str,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             assignees: &'a Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            labels: Vec<u64>,
         }
+        let label_ids = if req.labels.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_label_ids(&req.labels).await?
+        };
         let body = Body {
             title: &req.title,
             body: &req.body,
             assignees: &req.assignees,
+            labels: label_ids,
         };
         let raw: GtIssue = self
             .http
@@ -564,8 +655,28 @@ impl ForgeRepository for GiteaRepository {
             assignees: req.assignees.as_ref(),
         };
         let path = self.repo_path(&format!("/issues/{number}"));
-        let raw: GtIssue = self.http.patch_json(&path, &body).await?;
-        Ok(raw.into_model())
+        let mut issue = self
+            .http
+            .patch_json::<_, GtIssue>(&path, &body)
+            .await?
+            .into_model();
+        if let Some(ref labels) = req.labels {
+            let label_ids = self.resolve_label_ids(labels).await?;
+            #[derive(Serialize)]
+            struct LabelsBody {
+                labels: Vec<u64>,
+            }
+            let labels_path = self.repo_path(&format!("/issues/{number}/labels"));
+            let updated_labels: Vec<GtLabel> = self
+                .http
+                .put_json(&labels_path, &LabelsBody { labels: label_ids })
+                .await?;
+            issue.labels = updated_labels
+                .into_iter()
+                .map(GtLabel::into_model)
+                .collect();
+        }
+        Ok(issue)
     }
 
     async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
@@ -718,7 +829,7 @@ impl ForgeRepository for GiteaRepository {
         struct ReviewResp {
             id: u64,
             body: Option<String>,
-            user: GtUser,
+            user: Option<GtUser>,
             submitted_at: Option<DateTime<Utc>>,
             html_url: Option<String>,
         }
@@ -739,7 +850,7 @@ impl ForgeRepository for GiteaRepository {
                 .body
                 .filter(|b| !b.is_empty())
                 .unwrap_or_else(|| req.body.clone()),
-            author: resp.user.into_model(),
+            author: resp.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
             created_at: resp.submitted_at.unwrap_or_else(Utc::now),
             updated_at: None,
             reply_to: None,
@@ -757,7 +868,7 @@ impl ForgeRepository for GiteaRepository {
         struct ReviewResp {
             id: u64,
             body: Option<String>,
-            user: GtUser,
+            user: Option<GtUser>,
             submitted_at: Option<DateTime<Utc>>,
             html_url: Option<String>,
         }
@@ -780,7 +891,7 @@ impl ForgeRepository for GiteaRepository {
         Ok(Comment {
             id: resp.id.to_string(),
             body: resp.body.unwrap_or_else(|| req.body.clone()),
-            author: resp.user.into_model(),
+            author: resp.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
             created_at: resp.submitted_at.unwrap_or_else(Utc::now),
             updated_at: None,
             reply_to: None,
@@ -890,7 +1001,24 @@ impl ForgeRepository for GiteaRepository {
 
     async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
         let rel_path = self.repo_path(&format!("/releases/tags/{}", encode_segment(&req.tag_name)));
-        let release: GtRelease = self.http.get_json(&rel_path, &[]).await?;
+        let release: GtRelease = match self.http.get_json(&rel_path, &[]).await {
+            Ok(r) => r,
+            Err(Error::NotFound(_)) => {
+                // Draft releases return 404 on `/releases/tags/{tag}`; fall back to `/releases`.
+                let all: Vec<GtRelease> = self
+                    .http
+                    .paginate_link(
+                        &self.repo_path("/releases"),
+                        &[("limit", "50".to_string())],
+                        None,
+                    )
+                    .await?;
+                all.into_iter()
+                    .find(|r| r.tag_name == req.tag_name)
+                    .ok_or_else(|| Error::NotFound(format!("release tag '{}'", req.tag_name)))?
+            }
+            Err(e) => return Err(e),
+        };
         let id = release.id.ok_or_else(|| Error::Decode {
             context: rel_path,
             message: "release response missing numeric id".into(),
@@ -1332,39 +1460,32 @@ impl ForgeRepository for GiteaRepository {
             resolver: Option<serde_json::Value>,
         }
         let reviews_path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        let reviews: Vec<GtReview> = self.http.get_json(&reviews_path, &[]).await?;
+        let reviews: Vec<GtReview> = self
+            .http
+            .paginate_link(&reviews_path, &[("limit", "50".to_string())], None)
+            .await?;
         let mut grouped: BTreeMap<(Option<String>, Option<u64>), ReviewThread> = BTreeMap::new();
         for rev in reviews {
             let comments_path =
                 self.repo_path(&format!("/pulls/{number}/reviews/{}/comments", rev.id));
-            let items: Vec<GtReviewComment> = self
-                .http
-                .get_json(&comments_path, &[])
-                .await
-                .unwrap_or_default();
+            let items: Vec<GtReviewComment> = match self.http.get_json(&comments_path, &[]).await {
+                Ok(items) => items,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
             for item in items {
-                let line = item.position.or(item.original_position);
+                // Gitea serializes `position: 0` for comments on deleted/old lines; ignore 0 so we
+                // fall back to `original_position`.
+                let line = item
+                    .position
+                    .filter(|&n| n > 0)
+                    .or_else(|| item.original_position.filter(|&n| n > 0));
                 let key = (item.path.clone(), line);
                 let is_resolved = item.resolver.is_some();
                 let comment = Comment {
                     id: item.id.to_string(),
                     body: item.body,
-                    author: item.user.map(GtUser::into_model).unwrap_or_else(|| User {
-                        username: "ghost".to_string(),
-                        name: None,
-                        email: None,
-                        avatar_url: None,
-                        bio: None,
-                        location: None,
-                        company: None,
-                        blog: None,
-                        url: None,
-                        is_admin: None,
-                        followers: None,
-                        following: None,
-                        public_repos: None,
-                        created_at: None,
-                    }),
+                    author: item.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
                     created_at: item.created_at.unwrap_or_else(Utc::now),
                     updated_at: item.updated_at,
                     reply_to: None,
@@ -1524,9 +1645,16 @@ impl ForgeOwner for GiteaOwner {
     }
 
     async fn get_user(&self) -> Result<User> {
-        let path = format!("/users/{}", encode_segment(&self.owner_ref.name));
-        let raw: GtUser = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        let user_path = format!("/users/{}", encode_segment(&self.owner_ref.name));
+        match self.http.get_json::<GtUser>(&user_path, &[]).await {
+            Ok(raw) => Ok(raw.into_model()),
+            Err(Error::NotFound(_)) => {
+                let org_path = format!("/orgs/{}", encode_segment(&self.owner_ref.name));
+                let org: GtOrg = self.http.get_json(&org_path, &[]).await?;
+                Ok(org.into_user(&self.owner_ref.name))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn list_repositories(&self, opts: &ListOwnerReposOpts) -> Result<Vec<RepoInfo>> {
@@ -1562,7 +1690,13 @@ impl ForgeOwner for GiteaOwner {
             description: &req.description,
             private: req.private,
         };
-        let raw: GtRepo = self.http.post_json("/user/repos", &body).await?;
+        let org_check = format!("/orgs/{}", encode_segment(&self.owner_ref.name));
+        let endpoint = match self.http.get_json::<GtOrg>(&org_check, &[]).await {
+            Ok(_) => format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name)),
+            Err(Error::NotFound(_)) => "/user/repos".to_string(),
+            Err(e) => return Err(e),
+        };
+        let raw: GtRepo = self.http.post_json(&endpoint, &body).await?;
         Ok(raw.into_model())
     }
 

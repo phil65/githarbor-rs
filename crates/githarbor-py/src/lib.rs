@@ -39,7 +39,9 @@ fn build_opts(
                 "timeout must be a positive finite number of seconds",
             ));
         }
-        opts = opts.with_timeout(Duration::from_secs_f64(secs));
+        let dur = Duration::try_from_secs_f64(secs)
+            .map_err(|_| PyValueError::new_err("timeout is out of range for Duration"))?;
+        opts = opts.with_timeout(dur);
     }
     if let Some(retries) = max_retries {
         opts = opts.with_max_retries(retries);
@@ -51,6 +53,7 @@ fn build_opts(
 #[pyo3(signature = (target, *, token = None, forge = None, base_url = None, cli_credentials = true, timeout = None, max_retries = None))]
 #[allow(clippy::too_many_arguments)]
 fn open(
+    py: Python<'_>,
     target: &str,
     token: Option<String>,
     forge: Option<String>,
@@ -67,7 +70,9 @@ fn open(
         timeout,
         max_retries,
     )?;
-    let repo = githarbor::open(target, opts).map_err(err_to_py)?;
+    let repo = py
+        .detach(|| githarbor::open(target, opts))
+        .map_err(err_to_py)?;
     Ok(PyRepository { inner: repo })
 }
 
@@ -75,6 +80,7 @@ fn open(
 #[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None, cli_credentials = true, timeout = None, max_retries = None))]
 #[allow(clippy::too_many_arguments)]
 fn open_local(
+    py: Python<'_>,
     path: &str,
     remote: Option<&str>,
     token: Option<String>,
@@ -92,7 +98,9 @@ fn open_local(
         timeout,
         max_retries,
     )?;
-    let repo = githarbor::open_local(path, remote, opts).map_err(err_to_py)?;
+    let repo = py
+        .detach(|| githarbor::open_local(path, remote, opts))
+        .map_err(err_to_py)?;
     Ok(PyRepository { inner: repo })
 }
 
@@ -100,6 +108,7 @@ fn open_local(
 #[pyo3(signature = (url, *, token = None, forge = None, base_url = None, cli_credentials = true, timeout = None, max_retries = None))]
 #[allow(clippy::too_many_arguments)]
 fn open_owner(
+    py: Python<'_>,
     url: &str,
     token: Option<String>,
     forge: Option<String>,
@@ -116,7 +125,9 @@ fn open_owner(
         timeout,
         max_retries,
     )?;
-    let owner = githarbor::open_owner(url, opts).map_err(err_to_py)?;
+    let owner = py
+        .detach(|| githarbor::open_owner(url, opts))
+        .map_err(err_to_py)?;
     Ok(PyOwner { inner: owner })
 }
 
@@ -133,15 +144,15 @@ fn open_auto<'py>(
     timeout: Option<f64>,
     max_retries: Option<u32>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let opts = build_opts(
-        token,
-        forge,
-        base_url,
-        cli_credentials,
-        timeout,
-        max_retries,
-    )?;
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let opts = build_opts(
+            token,
+            forge,
+            base_url,
+            cli_credentials,
+            timeout,
+            max_retries,
+        )?;
         let repo = githarbor::open_auto(&target, opts)
             .await
             .map_err(err_to_py)?;
@@ -153,6 +164,7 @@ fn open_auto<'py>(
 #[pyo3(signature = (path = ".", *, remote = None, token = None, forge = None, base_url = None, cli_credentials = true, timeout = None, max_retries = None))]
 #[allow(clippy::too_many_arguments)]
 fn open_workspace(
+    py: Python<'_>,
     path: &str,
     remote: Option<&str>,
     token: Option<String>,
@@ -170,7 +182,9 @@ fn open_workspace(
         timeout,
         max_retries,
     )?;
-    let ws = githarbor::open_workspace(path, remote, opts).map_err(err_to_py)?;
+    let ws = py
+        .detach(|| githarbor::open_workspace(path, remote, opts))
+        .map_err(err_to_py)?;
     Ok(PyWorkspace { inner: ws })
 }
 
@@ -188,16 +202,16 @@ fn open_workspace_auto<'py>(
     timeout: Option<f64>,
     max_retries: Option<u32>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let opts = build_opts(
-        token,
-        forge,
-        base_url,
-        cli_credentials,
-        timeout,
-        max_retries,
-    )?;
     let path = path.to_string();
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let opts = build_opts(
+            token,
+            forge,
+            base_url,
+            cli_credentials,
+            timeout,
+            max_retries,
+        )?;
         let ws = githarbor::open_workspace_auto(&path, remote.as_deref(), opts)
             .await
             .map_err(err_to_py)?;
@@ -207,8 +221,9 @@ fn open_workspace_auto<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (path = ".", *, remote = None))]
-fn resolve_local_remote(path: &str, remote: Option<&str>) -> PyResult<String> {
-    githarbor::resolve_local_remote(path, remote).map_err(err_to_py)
+fn resolve_local_remote(py: Python<'_>, path: &str, remote: Option<&str>) -> PyResult<String> {
+    py.detach(|| githarbor::resolve_local_remote(path, remote))
+        .map_err(err_to_py)
 }
 
 #[pymodule]

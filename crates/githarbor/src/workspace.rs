@@ -221,6 +221,11 @@ impl Workspace {
     }
 
     fn collect_changes(&self) -> Result<Vec<WorkspaceChange>> {
+        self.collect_changes_with_sources()
+            .map(|(changes, _)| changes)
+    }
+
+    fn collect_changes_with_sources(&self) -> Result<(Vec<WorkspaceChange>, BTreeSet<String>)> {
         let repo = self.open_gix()?;
         let iter = repo
             .status(gix::progress::Discard)
@@ -230,6 +235,7 @@ impl Workspace {
             .map_err(|e| Error::LocalGit(format!("failed to compute git status: {e}")))?;
 
         let mut changes = Vec::new();
+        let mut rename_sources = BTreeSet::new();
         for item in iter {
             let item =
                 item.map_err(|e| Error::LocalGit(format!("status iteration failed: {e}")))?;
@@ -248,10 +254,17 @@ impl Workspace {
                             location.to_str_lossy().into_owned(),
                             WorkspaceChangeKind::Modified,
                         ),
-                        gix::diff::index::Change::Rewrite { location, .. } => (
-                            location.to_str_lossy().into_owned(),
-                            WorkspaceChangeKind::Renamed,
-                        ),
+                        gix::diff::index::Change::Rewrite {
+                            source_location,
+                            location,
+                            ..
+                        } => {
+                            rename_sources.insert(source_location.to_str_lossy().into_owned());
+                            (
+                                location.to_str_lossy().into_owned(),
+                                WorkspaceChangeKind::Renamed,
+                            )
+                        }
                     };
                     changes.push(WorkspaceChange {
                         path,
@@ -284,7 +297,12 @@ impl Workspace {
                             });
                         }
                     }
-                    index_worktree::Item::Rewrite { dirwalk_entry, .. } => {
+                    index_worktree::Item::Rewrite {
+                        source,
+                        dirwalk_entry,
+                        ..
+                    } => {
+                        rename_sources.insert(source.rela_path().to_str_lossy().into_owned());
                         changes.push(WorkspaceChange {
                             path: dirwalk_entry.rela_path.to_str_lossy().into_owned(),
                             kind: WorkspaceChangeKind::Renamed,
@@ -296,7 +314,7 @@ impl Workspace {
         }
 
         changes.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| b.staged.cmp(&a.staged)));
-        Ok(changes)
+        Ok((changes, rename_sources))
     }
 
     /// Compute a unified diff in pure Rust using `gix` / `imara-diff`.
@@ -331,8 +349,8 @@ impl Workspace {
         }
 
         // HEAD vs working tree
-        let changes = self.collect_changes()?;
-        let mut paths = BTreeSet::new();
+        let (changes, rename_sources) = self.collect_changes_with_sources()?;
+        let mut paths = rename_sources;
         for ch in changes {
             if ch.kind == WorkspaceChangeKind::Untracked && !include_untracked {
                 continue;
@@ -650,6 +668,7 @@ mod tests {
         git(dir, &["commit", "-m", "initial"]);
     }
 
+    #[cfg(feature = "github")]
     #[test]
     fn inspects_branch_status_and_generates_applicable_unified_diff() {
         let dir = tempdir().unwrap();
@@ -704,6 +723,7 @@ mod tests {
         assert!(diff_with_untracked.contains("+new-file"));
     }
 
+    #[cfg(all(feature = "github", feature = "diff"))]
     #[tokio::test]
     async fn current_pr_and_create_pr_from_local_diff_against_mock() {
         let dir = tempdir().unwrap();
@@ -811,6 +831,7 @@ mod tests {
         assert_eq!(created.source_branch, "feat/from-diff");
     }
 
+    #[cfg(feature = "github")]
     #[test]
     fn local_diff_against_base_ref_handles_nested_subtrees() {
         let dir = tempdir().unwrap();

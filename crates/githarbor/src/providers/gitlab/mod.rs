@@ -8,7 +8,9 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::http::{AuthScheme, HttpClient, encode_segment as encode_id, resolve_token};
+use crate::http::{
+    AuthScheme, HttpClient, encode_gitlab_segment, encode_segment as encode_id, resolve_token,
+};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
@@ -49,7 +51,7 @@ impl GitLabRepository {
             opts,
         )?;
         let full = format!("{}/{}", repo_ref.owner, repo_ref.name);
-        let project_id = encode_id(&full);
+        let project_id = encode_gitlab_segment(&full);
         Ok(Self {
             http,
             repo_ref,
@@ -59,6 +61,27 @@ impl GitLabRepository {
 
     fn project_path(&self, suffix: &str) -> String {
         format!("/projects/{}{suffix}", self.project_id)
+    }
+
+    async fn resolve_user_ids(&self, usernames: &[String]) -> Result<Vec<u64>> {
+        let mut ids = Vec::with_capacity(usernames.len());
+        for username in usernames {
+            let trimmed = username.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let users: Vec<GlUser> = self
+                .http
+                .get_json("/users", &[("username", trimmed.to_string())])
+                .await?;
+            let id = users
+                .into_iter()
+                .find(|u| u.username.eq_ignore_ascii_case(trimmed))
+                .and_then(|u| u.id)
+                .ok_or_else(|| Error::Validation(format!("GitLab user not found: '{trimmed}'")))?;
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     async fn resolve_default_branch(&self) -> Result<String> {
@@ -220,14 +243,11 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn get_contributors(&self, opts: &ListContributorsOpts) -> Result<Vec<User>> {
-        let order = match opts.sort_by {
-            ContributorSort::Commits => "commits",
-            ContributorSort::Name => "name",
+        let (order, sort) = match opts.sort_by {
+            ContributorSort::Commits => ("commits", "desc"),
+            ContributorSort::Name => ("name", "asc"),
         };
-        let query = vec![
-            ("order_by", order.to_string()),
-            ("sort", "desc".to_string()),
-        ];
+        let query = vec![("order_by", order.to_string()), ("sort", sort.to_string())];
         let mut raw: Vec<GlContributor> = self
             .http
             .paginate_next_page(
@@ -482,9 +502,10 @@ impl ForgeRepository for GitLabRepository {
         Ok(raw
             .into_iter()
             .map(|e| {
-                let kind = match e.kind.as_str() {
-                    "tree" => FileKind::Dir,
-                    "commit" => FileKind::Submodule,
+                let kind = match (e.kind.as_str(), e.mode.as_deref()) {
+                    ("tree", _) => FileKind::Dir,
+                    ("commit", _) => FileKind::Submodule,
+                    (_, Some("120000")) => FileKind::Symlink,
                     _ => FileKind::File,
                 };
                 FileEntry {
@@ -511,13 +532,6 @@ impl ForgeRepository for GitLabRepository {
         if let Some(ref r) = opts.git_ref {
             params.push(("ref", r.clone()));
         }
-        let has_client_filter = opts.path.is_some() || opts.extension.is_some();
-        let fetch_limit = if has_client_filter { None } else { opts.limit };
-        let raw: Vec<GlBlobSearchHit> = self
-            .http
-            .paginate_next_page(&self.project_path("/search"), &params, fetch_limit)
-            .await?;
-
         let path_filter = opts
             .path
             .as_deref()
@@ -529,22 +543,37 @@ impl ForgeRepository for GitLabRepository {
             .map(|e| format!(".{}", e.trim().trim_start_matches('.').to_ascii_lowercase()))
             .filter(|e| e.len() > 1);
 
+        let raw: Vec<GlBlobSearchHit> = self
+            .http
+            .paginate_next_page_filtered(
+                &self.project_path("/search"),
+                &params,
+                opts.limit,
+                |h: &GlBlobSearchHit| {
+                    let Some(path) = h.path.as_deref().or(h.filename.as_deref()) else {
+                        return false;
+                    };
+                    if let Some(ref pf) = path_filter {
+                        let prefix = format!("{pf}/");
+                        if path != pf.as_str() && !path.starts_with(&prefix) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref ef) = ext_filter
+                        && !path.to_ascii_lowercase().ends_with(ef.as_str())
+                    {
+                        return false;
+                    }
+                    true
+                },
+            )
+            .await?;
+
         let web_base = self.repo_ref.web_base_url.trim_end_matches('/');
-        let mut results: Vec<CodeSearchResult> = raw
+        let results: Vec<CodeSearchResult> = raw
             .into_iter()
             .filter_map(|h| {
                 let path = h.path.or(h.filename)?;
-                if let Some(ref pf) = path_filter
-                    && !path.starts_with(pf.as_str())
-                    && !path.contains(pf.as_str())
-                {
-                    return None;
-                }
-                if let Some(ref ef) = ext_filter
-                    && !path.to_ascii_lowercase().ends_with(ef.as_str())
-                {
-                    return None;
-                }
                 let name = h
                     .basename
                     .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
@@ -570,9 +599,6 @@ impl ForgeRepository for GitLabRepository {
             })
             .collect();
 
-        if let Some(max) = opts.limit {
-            results.truncate(max);
-        }
         Ok(results)
     }
 
@@ -626,16 +652,24 @@ impl ForgeRepository for GitLabRepository {
             description: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             labels: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            assignee_ids: Option<Vec<u64>>,
         }
         let labels = if req.labels.is_empty() {
             None
         } else {
             Some(req.labels.join(","))
         };
+        let assignee_ids = if req.assignees.is_empty() {
+            None
+        } else {
+            Some(self.resolve_user_ids(&req.assignees).await?)
+        };
         let body = Body {
             title: &req.title,
             description: &req.body,
             labels,
+            assignee_ids,
         };
         let raw: GlIssue = self
             .http
@@ -655,7 +689,13 @@ impl ForgeRepository for GitLabRepository {
             state_event: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             labels: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            assignee_ids: Option<Vec<u64>>,
         }
+        let assignee_ids = match &req.assignees {
+            Some(names) => Some(self.resolve_user_ids(names).await?),
+            None => None,
+        };
         let body = Body {
             title: req.title.as_deref(),
             description: req.body.as_deref(),
@@ -664,6 +704,7 @@ impl ForgeRepository for GitLabRepository {
                 IssueState::Closed => "close",
             }),
             labels: req.labels.as_ref().map(|l| l.join(",")),
+            assignee_ids,
         };
         let path = self.project_path(&format!("/issues/{number}"));
         let raw: GlIssue = self.http.put_json(&path, &body).await?;
@@ -796,11 +837,22 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
-        let files = self.list_pr_files(number).await?;
+        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
+        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
         let mut out = String::new();
-        for f in files {
-            out.push_str(&format!("--- a/{0}\n+++ b/{0}\n", f.path));
-            if let Some(patch) = f.patch {
+        for d in raw {
+            let old_header = if d.new_file.unwrap_or(false) {
+                "/dev/null".to_string()
+            } else {
+                format!("a/{}", d.old_path.as_deref().unwrap_or(&d.new_path))
+            };
+            let new_header = if d.deleted_file.unwrap_or(false) {
+                "/dev/null".to_string()
+            } else {
+                format!("b/{}", d.new_path)
+            };
+            out.push_str(&format!("--- {old_header}\n+++ {new_header}\n"));
+            if let Some(patch) = d.diff {
                 out.push_str(&patch);
                 if !patch.ends_with('\n') {
                     out.push('\n');
@@ -840,7 +892,8 @@ impl ForgeRepository for GitLabRepository {
             position_type: &'static str,
             base_sha: String,
             start_sha: String,
-            head_sha: &'a str,
+            head_sha: String,
+            old_path: &'a str,
             new_path: &'a str,
             new_line: u64,
         }
@@ -854,13 +907,19 @@ impl ForgeRepository for GitLabRepository {
             notes: Vec<GlNote>,
         }
 
+        let head_sha = if req.commit_id.trim().is_empty() {
+            diff_refs.head_sha.unwrap_or_default()
+        } else {
+            req.commit_id.clone()
+        };
         let body = Body {
             body: &req.body,
             position: Position {
                 position_type: "text",
-                base_sha: diff_refs.base_sha.unwrap_or_else(|| req.commit_id.clone()),
-                start_sha: diff_refs.start_sha.unwrap_or_else(|| req.commit_id.clone()),
-                head_sha: &req.commit_id,
+                base_sha: diff_refs.base_sha.unwrap_or_else(|| head_sha.clone()),
+                start_sha: diff_refs.start_sha.unwrap_or_else(|| head_sha.clone()),
+                head_sha,
+                old_path: &req.path,
                 new_path: &req.path,
                 new_line: req.line,
             },
@@ -919,24 +978,42 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
+        if matches!(req.method, MergeMethod::Rebase) {
+            return Err(Error::NotSupported {
+                feature: "rebase merge via REST v4 (use MergeMethod::Merge or MergeMethod::Squash)",
+                forge: ForgeKind::GitLab,
+            });
+        }
         #[derive(Serialize)]
-        struct Body<'a> {
+        struct Body {
             squash: bool,
             should_remove_source_branch: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
-            merge_commit_message: Option<&'a str>,
+            merge_commit_message: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            squash_commit_message: Option<String>,
         }
+        let combined_message = match (
+            req.commit_title.as_deref().filter(|s| !s.is_empty()),
+            req.commit_message.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            (Some(title), Some(msg)) => Some(format!("{title}\n\n{msg}")),
+            (Some(title), None) => Some(title.to_string()),
+            (None, Some(msg)) => Some(msg.to_string()),
+            (None, None) => None,
+        };
+        let is_squash = matches!(req.method, MergeMethod::Squash);
         let path = self.project_path(&format!("/merge_requests/{number}/merge"));
         self.http
             .put_empty(
                 &path,
                 &Body {
-                    squash: matches!(req.method, MergeMethod::Squash),
+                    squash: is_squash,
                     should_remove_source_branch: req.delete_branch,
-                    merge_commit_message: req
-                        .commit_message
-                        .as_deref()
-                        .or(req.commit_title.as_deref()),
+                    merge_commit_message: (!is_squash)
+                        .then_some(combined_message.clone())
+                        .flatten(),
+                    squash_commit_message: is_squash.then_some(combined_message).flatten(),
                 },
             )
             .await
@@ -1305,7 +1382,7 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn delete_label(&self, name: &str) -> Result<()> {
-        let path = self.project_path(&format!("/labels/{}", encode_id(name)));
+        let path = self.project_path(&format!("/labels/{}", encode_gitlab_segment(name)));
         self.http.delete(&path).await
     }
 
@@ -1845,11 +1922,20 @@ impl ForgeOwner for GitLabOwner {
             name: &'a str,
             description: &'a str,
             visibility: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            namespace_id: Option<u64>,
         }
+        let group_path = format!("/groups/{}", encode_gitlab_segment(&self.owner_ref.name));
+        let namespace_id = match self.http.get_json::<GlGroup>(&group_path, &[]).await {
+            Ok(group) => group.id,
+            Err(Error::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
         let body = Body {
             name: &req.name,
             description: &req.description,
             visibility: if req.private { "private" } else { "public" },
+            namespace_id,
         };
         let raw: GlProject = self.http.post_json("/projects", &body).await?;
         Ok(raw.into_model())
@@ -1857,7 +1943,7 @@ impl ForgeOwner for GitLabOwner {
 
     async fn delete_repository(&self, name: &str) -> Result<()> {
         let full = format!("{}/{}", self.owner_ref.name, name);
-        let path = format!("/projects/{}", encode_id(&full));
+        let path = format!("/projects/{}", encode_gitlab_segment(&full));
         self.http.delete(&path).await
     }
 }

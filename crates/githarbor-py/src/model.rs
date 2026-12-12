@@ -338,7 +338,8 @@ pub struct PyCommit {
 #[pymethods]
 impl PyCommit {
     fn __repr__(&self) -> String {
-        format!("Commit(sha={:?})", &self.sha[..self.sha.len().min(8)])
+        let short = &self.sha[..self.sha.floor_char_boundary(self.sha.len().min(8))];
+        format!("Commit(sha={short:?})")
     }
 }
 

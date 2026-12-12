@@ -169,21 +169,42 @@ impl Repository {
 
         let entries = self.list_tree(trimmed, git_ref, true).await?;
         let mut written = Vec::new();
+        let prefix_with_slash = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
         for entry in entries {
             if entry.kind != FileKind::File {
                 continue;
             }
             let rel = if trimmed.is_empty() {
                 entry.path.as_str()
-            } else {
-                entry
-                    .path
-                    .strip_prefix(trimmed)
-                    .map(|s| s.trim_start_matches('/'))
+            } else if entry.path == trimmed {
+                Path::new(trimmed)
+                    .file_name()
+                    .and_then(|s| s.to_str())
                     .unwrap_or(entry.path.as_str())
+            } else if let Some(rest) = entry.path.strip_prefix(&prefix_with_slash) {
+                rest
+            } else {
+                continue;
             };
-            let out_path = dest.join(rel);
-            if let Some(parent) = out_path.parent() {
+            let rel_path = Path::new(rel);
+            let is_safe = !rel.is_empty()
+                && rel_path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !is_safe {
+                return Err(Error::Validation(format!(
+                    "refusing unsafe remote path during download: '{}'",
+                    entry.path
+                )));
+            }
+            let out_path = dest.join(rel_path);
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 tokio::fs::create_dir_all(parent).await?;
             }
             let content = self.get_file(&entry.path, git_ref).await?;

@@ -70,11 +70,16 @@ pub async fn open_auto(target: &str, opts: ClientOptions) -> Result<Repository> 
     } else {
         target.to_string()
     };
-    if let Ok(repo) = open_url(&url, opts.clone()) {
-        return Ok(repo);
+    match open_url(&url, opts.clone()) {
+        Ok(repo) => Ok(repo),
+        Err(Error::InvalidUrl(ref msg))
+            if opts.forge.is_none() && msg.starts_with("cannot infer forge for host ") =>
+        {
+            let forge = detect_forge(&url, &opts).await?;
+            open_url(&url, opts.with_forge(forge))
+        }
+        Err(e) => Err(e),
     }
-    let forge = detect_forge(&url, &opts).await?;
-    open_url(&url, opts.with_forge(forge))
 }
 
 /// Open a remote repository from an HTTPS or SSH URL.

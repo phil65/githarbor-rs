@@ -41,9 +41,10 @@ pub(crate) async fn run_workspace_and_ci_commands(
                         .id
                 }
             };
+            const MAX_WATCH_SECS: u64 = 86_400 * 7;
             let start = Instant::now();
-            let max_wait = Duration::from_secs(*timeout);
-            let poll_delay = Duration::from_secs((*interval).max(1));
+            let max_wait = Duration::from_secs((*timeout).min(MAX_WATCH_SECS));
+            let poll_delay = Duration::from_secs((*interval).clamp(1, MAX_WATCH_SECS));
             let mut last_state = String::new();
             let final_run = loop {
                 let run = r.get_workflow_run(&target_id).await?;
@@ -66,14 +67,15 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 if is_terminal_run_status(&run.status) {
                     break run;
                 }
-                if start.elapsed() >= max_wait {
+                let remaining = max_wait.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
                     return Err(format!(
                         "timed out after {}s waiting for workflow run {}",
                         timeout, run.id
                     )
                     .into());
                 }
-                tokio::time::sleep(poll_delay).await;
+                tokio::time::sleep(poll_delay.min(remaining)).await;
             };
             if as_json {
                 print_json(&final_run)?;
