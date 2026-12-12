@@ -288,7 +288,7 @@ impl GitHarborMcp {
         &self,
         p: WatchWorkflowRunParam,
         ctx: Option<&RequestContext<RoleServer>>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         const MAX_WATCH_SECS: u64 = 86_400 * 7;
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let interval = Duration::from_secs(p.interval_secs.unwrap_or(5).clamp(1, MAX_WATCH_SECS));
@@ -309,7 +309,7 @@ impl GitHarborMcp {
                 .into_iter()
                 .next()
                 .map(|r| r.id)
-                .ok_or_else(|| McpError::invalid_params("no workflow runs found to watch", None))?,
+                .ok_or_else(|| ToolError::new("no workflow runs found to watch"))?,
         };
 
         let start = Instant::now();
@@ -340,24 +340,18 @@ impl GitHarborMcp {
             }
             let remaining = max_wait.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(McpError::internal_error(
-                    format!(
-                        "timed out after {}s waiting for workflow run {}",
-                        max_wait.as_secs(),
-                        run.id
-                    ),
-                    None,
-                ));
+                return Err(ToolError::new(format!(
+                    "timed out after {}s waiting for workflow run {}",
+                    max_wait.as_secs(),
+                    run.id
+                )));
             }
             let sleep_for = interval.min(remaining);
 
             if let Some(c) = ctx {
                 tokio::select! {
                     () = c.ct.cancelled() => {
-                        return Err(McpError::internal_error(
-                            format!("cancelled watching workflow run {}", run.id),
-                            None,
-                        ));
+                        return Err(ToolError::new(format!("cancelled watching workflow run {}", run.id)));
                     }
                     () = tokio::time::sleep(sleep_for) => {}
                 }
@@ -378,7 +372,7 @@ impl GitHarborMcp {
             None
         };
 
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "run": final_run,
             "failed": failed,
             "polls": poll_count,
@@ -421,6 +415,52 @@ fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
     out
 }
 
+/// Tool execution error returned to MCP clients as `CallToolResult { isError: true }`
+/// (rather than a JSON-RPC protocol error), per the MCP Tools specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolError(pub String);
+
+impl ToolError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
+impl From<githarbor::Error> for ToolError {
+    fn from(err: githarbor::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<McpError> for ToolError {
+    fn from(err: McpError) -> Self {
+        Self(err.message.into_owned())
+    }
+}
+
+impl rmcp::model::IntoContents for ToolError {
+    fn into_contents(self) -> Vec<rmcp::model::ContentBlock> {
+        vec![rmcp::model::ContentBlock::text(self.0)]
+    }
+}
+
+pub(crate) fn to_tool_json<T: Serialize>(value: &T) -> Result<String, ToolError> {
+    serde_json::to_string_pretty(value)
+        .map_err(|e| ToolError::new(format!("serialization error: {e}")))
+}
+
 pub(crate) fn to_json_text<T: Serialize>(value: &T) -> Result<String, McpError> {
     serde_json::to_string_pretty(value)
         .map_err(|e| McpError::internal_error(format!("serialization error: {e}"), None))
@@ -442,10 +482,10 @@ impl GitHarborMcp {
     pub async fn get_repo_info(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let info = repo.get_info().await.map_err(map_err)?;
-        to_json_text(&info)
+        to_tool_json(&info)
     }
 
     /// List all branches in a repository.
@@ -458,10 +498,10 @@ impl GitHarborMcp {
     pub async fn list_branches(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let branches = repo.list_branches().await.map_err(map_err)?;
-        to_json_text(&branches)
+        to_tool_json(&branches)
     }
 
     /// List all tags in a repository.
@@ -474,10 +514,10 @@ impl GitHarborMcp {
     pub async fn list_tags(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let tags = repo.list_tags().await.map_err(map_err)?;
-        to_json_text(&tags)
+        to_tool_json(&tags)
     }
 
     /// List commits in a repository with optional branch, author, path, and limit filters.
@@ -490,7 +530,7 @@ impl GitHarborMcp {
     pub async fn list_commits(
         &self,
         Parameters(p): Parameters<ListCommitsParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let commits = repo
             .list_commits(&ListCommitsOpts {
@@ -502,7 +542,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&commits)
+        to_tool_json(&commits)
     }
 
     /// Compare two branches or commits and return commits + changed files.
@@ -515,13 +555,13 @@ impl GitHarborMcp {
     pub async fn compare_branches(
         &self,
         Parameters(p): Parameters<CompareParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let cmp = repo
             .compare_branches(&p.base, &p.head)
             .await
             .map_err(map_err)?;
-        to_json_text(&cmp)
+        to_tool_json(&cmp)
     }
 
     /// List repository issues.
@@ -534,12 +574,12 @@ impl GitHarborMcp {
     pub async fn list_issues(
         &self,
         Parameters(p): Parameters<ListIssuesParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => s
                 .parse::<IssueStateFilter>()
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
             None => IssueStateFilter::Open,
         };
         let issues = repo
@@ -550,7 +590,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&issues)
+        to_tool_json(&issues)
     }
 
     /// Get a single issue by number.
@@ -563,10 +603,10 @@ impl GitHarborMcp {
     pub async fn get_issue(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let issue = repo.get_issue(p.number).await.map_err(map_err)?;
-        to_json_text(&issue)
+        to_tool_json(&issue)
     }
 
     /// Create a new issue.
@@ -579,7 +619,7 @@ impl GitHarborMcp {
     pub async fn create_issue(
         &self,
         Parameters(p): Parameters<CreateIssueParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let issue = repo
             .create_issue(&CreateIssue {
@@ -590,7 +630,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&issue)
+        to_tool_json(&issue)
     }
 
     /// List pull / merge requests.
@@ -603,12 +643,12 @@ impl GitHarborMcp {
     pub async fn list_pull_requests(
         &self,
         Parameters(p): Parameters<ListPrsParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => s
                 .parse::<PullRequestStateFilter>()
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
             None => PullRequestStateFilter::Open,
         };
         let prs = repo
@@ -619,7 +659,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&prs)
+        to_tool_json(&prs)
     }
 
     /// Get a single pull / merge request by number.
@@ -632,10 +672,10 @@ impl GitHarborMcp {
     pub async fn get_pull_request(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo.get_pull_request(p.number).await.map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Create a new pull / merge request.
@@ -648,7 +688,7 @@ impl GitHarborMcp {
     pub async fn create_pull_request(
         &self,
         Parameters(p): Parameters<CreatePrParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo
             .create_pull_request(&CreatePullRequest {
@@ -660,7 +700,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Add a comment to a pull / merge request.
@@ -673,13 +713,13 @@ impl GitHarborMcp {
     pub async fn add_pr_comment(
         &self,
         Parameters(p): Parameters<CommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .add_pr_comment(p.number, &p.body)
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// List repository releases.
@@ -692,7 +732,7 @@ impl GitHarborMcp {
     pub async fn list_releases(
         &self,
         Parameters(p): Parameters<ListReleasesParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let releases = repo
             .list_releases(&ListReleasesOpts {
@@ -702,7 +742,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&releases)
+        to_tool_json(&releases)
     }
 
     /// Get the latest release of a repository.
@@ -715,13 +755,13 @@ impl GitHarborMcp {
     pub async fn get_latest_release(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let release = repo
             .get_latest_release(&GetLatestReleaseOpts::default())
             .await
             .map_err(map_err)?;
-        to_json_text(&release)
+        to_tool_json(&release)
     }
 
     /// Fetch the UTF-8 contents of a file from a repository.
@@ -734,7 +774,7 @@ impl GitHarborMcp {
     pub async fn get_file(
         &self,
         Parameters(p): Parameters<GetFileParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let file = repo
             .get_file(&p.path, p.git_ref.as_deref())
@@ -742,7 +782,7 @@ impl GitHarborMcp {
             .map_err(map_err)?;
         let text = file
             .text()
-            .map_err(|e| McpError::internal_error(format!("binary / non-UTF-8 file: {e}"), None))?;
+            .map_err(|e| ToolError::new(format!("binary / non-UTF-8 file: {e}")))?;
         Ok(text.to_string())
     }
 
@@ -756,7 +796,7 @@ impl GitHarborMcp {
     pub async fn list_tree(
         &self,
         Parameters(p): Parameters<ListTreeParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let mut entries = repo
             .list_tree(
@@ -770,7 +810,7 @@ impl GitHarborMcp {
         if entries.len() > limit {
             entries.truncate(limit);
         }
-        to_json_text(&entries)
+        to_tool_json(&entries)
     }
 
     /// Get repository language statistics.
@@ -783,10 +823,10 @@ impl GitHarborMcp {
     pub async fn get_languages(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let langs = repo.get_languages().await.map_err(map_err)?;
-        to_json_text(&langs)
+        to_tool_json(&langs)
     }
 
     /// Get repository contributors sorted by commit count.
@@ -799,7 +839,7 @@ impl GitHarborMcp {
     pub async fn get_contributors(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let users = repo
             .get_contributors(&ListContributorsOpts {
@@ -808,7 +848,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&users)
+        to_tool_json(&users)
     }
 
     /// Get combined CI / commit status checks for a git ref or SHA.
@@ -821,10 +861,10 @@ impl GitHarborMcp {
     pub async fn get_commit_status(
         &self,
         Parameters(p): Parameters<StatusParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let status = repo.get_commit_status(&p.git_ref).await.map_err(map_err)?;
-        to_json_text(&status)
+        to_tool_json(&status)
     }
 
     /// Fetch the raw unified diff of a pull / merge request (truncated to `max_bytes`, default 256 KiB).
@@ -837,7 +877,7 @@ impl GitHarborMcp {
     pub async fn get_pr_diff(
         &self,
         Parameters(p): Parameters<PrDiffParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let diff = repo.get_pr_diff(p.number).await.map_err(map_err)?;
         Ok(truncate_utf8_with_notice(
@@ -856,10 +896,10 @@ impl GitHarborMcp {
     pub async fn list_pr_files(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let files = repo.list_pr_files(p.number).await.map_err(map_err)?;
-        to_json_text(&files)
+        to_tool_json(&files)
     }
 
     /// List comments on an issue.
@@ -872,10 +912,10 @@ impl GitHarborMcp {
     pub async fn list_issue_comments(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comments = repo.list_issue_comments(p.number).await.map_err(map_err)?;
-        to_json_text(&comments)
+        to_tool_json(&comments)
     }
 
     /// List comments on a pull / merge request.
@@ -888,10 +928,10 @@ impl GitHarborMcp {
     pub async fn list_pr_comments(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comments = repo.list_pr_comments(p.number).await.map_err(map_err)?;
-        to_json_text(&comments)
+        to_tool_json(&comments)
     }
 
     /// Update an issue's title, body, state, labels, or assignees.
@@ -904,16 +944,15 @@ impl GitHarborMcp {
     pub async fn update_issue(
         &self,
         Parameters(p): Parameters<UpdateIssueParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some("open") => Some(IssueState::Open),
             Some("closed") => Some(IssueState::Closed),
             Some(other) => {
-                return Err(McpError::invalid_params(
-                    format!("invalid state '{other}' (expected 'open' or 'closed')"),
-                    None,
-                ));
+                return Err(ToolError::new(format!(
+                    "invalid state '{other}' (expected 'open' or 'closed')"
+                )));
             }
             None => None,
         };
@@ -930,7 +969,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&issue)
+        to_tool_json(&issue)
     }
 
     /// Submit a review (approve, request_changes, or comment) on a pull / merge request.
@@ -943,12 +982,12 @@ impl GitHarborMcp {
     pub async fn submit_pr_review(
         &self,
         Parameters(p): Parameters<SubmitReviewParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let event: ReviewEvent = p
             .event
             .parse()
-            .map_err(|e: githarbor::Error| McpError::invalid_params(e.to_string(), None))?;
+            .map_err(|e: githarbor::Error| ToolError::new(e.to_string()))?;
         let comment = repo
             .submit_pr_review(
                 p.number,
@@ -959,7 +998,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Merge a pull / merge request.
@@ -972,12 +1011,12 @@ impl GitHarborMcp {
     pub async fn merge_pull_request(
         &self,
         Parameters(p): Parameters<MergePrParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let method = match p.method.as_deref() {
             Some(m) => m
                 .parse::<MergeMethod>()
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
             None => MergeMethod::Merge,
         };
         repo.merge_pull_request(
@@ -991,7 +1030,7 @@ impl GitHarborMcp {
         )
         .await
         .map_err(map_err)?;
-        to_json_text(&serde_json::json!({"merged": true, "number": p.number}))
+        to_tool_json(&serde_json::json!({"merged": true, "number": p.number}))
     }
 
     /// Create a new repository release.
@@ -1004,7 +1043,7 @@ impl GitHarborMcp {
     pub async fn create_release(
         &self,
         Parameters(p): Parameters<CreateReleaseParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let rel = repo
             .create_release(&CreateRelease {
@@ -1017,7 +1056,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&rel)
+        to_tool_json(&rel)
     }
 
     /// Upload a local file as an asset attached to an existing release.
@@ -1030,7 +1069,7 @@ impl GitHarborMcp {
     pub async fn upload_release_asset(
         &self,
         Parameters(p): Parameters<UploadReleaseAssetParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let asset = repo
             .upload_release_asset_file(
@@ -1042,7 +1081,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&asset)
+        to_tool_json(&asset)
     }
 
     /// Search issues within a repository by query, optional state, and labels.
@@ -1055,12 +1094,12 @@ impl GitHarborMcp {
     pub async fn search_issues(
         &self,
         Parameters(p): Parameters<SearchIssuesParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => Some(
                 s.parse::<IssueStateFilter>()
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                    .map_err(|e| ToolError::new(e.to_string()))?,
             ),
             None => None,
         };
@@ -1075,7 +1114,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&issues)
+        to_tool_json(&issues)
     }
 
     /// Search code within a repository by query with optional ref, path, and extension filters.
@@ -1088,7 +1127,7 @@ impl GitHarborMcp {
     pub async fn search_code(
         &self,
         Parameters(p): Parameters<SearchCodeParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let hits = repo
             .search_code(
@@ -1102,7 +1141,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&hits)
+        to_tool_json(&hits)
     }
 
     /// Raw authenticated REST API escape hatch against the forge base URL.
@@ -1115,13 +1154,13 @@ impl GitHarborMcp {
     pub async fn request_json(
         &self,
         Parameters(p): Parameters<RawRequestParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let val = repo
             .request_json(&p.method, &p.path, p.body.as_ref())
             .await
             .map_err(map_err)?;
-        to_json_text(&val)
+        to_tool_json(&val)
     }
 
     /// Inspect local Git checkout status (branch, HEAD SHA, changed files) paired with remote forge metadata.
@@ -1134,12 +1173,12 @@ impl GitHarborMcp {
     pub async fn workspace_status(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
         let status = ws.status().map_err(map_err)?;
-        to_json_text(&status)
+        to_tool_json(&status)
     }
 
     /// Compute a pure-Rust unified diff of local workspace changes (or between a base ref and HEAD).
@@ -1152,7 +1191,7 @@ impl GitHarborMcp {
     pub async fn workspace_diff(
         &self,
         Parameters(p): Parameters<WorkspaceDiffParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
@@ -1175,12 +1214,12 @@ impl GitHarborMcp {
     pub async fn workspace_current_pr(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
         let pr = ws.current_pr().await.map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Fetch remote CI / commit status checks for the local checkout's HEAD commit.
@@ -1193,12 +1232,12 @@ impl GitHarborMcp {
     pub async fn workspace_current_status(
         &self,
         Parameters(p): Parameters<WorkspaceParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
         let st = ws.current_status().await.map_err(map_err)?;
-        to_json_text(&st)
+        to_tool_json(&st)
     }
 
     /// List CI/CD workflow or pipeline runs with optional workflow, branch, and status filters.
@@ -1211,7 +1250,7 @@ impl GitHarborMcp {
     pub async fn list_workflow_runs(
         &self,
         Parameters(p): Parameters<ListWorkflowRunsParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let runs = repo
             .list_workflow_runs(&ListWorkflowRunsOpts {
@@ -1222,7 +1261,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&runs)
+        to_tool_json(&runs)
     }
 
     /// List jobs and steps inside a CI/CD workflow or pipeline run.
@@ -1235,10 +1274,10 @@ impl GitHarborMcp {
     pub async fn list_workflow_jobs(
         &self,
         Parameters(p): Parameters<RunIdParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let jobs = repo.list_workflow_jobs(&p.run_id).await.map_err(map_err)?;
-        to_json_text(&jobs)
+        to_tool_json(&jobs)
     }
 
     /// Fetch raw plain-text log output for a CI/CD job.
@@ -1251,7 +1290,7 @@ impl GitHarborMcp {
     pub async fn get_job_logs(
         &self,
         Parameters(p): Parameters<JobIdParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let logs = repo.get_job_logs(&p.job_id).await.map_err(map_err)?;
         let max_bytes = p.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES);
@@ -1268,7 +1307,7 @@ impl GitHarborMcp {
     pub async fn dispatch_workflow(
         &self,
         Parameters(p): Parameters<DispatchWorkflowParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.dispatch_workflow(&DispatchWorkflow {
             workflow_id: p.workflow_id.clone(),
@@ -1277,7 +1316,7 @@ impl GitHarborMcp {
         })
         .await
         .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "dispatched": true,
             "workflow_id": p.workflow_id,
             "ref": p.git_ref
@@ -1294,12 +1333,12 @@ impl GitHarborMcp {
     pub async fn rerun_workflow_run(
         &self,
         Parameters(p): Parameters<RerunWorkflowParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.rerun_workflow_run(&p.run_id, p.failed_only.unwrap_or(false))
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({ "rerun": true, "run_id": p.run_id }))
+        to_tool_json(&serde_json::json!({ "rerun": true, "run_id": p.run_id }))
     }
 
     /// Cancel a running CI/CD workflow or pipeline run.
@@ -1312,10 +1351,10 @@ impl GitHarborMcp {
     pub async fn cancel_workflow_run(
         &self,
         Parameters(p): Parameters<RunIdParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.cancel_workflow_run(&p.run_id).await.map_err(map_err)?;
-        to_json_text(&serde_json::json!({ "canceled": true, "run_id": p.run_id }))
+        to_tool_json(&serde_json::json!({ "canceled": true, "run_id": p.run_id }))
     }
 
     /// List downloadable build / CI artifacts produced by a workflow or pipeline run.
@@ -1328,13 +1367,13 @@ impl GitHarborMcp {
     pub async fn list_workflow_artifacts(
         &self,
         Parameters(p): Parameters<RunIdParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let artifacts = repo
             .list_workflow_artifacts(&p.run_id)
             .await
             .map_err(map_err)?;
-        to_json_text(&artifacts)
+        to_tool_json(&artifacts)
     }
 
     /// Download a workflow or pipeline artifact archive to a local file path.
@@ -1347,13 +1386,13 @@ impl GitHarborMcp {
     pub async fn download_workflow_artifact(
         &self,
         Parameters(p): Parameters<DownloadArtifactParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let bytes = repo
             .download_workflow_artifact_to(&p.artifact_id, &p.destination)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "artifact_id": p.artifact_id,
             "destination": p.destination,
             "bytes": bytes
@@ -1370,10 +1409,10 @@ impl GitHarborMcp {
     pub async fn list_labels(
         &self,
         Parameters(p): Parameters<RepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let labels = repo.list_labels().await.map_err(map_err)?;
-        to_json_text(&labels)
+        to_tool_json(&labels)
     }
 
     /// Create a repository label.
@@ -1386,7 +1425,7 @@ impl GitHarborMcp {
     pub async fn create_label(
         &self,
         Parameters(p): Parameters<CreateLabelParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let lbl = repo
             .create_label(&CreateLabel {
@@ -1396,7 +1435,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&lbl)
+        to_tool_json(&lbl)
     }
 
     /// Delete a repository label by name.
@@ -1409,10 +1448,10 @@ impl GitHarborMcp {
     pub async fn delete_label(
         &self,
         Parameters(p): Parameters<DeleteLabelParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.delete_label(&p.name).await.map_err(map_err)?;
-        to_json_text(&serde_json::json!({ "deleted": true, "name": p.name }))
+        to_tool_json(&serde_json::json!({ "deleted": true, "name": p.name }))
     }
 
     /// List repository milestones.
@@ -1425,16 +1464,16 @@ impl GitHarborMcp {
     pub async fn list_milestones(
         &self,
         Parameters(p): Parameters<ListMilestonesParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let state = match p.state.as_deref() {
             Some(s) => s
                 .parse::<IssueStateFilter>()
-                .map_err(|e| McpError::invalid_params(e.to_string(), None))?,
+                .map_err(|e| ToolError::new(e.to_string()))?,
             None => IssueStateFilter::Open,
         };
         let milestones = repo.list_milestones(state).await.map_err(map_err)?;
-        to_json_text(&milestones)
+        to_tool_json(&milestones)
     }
 
     /// Create a repository milestone.
@@ -1447,7 +1486,7 @@ impl GitHarborMcp {
     pub async fn create_milestone(
         &self,
         Parameters(p): Parameters<CreateMilestoneParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let ms = repo
             .create_milestone(&CreateMilestone {
@@ -1457,7 +1496,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&ms)
+        to_tool_json(&ms)
     }
 
     /// List emoji reactions on an issue.
@@ -1470,10 +1509,10 @@ impl GitHarborMcp {
     pub async fn list_issue_reactions(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let reactions = repo.list_issue_reactions(p.number).await.map_err(map_err)?;
-        to_json_text(&reactions)
+        to_tool_json(&reactions)
     }
 
     /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to an issue.
@@ -1486,13 +1525,13 @@ impl GitHarborMcp {
     pub async fn add_issue_reaction(
         &self,
         Parameters(p): Parameters<AddReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let rx = repo
             .add_issue_reaction(p.number, &p.content)
             .await
             .map_err(map_err)?;
-        to_json_text(&rx)
+        to_tool_json(&rx)
     }
 
     /// Remove an emoji reaction (by emoji shortcode or reaction ID) from an issue.
@@ -1505,12 +1544,12 @@ impl GitHarborMcp {
     pub async fn remove_issue_reaction(
         &self,
         Parameters(p): Parameters<RemoveReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.remove_issue_reaction(p.number, &p.reaction)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "removed": true,
             "number": p.number,
             "reaction": p.reaction
@@ -1527,10 +1566,10 @@ impl GitHarborMcp {
     pub async fn list_pr_reactions(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let reactions = repo.list_pr_reactions(p.number).await.map_err(map_err)?;
-        to_json_text(&reactions)
+        to_tool_json(&reactions)
     }
 
     /// Add an emoji reaction (`+1`, `-1`, `laugh`, `confused`, `heart`, `hooray`, `rocket`, `eyes`, ...) to a pull / merge request.
@@ -1543,13 +1582,13 @@ impl GitHarborMcp {
     pub async fn add_pr_reaction(
         &self,
         Parameters(p): Parameters<AddReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let rx = repo
             .add_pr_reaction(p.number, &p.content)
             .await
             .map_err(map_err)?;
-        to_json_text(&rx)
+        to_tool_json(&rx)
     }
 
     /// Remove an emoji reaction (by emoji shortcode or reaction ID) from a pull / merge request.
@@ -1562,12 +1601,12 @@ impl GitHarborMcp {
     pub async fn remove_pr_reaction(
         &self,
         Parameters(p): Parameters<RemoveReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.remove_pr_reaction(p.number, &p.reaction)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "removed": true,
             "number": p.number,
             "reaction": p.reaction
@@ -1584,13 +1623,13 @@ impl GitHarborMcp {
     pub async fn update_issue_comment(
         &self,
         Parameters(p): Parameters<UpdateCommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .update_issue_comment(p.number, &p.comment_id, &p.body)
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Delete an existing issue comment.
@@ -1603,12 +1642,12 @@ impl GitHarborMcp {
     pub async fn delete_issue_comment(
         &self,
         Parameters(p): Parameters<DeleteCommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.delete_issue_comment(p.number, &p.comment_id)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "deleted": true,
             "number": p.number,
             "comment_id": p.comment_id
@@ -1625,13 +1664,13 @@ impl GitHarborMcp {
     pub async fn update_pr_comment(
         &self,
         Parameters(p): Parameters<UpdateCommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .update_pr_comment(p.number, &p.comment_id, &p.body)
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Delete an existing pull / merge request comment.
@@ -1644,12 +1683,12 @@ impl GitHarborMcp {
     pub async fn delete_pr_comment(
         &self,
         Parameters(p): Parameters<DeleteCommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.delete_pr_comment(p.number, &p.comment_id)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "deleted": true,
             "number": p.number,
             "comment_id": p.comment_id
@@ -1666,13 +1705,13 @@ impl GitHarborMcp {
     pub async fn list_comment_reactions(
         &self,
         Parameters(p): Parameters<ListCommentReactionsParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let reactions = repo
             .list_comment_reactions(p.number, &p.comment_id, p.is_pr.unwrap_or(false))
             .await
             .map_err(map_err)?;
-        to_json_text(&reactions)
+        to_tool_json(&reactions)
     }
 
     /// Add an emoji reaction to an issue or pull/merge request comment.
@@ -1685,7 +1724,7 @@ impl GitHarborMcp {
     pub async fn add_comment_reaction(
         &self,
         Parameters(p): Parameters<AddCommentReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let rx = repo
             .add_comment_reaction(
@@ -1696,7 +1735,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&rx)
+        to_tool_json(&rx)
     }
 
     /// Remove an emoji reaction from an issue or pull/merge request comment.
@@ -1709,7 +1748,7 @@ impl GitHarborMcp {
     pub async fn remove_comment_reaction(
         &self,
         Parameters(p): Parameters<RemoveCommentReactionParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         repo.remove_comment_reaction(
             p.number,
@@ -1719,7 +1758,7 @@ impl GitHarborMcp {
         )
         .await
         .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "removed": true,
             "number": p.number,
             "comment_id": p.comment_id,
@@ -1737,13 +1776,13 @@ impl GitHarborMcp {
     pub async fn list_pr_review_threads(
         &self,
         Parameters(p): Parameters<NumberParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let threads = repo
             .list_pr_review_threads(p.number)
             .await
             .map_err(map_err)?;
-        to_json_text(&threads)
+        to_tool_json(&threads)
     }
 
     /// Reply to a pull / merge request review discussion thread.
@@ -1756,13 +1795,13 @@ impl GitHarborMcp {
     pub async fn reply_pr_review_thread(
         &self,
         Parameters(p): Parameters<ReplyReviewThreadParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .reply_pr_review_thread(p.number, &p.thread_id, &p.body)
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Resolve or unresolve a pull / merge request review discussion thread.
@@ -1775,13 +1814,13 @@ impl GitHarborMcp {
     pub async fn resolve_pr_review_thread(
         &self,
         Parameters(p): Parameters<ResolveReviewThreadParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let resolved = p.resolved.unwrap_or(true);
         repo.resolve_pr_review_thread(p.number, &p.thread_id, resolved)
             .await
             .map_err(map_err)?;
-        to_json_text(&serde_json::json!({
+        to_tool_json(&serde_json::json!({
             "thread_id": p.thread_id,
             "resolved": resolved
         }))
@@ -1797,7 +1836,7 @@ impl GitHarborMcp {
     pub async fn create_pr_from_local_diff(
         &self,
         Parameters(p): Parameters<PrFromLocalDiffParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
@@ -1812,7 +1851,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Gather complete, token-budgeted PR context in one call: metadata, combined CI/Check Runs
@@ -1826,7 +1865,7 @@ impl GitHarborMcp {
     pub async fn get_pr_context(
         &self,
         Parameters(p): Parameters<GetPrContextParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let mut opts = PrContextOpts {
             include_diff: p.include_diff.unwrap_or(true),
@@ -1837,7 +1876,7 @@ impl GitHarborMcp {
             opts.max_diff_bytes = max;
         }
         let ctx = repo.pr_context(p.number, &opts).await.map_err(map_err)?;
-        to_json_text(&ctx)
+        to_tool_json(&ctx)
     }
 
     /// Triage a CI workflow / pipeline run in one call: finds failing jobs, extracts failed step
@@ -1851,7 +1890,7 @@ impl GitHarborMcp {
     pub async fn triage_ci(
         &self,
         Parameters(p): Parameters<TriageCiParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let mut opts = CiTriageOpts {
             run_id: p.run_id,
@@ -1869,7 +1908,7 @@ impl GitHarborMcp {
             opts.max_log_lines_per_job = l;
         }
         let triage = repo.ci_triage(&opts).await.map_err(map_err)?;
-        to_json_text(&triage)
+        to_tool_json(&triage)
     }
 
     /// Single-call workspace orientation: local git status, open PR for the current branch,
@@ -1883,7 +1922,7 @@ impl GitHarborMcp {
     pub async fn get_workspace_brief(
         &self,
         Parameters(p): Parameters<WorkspaceBriefParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
@@ -1898,7 +1937,7 @@ impl GitHarborMcp {
             opts.max_log_bytes_per_job = b;
         }
         let brief = ws.brief(&opts).await.map_err(map_err)?;
-        to_json_text(&brief)
+        to_tool_json(&brief)
     }
 
     /// Add a comment to an issue.
@@ -1911,13 +1950,13 @@ impl GitHarborMcp {
     pub async fn add_issue_comment(
         &self,
         Parameters(p): Parameters<CommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .add_issue_comment(p.number, &p.body)
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Update an existing pull / merge request (title, body, state, or base branch).
@@ -1930,15 +1969,14 @@ impl GitHarborMcp {
     pub async fn update_pull_request(
         &self,
         Parameters(p): Parameters<UpdatePrParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let state = match p.state.as_deref() {
             Some("open") => Some(IssueState::Open),
             Some("closed") => Some(IssueState::Closed),
             Some(other) => {
-                return Err(McpError::invalid_params(
-                    format!("invalid state '{other}' (expected 'open' or 'closed')"),
-                    None,
-                ));
+                return Err(ToolError::new(format!(
+                    "invalid state '{other}' (expected 'open' or 'closed')"
+                )));
             }
             None => None,
         };
@@ -1955,7 +1993,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Post an inline line-level review comment on a pull / merge request diff.
@@ -1968,7 +2006,7 @@ impl GitHarborMcp {
     pub async fn add_pr_review_comment(
         &self,
         Parameters(p): Parameters<AddPrReviewCommentParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let comment = repo
             .add_pr_review_comment(&CreatePullRequestReviewComment {
@@ -1980,7 +2018,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&comment)
+        to_tool_json(&comment)
     }
 
     /// Create a remote pull / merge request directly from a unified diff (no local clone needed).
@@ -1993,7 +2031,7 @@ impl GitHarborMcp {
     pub async fn create_pull_request_from_diff(
         &self,
         Parameters(p): Parameters<CreatePrFromDiffParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo
             .create_pull_request_from_diff(&CreatePullRequestFromDiff {
@@ -2006,7 +2044,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Create a new remote branch pointing at a base commit SHA or branch.
@@ -2019,13 +2057,13 @@ impl GitHarborMcp {
     pub async fn create_branch(
         &self,
         Parameters(p): Parameters<CreateBranchParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let branch = repo
             .create_branch(&p.name, &p.base_commit)
             .await
             .map_err(map_err)?;
-        to_json_text(&branch)
+        to_tool_json(&branch)
     }
 
     /// Get detailed metadata and stats for a single commit by SHA or ref.
@@ -2038,10 +2076,10 @@ impl GitHarborMcp {
     pub async fn get_commit(
         &self,
         Parameters(p): Parameters<GetCommitParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let commit = repo.get_commit(&p.sha).await.map_err(map_err)?;
-        to_json_text(&commit)
+        to_tool_json(&commit)
     }
 
     /// Search commit messages within a repository.
@@ -2054,7 +2092,7 @@ impl GitHarborMcp {
     pub async fn search_commits(
         &self,
         Parameters(p): Parameters<SearchCommitsParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let commits = repo
             .search_commits(
@@ -2067,7 +2105,7 @@ impl GitHarborMcp {
             )
             .await
             .map_err(map_err)?;
-        to_json_text(&commits)
+        to_tool_json(&commits)
     }
 
     /// Open a remote pull / merge request from the local workspace's current pushed branch.
@@ -2080,7 +2118,7 @@ impl GitHarborMcp {
     pub async fn create_pr_from_current_branch(
         &self,
         Parameters(p): Parameters<PrFromCurrentBranchParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let ws = self
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
@@ -2093,7 +2131,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&pr)
+        to_tool_json(&pr)
     }
 
     /// Fetch profile information for a forge user, organization, or group URL.
@@ -2106,11 +2144,11 @@ impl GitHarborMcp {
     pub async fn get_owner_user(
         &self,
         Parameters(p): Parameters<OwnerParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            .map_err(|e| ToolError::new(e.to_string()))?;
         let user = owner.get_user().await.map_err(map_err)?;
-        to_json_text(&user)
+        to_tool_json(&user)
     }
 
     /// List repositories owned by a user, organization, or group URL.
@@ -2123,16 +2161,16 @@ impl GitHarborMcp {
     pub async fn list_owner_repositories(
         &self,
         Parameters(p): Parameters<ListOwnerReposParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            .map_err(|e| ToolError::new(e.to_string()))?;
         let repos = owner
             .list_repositories(&ListOwnerReposOpts {
                 limit: p.limit.or(Some(30)),
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&repos)
+        to_tool_json(&repos)
     }
 
     /// Create a new repository under a user, organization, or group URL.
@@ -2145,9 +2183,9 @@ impl GitHarborMcp {
     pub async fn create_repository(
         &self,
         Parameters(p): Parameters<CreateRepoParam>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+            .map_err(|e| ToolError::new(e.to_string()))?;
         let repo = owner
             .create_repository(&CreateRepoRequest {
                 name: p.name,
@@ -2156,7 +2194,7 @@ impl GitHarborMcp {
             })
             .await
             .map_err(map_err)?;
-        to_json_text(&repo)
+        to_tool_json(&repo)
     }
 
     /// Poll a CI workflow / pipeline run until it reaches a terminal state, streaming MCP progress
@@ -2171,7 +2209,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<WatchWorkflowRunParam>,
         ctx: RequestContext<RoleServer>,
-    ) -> Result<String, McpError> {
+    ) -> Result<String, ToolError> {
         self.watch_workflow_run_inner(p, Some(&ctx)).await
     }
 }
