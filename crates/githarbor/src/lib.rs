@@ -1,5 +1,7 @@
 //! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, and GitCafe repositories.
 
+#[cfg(feature = "gitcafe")]
+mod commit_author;
 pub mod composite;
 pub mod credentials;
 #[cfg(feature = "diff")]
