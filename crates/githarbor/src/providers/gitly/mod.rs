@@ -58,6 +58,10 @@ impl GitlyRepository {
         Ok(Self { http, repo_ref })
     }
 
+    pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
+        Self { http, repo_ref }
+    }
+
     fn repo_path(&self, suffix: &str) -> String {
         format!(
             "/repos/{}/{}{suffix}",
@@ -849,6 +853,14 @@ impl ForgeOwner for GitlyOwner {
 
     fn name(&self) -> &str {
         &self.owner_ref.name
+    }
+
+    fn open_repository(&self, owner: &str, name: &str) -> Result<crate::repository::Repository> {
+        let repo_ref = self.owner_ref.repo_ref_with_owner(owner, name);
+        let provider = GitlyRepository::from_http(self.http.clone(), repo_ref);
+        Ok(crate::repository::Repository::new(std::sync::Arc::new(
+            provider,
+        )))
     }
 
     async fn get_user(&self) -> Result<User> {

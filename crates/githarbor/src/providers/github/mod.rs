@@ -58,6 +58,10 @@ impl GitHubRepository {
         Ok(Self { http, repo_ref })
     }
 
+    pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
+        Self { http, repo_ref }
+    }
+
     fn repo_path(&self, suffix: &str) -> String {
         format!(
             "/repos/{}/{}{suffix}",
@@ -2181,6 +2185,282 @@ impl ForgeOwner for GitHubOwner {
         &self.owner_ref.name
     }
 
+    fn open_repository(&self, owner: &str, name: &str) -> Result<crate::repository::Repository> {
+        let repo_ref = self.owner_ref.repo_ref_with_owner(owner, name);
+        let provider = GitHubRepository::from_http(self.http.clone(), repo_ref);
+        Ok(crate::repository::Repository::new(std::sync::Arc::new(
+            provider,
+        )))
+    }
+
+    async fn list_repository_summaries(
+        &self,
+        opts: &crate::model::ListRepoSummariesOpts,
+    ) -> Result<Vec<crate::model::RepoSummary>> {
+        let use_viewer = matches!(
+            self.http.get_json::<GhUser>("/user", &[]).await,
+            Ok(me) if me.login.eq_ignore_ascii_case(&self.owner_ref.name)
+        );
+
+        let gql_path = self
+            .owner_ref
+            .api_base_url
+            .strip_suffix("/api/v3")
+            .map(|prefix| format!("{prefix}/api/graphql"))
+            .unwrap_or_else(|| "/graphql".to_string());
+
+        let prs_limit = opts.max_prs_per_repo.clamp(0, 25);
+        let issues_limit = opts.max_issues_per_repo.clamp(0, 25);
+        let suites_limit = opts.max_workflows_per_repo.clamp(1, 20);
+        let is_fork_filter: Option<bool> = if opts.exclude_forks {
+            Some(false)
+        } else {
+            None
+        };
+
+        let repo_selection = format!(
+            r#"
+            pageInfo {{ hasNextPage endCursor }}
+            nodes {{
+                name
+                nameWithOwner
+                owner {{ login }}
+                description
+                url
+                isPrivate
+                isArchived
+                isFork
+                stargazerCount
+                forkCount
+                createdAt
+                updatedAt
+                pushedAt
+                licenseInfo {{ spdxId }}
+                primaryLanguage {{ name }}
+                languages(first: 6, orderBy: {{ field: SIZE, direction: DESC }}) {{
+                    nodes {{ name }}
+                }}
+                repositoryTopics(first: 12) {{
+                    nodes {{ topic {{ name }} }}
+                }}
+                latestRelease {{
+                    tagName
+                    name
+                    publishedAt
+                    url
+                    isPrerelease
+                    tagCommit {{ oid }}
+                }}
+                openIssues: issues(first: {issues_limit}, states: OPEN, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+                    totalCount
+                    nodes {{
+                        number
+                        title
+                        url
+                        updatedAt
+                        author {{ login }}
+                        labels(first: 5) {{
+                            nodes {{ name color description }}
+                        }}
+                    }}
+                }}
+                pullRequests(first: {prs_limit}, states: OPEN, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{
+                    totalCount
+                    nodes {{
+                        number
+                        title
+                        url
+                        isDraft
+                        updatedAt
+                        author {{ login }}
+                        reviewDecision
+                        commits(last: 1) {{
+                            nodes {{
+                                commit {{
+                                    statusCheckRollup {{ state }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                defaultBranchRef {{
+                    name
+                    target {{
+                        ... on Commit {{
+                            oid
+                            committedDate
+                            messageHeadline
+                            url
+                            author {{ name }}
+                            statusCheckRollup {{ state }}
+                            history(first: 20) {{
+                                nodes {{ oid }}
+                            }}
+                            checkSuites(last: {suites_limit}) {{
+                                nodes {{
+                                    status
+                                    conclusion
+                                    updatedAt
+                                    workflowRun {{
+                                        databaseId
+                                        runNumber
+                                        url
+                                        workflow {{ id name }}
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+
+        let query = if use_viewer {
+            format!(
+                r#"query($first: Int!, $after: String, $isFork: Boolean) {{
+                    viewer {{
+                        repositories(first: $first, after: $after, ownerAffiliations: OWNER, isFork: $isFork, orderBy: {{ field: PUSHED_AT, direction: DESC }}) {{
+                            {repo_selection}
+                        }}
+                    }}
+                }}"#
+            )
+        } else {
+            format!(
+                r#"query($login: String!, $first: Int!, $after: String, $isFork: Boolean) {{
+                    repositoryOwner(login: $login) {{
+                        repositories(first: $first, after: $after, ownerAffiliations: OWNER, isFork: $isFork, orderBy: {{ field: PUSHED_AT, direction: DESC }}) {{
+                            {repo_selection}
+                        }}
+                    }}
+                }}"#
+            )
+        };
+
+        let mut summaries = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let page_size = opts.limit.map(|l| l.clamp(1, 20)).unwrap_or(20);
+
+        for _ in 0..15 {
+            let mut vars = serde_json::json!({
+                "first": page_size,
+                "after": cursor,
+                "isFork": is_fork_filter,
+            });
+            if !use_viewer {
+                vars["login"] = serde_json::Value::String(self.owner_ref.name.clone());
+            }
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": vars,
+            });
+
+            // Retry transient 502/503/504 responses on idempotent GraphQL reads
+            let mut last_err = None;
+            let mut resp_opt = None;
+            for attempt in 0..3u64 {
+                match self
+                    .http
+                    .post_json::<_, serde_json::Value>(&gql_path, &payload)
+                    .await
+                {
+                    Ok(v) => {
+                        resp_opt = Some(v);
+                        break;
+                    }
+                    Err(Error::Http(e))
+                        if e.status().is_some_and(|s| matches!(s.as_u16(), 502..=504))
+                            && attempt < 2 =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt + 1)))
+                            .await;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            let resp = match resp_opt {
+                Some(v) => v,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| Error::Decode {
+                        context: "github graphql summaries".to_string(),
+                        message: "request failed after retries".to_string(),
+                    }));
+                }
+            };
+
+            if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+                && !errors.is_empty()
+                && resp.get("data").is_none_or(serde_json::Value::is_null)
+            {
+                let msg = errors
+                    .iter()
+                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(Error::Decode {
+                    context: "github graphql summaries".to_string(),
+                    message: msg,
+                });
+            }
+
+            let root = if use_viewer {
+                resp.pointer("/data/viewer/repositories")
+            } else {
+                resp.pointer("/data/repositoryOwner/repositories")
+            };
+            let Some(conn) = root else {
+                break;
+            };
+
+            let nodes = conn
+                .get("nodes")
+                .and_then(|n| n.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            for node in nodes {
+                if node.is_null() {
+                    continue;
+                }
+                if let Some(summary) =
+                    parse_github_gql_repo_summary(&node, &self.owner_ref.web_base_url)
+                {
+                    if !opts.include_archived && summary.info.archived {
+                        continue;
+                    }
+                    summaries.push(summary);
+                    if let Some(limit) = opts.limit
+                        && summaries.len() >= limit
+                    {
+                        return Ok(summaries);
+                    }
+                }
+            }
+
+            let has_next = conn
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next_cursor = conn
+                .pointer("/pageInfo/endCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if !has_next {
+                break;
+            }
+            match next_cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                _ => break,
+            }
+        }
+
+        Ok(summaries)
+    }
+
     async fn get_user(&self) -> Result<User> {
         let path = format!("/users/{}", encode_segment(&self.owner_ref.name));
         let raw: GhUser = self.http.get_json(&path, &[]).await?;
@@ -2258,3 +2538,348 @@ impl ForgeOwner for GitHubOwner {
 #[cfg(test)]
 mod tests;
 mod types;
+
+fn parse_rfc3339_opt(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono::Utc>> {
+    v.and_then(|x| x.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn parse_github_gql_repo_summary(
+    node: &serde_json::Value,
+    web_base_url: &str,
+) -> Option<crate::model::RepoSummary> {
+    use crate::model::{
+        CommitBrief, CommitStatusState, IssueBrief, Label, PullRequestBrief, ReleaseBrief,
+        RepoInfo, RepoSummary, WorkflowRun,
+    };
+
+    let name = node.get("name")?.as_str()?.to_string();
+    let full_name = node.get("nameWithOwner")?.as_str()?.to_string();
+    let owner = node
+        .pointer("/owner/login")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| full_name.split('/').next().unwrap_or_default().to_string());
+    let html_url = node
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{web_base_url}/{full_name}"));
+    let default_branch = node
+        .pointer("/defaultBranchRef/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_string();
+    let primary_language = node
+        .pointer("/primaryLanguage/name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let languages: Vec<String> = node
+        .pointer("/languages/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let topics: Vec<String> = node
+        .pointer("/repositoryTopics/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.pointer("/topic/name")
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let open_issue_count = node
+        .pointer("/openIssues/totalCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let info = RepoInfo {
+        owner: owner.clone(),
+        name: name.clone(),
+        full_name: full_name.clone(),
+        description: node
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        default_branch: default_branch.clone(),
+        private: node
+            .get("isPrivate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        archived: node
+            .get("isArchived")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        fork: node
+            .get("isFork")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        stars: node
+            .get("stargazerCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        forks: node.get("forkCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        open_issues_count: open_issue_count,
+        language: primary_language,
+        topics,
+        license: node
+            .pointer("/licenseInfo/spdxId")
+            .and_then(|v| v.as_str())
+            .filter(|s| *s != "NOASSERTION")
+            .map(str::to_string),
+        html_url: html_url.clone(),
+        clone_url: Some(format!("{html_url}.git")),
+        edit_base_uri: format!("{html_url}/blob/{default_branch}"),
+        created_at: parse_rfc3339_opt(node.get("createdAt")),
+        updated_at: parse_rfc3339_opt(node.get("updatedAt")),
+        pushed_at: parse_rfc3339_opt(node.get("pushedAt")),
+    };
+
+    let target = node.pointer("/defaultBranchRef/target");
+    let head_commit = target.and_then(|t| {
+        let sha = t.get("oid")?.as_str()?.to_string();
+        Some(CommitBrief {
+            sha,
+            headline: t
+                .get("messageHeadline")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            author: t
+                .pointer("/author/name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            committed_at: parse_rfc3339_opt(t.get("committedDate")),
+            url: t.get("url").and_then(|v| v.as_str()).map(str::to_string),
+        })
+    });
+
+    let latest_release = node
+        .get("latestRelease")
+        .filter(|v| !v.is_null())
+        .and_then(|rel| {
+            let tag_name = rel.get("tagName")?.as_str()?.to_string();
+            Some(ReleaseBrief {
+                tag_name,
+                name: rel.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                prerelease: rel
+                    .get("isPrerelease")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                commit_sha: rel
+                    .pointer("/tagCommit/oid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                published_at: parse_rfc3339_opt(rel.get("publishedAt")),
+                url: rel.get("url").and_then(|v| v.as_str()).map(str::to_string),
+            })
+        });
+
+    let mut unreleased_commits = None;
+    let mut unreleased_capped = false;
+    if let (Some(rel_sha), Some(head)) = (
+        latest_release
+            .as_ref()
+            .and_then(|r| r.commit_sha.as_deref()),
+        head_commit.as_ref(),
+    ) {
+        if rel_sha == head.sha {
+            unreleased_commits = Some(0);
+        } else if let Some(hist) = target
+            .and_then(|t| t.pointer("/history/nodes"))
+            .and_then(|v| v.as_array())
+        {
+            let oids: Vec<&str> = hist
+                .iter()
+                .filter_map(|h| h.get("oid").and_then(|o| o.as_str()))
+                .collect();
+            if let Some(pos) = oids.iter().position(|o| *o == rel_sha) {
+                unreleased_commits = Some(pos as u64);
+            } else if !oids.is_empty() {
+                unreleased_commits = Some(oids.len() as u64);
+                unreleased_capped = true;
+            }
+        }
+    }
+
+    let mut wf_by_name = std::collections::BTreeMap::<String, WorkflowRun>::new();
+    if let Some(suites) = target
+        .and_then(|t| t.pointer("/checkSuites/nodes"))
+        .and_then(|v| v.as_array())
+    {
+        for cs in suites {
+            let Some(wf_run) = cs.get("workflowRun").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let Some(wf_name) = wf_run
+                .pointer("/workflow/name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let updated_at = parse_rfc3339_opt(cs.get("updatedAt"));
+            let run = WorkflowRun {
+                id: wf_run
+                    .get("databaseId")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                workflow_id: wf_run
+                    .pointer("/workflow/id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                name: wf_name.clone(),
+                status: cs
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_ascii_lowercase(),
+                conclusion: cs
+                    .get("conclusion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_ascii_lowercase),
+                branch: Some(default_branch.clone()),
+                commit_sha: head_commit.as_ref().map(|c| c.sha.clone()),
+                run_number: wf_run.get("runNumber").and_then(|v| v.as_u64()),
+                url: wf_run
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                logs_url: None,
+                created_at: None,
+                updated_at,
+                started_at: None,
+                completed_at: None,
+            };
+            let replace = match wf_by_name.get(&wf_name) {
+                None => true,
+                Some(existing) => run.updated_at > existing.updated_at,
+            };
+            if replace {
+                wf_by_name.insert(wf_name, run);
+            }
+        }
+    }
+    let workflows: Vec<WorkflowRun> = wf_by_name.into_values().collect();
+
+    let rollup_state = target
+        .and_then(|t| t.pointer("/statusCheckRollup/state"))
+        .and_then(|v| v.as_str())
+        .map(CommitStatusState::parse_loose)
+        .unwrap_or(CommitStatusState::Unknown);
+    let ci_state = crate::owner::aggregate_workflow_ci_state(&workflows, rollup_state);
+
+    let open_pr_count = node
+        .pointer("/pullRequests/totalCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let open_prs: Vec<PullRequestBrief> = node
+        .pointer("/pullRequests/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|pr| {
+                    let number = pr.get("number")?.as_u64()?;
+                    let title = pr.get("title")?.as_str()?.to_string();
+                    let pr_ci = pr
+                        .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
+                        .and_then(|v| v.as_str())
+                        .map(CommitStatusState::parse_loose)
+                        .unwrap_or(CommitStatusState::Unknown);
+                    Some(PullRequestBrief {
+                        number,
+                        title,
+                        draft: pr.get("isDraft").and_then(|v| v.as_bool()).unwrap_or(false),
+                        author: pr
+                            .pointer("/author/login")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        review_decision: pr
+                            .get("reviewDecision")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        ci_state: pr_ci,
+                        updated_at: parse_rfc3339_opt(pr.get("updatedAt")),
+                        url: pr.get("url").and_then(|v| v.as_str()).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let open_issues: Vec<IssueBrief> = node
+        .pointer("/openIssues/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|iss| {
+                    let number = iss.get("number")?.as_u64()?;
+                    let title = iss.get("title")?.as_str()?.to_string();
+                    let labels = iss
+                        .pointer("/labels/nodes")
+                        .and_then(|v| v.as_array())
+                        .map(|ls| {
+                            ls.iter()
+                                .filter_map(|l| {
+                                    Some(Label {
+                                        name: l.get("name")?.as_str()?.to_string(),
+                                        color: l
+                                            .get("color")
+                                            .and_then(|c| c.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        description: l
+                                            .get("description")
+                                            .and_then(|d| d.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        url: None,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(IssueBrief {
+                        number,
+                        title,
+                        author: iss
+                            .pointer("/author/login")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        labels,
+                        updated_at: parse_rfc3339_opt(iss.get("updatedAt")),
+                        url: iss.get("url").and_then(|v| v.as_str()).map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(RepoSummary {
+        forge: ForgeKind::GitHub,
+        info,
+        languages,
+        head_commit,
+        ci_state,
+        workflows,
+        latest_release,
+        unreleased_commits,
+        unreleased_capped,
+        open_pr_count,
+        open_prs,
+        open_issue_count,
+        open_issues,
+        unchanged: false,
+    })
+}

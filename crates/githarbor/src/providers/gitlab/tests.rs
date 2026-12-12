@@ -964,3 +964,113 @@ async fn gitlab_pipeline_artifacts() {
     let bytes = repo.download_workflow_artifact("9001").await.unwrap();
     assert_eq!(bytes, b"PK\x03\x04glzip");
 }
+
+#[tokio::test]
+async fn gitlab_owner_list_repository_summaries_graphql() {
+    let server = MockServer::start().await;
+
+    let gql_body: serde_json::Value = serde_json::from_str(
+        r##"{
+            "data": {
+                "group": {
+                    "projects": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "name": "app",
+                                "fullPath": "grp/app",
+                                "description": "GitLab project",
+                                "visibility": "private",
+                                "archived": false,
+                                "webUrl": "https://gitlab.com/grp/app",
+                                "httpUrlToRepo": "https://gitlab.com/grp/app.git",
+                                "starCount": 5,
+                                "forksCount": 1,
+                                "openIssuesCount": 2,
+                                "topics": ["rust"],
+                                "createdAt": "2025-01-01T00:00:00Z",
+                                "lastActivityAt": "2026-12-12T10:00:00Z",
+                                "languages": [{ "name": "Rust" }],
+                                "repository": { "rootRef": "main" },
+                                "releases": {
+                                    "nodes": [{
+                                        "tagName": "v1.2.0",
+                                        "name": "v1.2.0",
+                                        "releasedAt": "2026-12-01T00:00:00Z",
+                                        "commit": { "sha": "abc123" },
+                                        "links": { "selfUrl": "https://gitlab.com/grp/app/-/releases/v1.2.0" }
+                                    }]
+                                },
+                                "pipelines": {
+                                    "nodes": [{
+                                        "id": "gid://gitlab/Ci::Pipeline/700",
+                                        "iid": "14",
+                                        "status": "SUCCESS",
+                                        "ref": "main",
+                                        "sha": "def456",
+                                        "path": "/grp/app/-/pipelines/700",
+                                        "createdAt": "2026-12-12T09:00:00Z",
+                                        "updatedAt": "2026-12-12T09:05:00Z"
+                                    }]
+                                },
+                                "mergeRequests": {
+                                    "count": 1,
+                                    "nodes": [{
+                                        "iid": "9",
+                                        "title": "feat: gl graphql",
+                                        "draft": false,
+                                        "updatedAt": "2026-12-12T08:00:00Z",
+                                        "webUrl": "https://gitlab.com/grp/app/-/merge_requests/9",
+                                        "author": { "username": "alice" },
+                                        "headPipeline": { "status": "RUNNING" }
+                                    }]
+                                },
+                                "issues": {
+                                    "count": 2,
+                                    "nodes": [{
+                                        "iid": "3",
+                                        "title": "Bug",
+                                        "updatedAt": "2026-12-11T08:00:00Z",
+                                        "webUrl": "https://gitlab.com/grp/app/-/issues/3",
+                                        "author": { "username": "bob" },
+                                        "labels": { "nodes": [{ "title": "bug", "color": "#d73a4a", "description": "" }] }
+                                    }]
+                                }
+                            }
+                        ]
+                    }
+                },
+                "namespace": null
+            }
+        }"##,
+    )
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(gql_body))
+        .mount(&server)
+        .await;
+
+    let owner = crate::open_owner(
+        "https://gitlab.com/grp",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("gltok"),
+    )
+    .unwrap();
+
+    let summaries = owner
+        .list_repository_summaries(&crate::ListRepoSummariesOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    let s = &summaries[0];
+    assert_eq!(s.forge, ForgeKind::GitLab);
+    assert_eq!(s.info.full_name, "grp/app");
+    assert_eq!(s.ci_state, CommitStatusState::Success);
+    assert_eq!(s.latest_release.as_ref().unwrap().tag_name, "v1.2.0");
+    assert_eq!(s.open_pr_count, 1);
+    assert_eq!(s.open_prs[0].ci_state, CommitStatusState::Pending);
+    assert_eq!(s.open_issue_count, 2);
+}

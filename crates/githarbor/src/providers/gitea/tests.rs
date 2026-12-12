@@ -733,3 +733,138 @@ async fn gitea_comment_lifecycle_and_review_threads() {
         Err(Error::NotSupported { .. })
     ));
 }
+
+#[tokio::test]
+async fn gitea_owner_list_repository_summaries_dirty_gate() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/users/phil65/repos"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "name": "clean-repo",
+                "full_name": "phil65/clean-repo",
+                "owner": { "login": "phil65" },
+                "default_branch": "main",
+                "private": false,
+                "archived": false,
+                "fork": false,
+                "stars_count": 1,
+                "forks_count": 0,
+                "open_issues_count": 0,
+                "html_url": "https://codeberg.org/phil65/clean-repo",
+                "updated_at": "2026-12-01T00:00:00Z"
+            },
+            {
+                "name": "dirty-repo",
+                "full_name": "phil65/dirty-repo",
+                "owner": { "login": "phil65" },
+                "default_branch": "main",
+                "private": false,
+                "archived": false,
+                "fork": false,
+                "stars_count": 2,
+                "forks_count": 0,
+                "open_issues_count": 1,
+                "html_url": "https://codeberg.org/phil65/dirty-repo",
+                "updated_at": "2026-12-12T12:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/dirty-repo/pulls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "number": 4,
+                "title": "PR on Codeberg",
+                "body": "",
+                "state": "open",
+                "draft": false,
+                "head": { "ref": "feat" },
+                "base": { "ref": "main" },
+                "user": { "login": "phil65" },
+                "html_url": "https://codeberg.org/phil65/dirty-repo/pulls/4",
+                "updated_at": "2026-12-12T11:00:00Z"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/dirty-repo/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/dirty-repo/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "v0.2.0",
+            "name": "v0.2.0",
+            "body": "",
+            "draft": false,
+            "prerelease": false,
+            "published_at": "2026-12-10T00:00:00Z",
+            "html_url": "https://codeberg.org/phil65/dirty-repo/releases/tag/v0.2.0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/dirty-repo/commits/main/status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "abc123",
+            "state": "success",
+            "statuses": []
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/repos/phil65/dirty-repo/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "sha": "abc123",
+                "commit": { "message": "latest commit" },
+                "html_url": "https://codeberg.org/phil65/dirty-repo/commit/abc123"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    let owner = crate::open_owner(
+        "https://codeberg.org/phil65",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v1", server.uri()))
+            .with_token("gt_tok"),
+    )
+    .unwrap();
+
+    let mut opts = crate::ListRepoSummariesOpts::default();
+    opts.known_updated_at.insert(
+        "phil65/clean-repo".to_string(),
+        chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    );
+
+    let summaries = owner.list_repository_summaries(&opts).await.unwrap();
+    assert_eq!(summaries.len(), 2);
+
+    let dirty = summaries
+        .iter()
+        .find(|s| s.info.name == "dirty-repo")
+        .unwrap();
+    assert!(!dirty.unchanged);
+    assert_eq!(dirty.ci_state, CommitStatusState::Success);
+    assert_eq!(dirty.open_pr_count, 1);
+    assert_eq!(dirty.latest_release.as_ref().unwrap().tag_name, "v0.2.0");
+
+    let clean = summaries
+        .iter()
+        .find(|s| s.info.name == "clean-repo")
+        .unwrap();
+    assert!(clean.unchanged);
+}

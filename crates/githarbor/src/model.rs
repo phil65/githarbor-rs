@@ -1087,3 +1087,114 @@ pub struct WorkflowArtifact {
     pub created_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
 }
+
+/// Options for [`crate::Owner::list_repository_summaries`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ListRepoSummariesOpts {
+    /// Maximum number of repositories to return (`None` = all).
+    pub limit: Option<usize>,
+    /// Exclude forked repositories (default: `true`).
+    pub exclude_forks: bool,
+    /// Include archived repositories (default: `true`).
+    pub include_archived: bool,
+    /// Maximum number of open pull / merge requests embedded per repository (default: `10`).
+    pub max_prs_per_repo: usize,
+    /// Maximum number of open issues embedded per repository (default: `8`).
+    pub max_issues_per_repo: usize,
+    /// Maximum number of latest default-branch workflow / pipeline runs per repository (default: `10`).
+    pub max_workflows_per_repo: usize,
+    /// Optional map of lowercase `full_name` -> last known `pushed_at` / `updated_at` timestamp.
+    /// REST-only forges use this as a dirty-gate: unchanged repositories skip per-repo fan-out
+    /// and are returned with `unchanged = true`.
+    pub known_updated_at: BTreeMap<String, DateTime<Utc>>,
+    /// Maximum concurrent per-repository requests for REST-only forges (default: `6`).
+    pub concurrency: usize,
+}
+
+impl Default for ListRepoSummariesOpts {
+    fn default() -> Self {
+        Self {
+            limit: None,
+            exclude_forks: true,
+            include_archived: true,
+            max_prs_per_repo: 10,
+            max_issues_per_repo: 8,
+            max_workflows_per_repo: 10,
+            known_updated_at: BTreeMap::new(),
+            concurrency: 6,
+        }
+    }
+}
+
+/// Lightweight pull / merge request entry embedded in [`RepoSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestBrief {
+    pub number: u64,
+    pub title: String,
+    pub draft: bool,
+    pub author: Option<String>,
+    pub review_decision: Option<String>,
+    pub ci_state: CommitStatusState,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Lightweight issue entry embedded in [`RepoSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IssueBrief {
+    pub number: u64,
+    pub title: String,
+    pub author: Option<String>,
+    pub labels: Vec<Label>,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Lightweight release entry embedded in [`RepoSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ReleaseBrief {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub prerelease: bool,
+    pub commit_sha: Option<String>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Lightweight commit entry embedded in [`RepoSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CommitBrief {
+    pub sha: String,
+    pub headline: String,
+    pub author: Option<String>,
+    pub committed_at: Option<DateTime<Utc>>,
+    pub url: Option<String>,
+}
+
+/// Batched dashboard summary of a repository across any supported forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RepoSummary {
+    pub forge: ForgeKind,
+    pub info: RepoInfo,
+    pub languages: Vec<String>,
+    pub head_commit: Option<CommitBrief>,
+    pub ci_state: CommitStatusState,
+    pub workflows: Vec<WorkflowRun>,
+    pub latest_release: Option<ReleaseBrief>,
+    /// Commits on the default branch since `latest_release` (if determinable).
+    pub unreleased_commits: Option<u64>,
+    /// `true` when `unreleased_commits` is a lower bound (e.g. exceeded a GraphQL history window).
+    pub unreleased_capped: bool,
+    pub open_pr_count: u64,
+    pub open_prs: Vec<PullRequestBrief>,
+    pub open_issue_count: u64,
+    pub open_issues: Vec<IssueBrief>,
+    /// `true` when a REST-only forge skipped per-repo enrichment because `known_updated_at` matched.
+    pub unchanged: bool,
+}

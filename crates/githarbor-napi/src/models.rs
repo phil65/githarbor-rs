@@ -1152,3 +1152,150 @@ impl From<WorkspaceBrief> for JsWorkspaceBrief {
         }
     }
 }
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsListRepoSummariesOptions {
+    pub limit: Option<u32>,
+    pub exclude_forks: Option<bool>,
+    pub include_archived: Option<bool>,
+    pub max_prs_per_repo: Option<u32>,
+    pub max_issues_per_repo: Option<u32>,
+    pub max_workflows_per_repo: Option<u32>,
+    /// Map of lowercase `full_name` -> RFC 3339 timestamp for REST dirty-gate skipping.
+    pub known_updated_at: Option<HashMap<String, String>>,
+    pub concurrency: Option<u32>,
+}
+
+#[napi(object)]
+pub struct JsPullRequestBrief {
+    pub number: f64,
+    pub title: String,
+    pub draft: bool,
+    pub author: Option<String>,
+    pub review_decision: Option<String>,
+    pub ci_state: String,
+    pub updated_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<PullRequestBrief> for JsPullRequestBrief {
+    fn from(p: PullRequestBrief) -> Self {
+        Self {
+            number: p.number as f64,
+            title: p.title,
+            draft: p.draft,
+            author: p.author,
+            review_decision: p.review_decision,
+            ci_state: status_state_str(p.ci_state),
+            updated_at: dt_opt(p.updated_at),
+            url: p.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsIssueBrief {
+    pub number: f64,
+    pub title: String,
+    pub author: Option<String>,
+    pub labels: Vec<JsLabel>,
+    pub updated_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<IssueBrief> for JsIssueBrief {
+    fn from(i: IssueBrief) -> Self {
+        Self {
+            number: i.number as f64,
+            title: i.title,
+            author: i.author,
+            labels: i.labels.into_iter().map(Into::into).collect(),
+            updated_at: dt_opt(i.updated_at),
+            url: i.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsReleaseBrief {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub prerelease: bool,
+    pub commit_sha: Option<String>,
+    pub published_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<ReleaseBrief> for JsReleaseBrief {
+    fn from(r: ReleaseBrief) -> Self {
+        Self {
+            tag_name: r.tag_name,
+            name: r.name,
+            prerelease: r.prerelease,
+            commit_sha: r.commit_sha,
+            published_at: dt_opt(r.published_at),
+            url: r.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsCommitBrief {
+    pub sha: String,
+    pub headline: String,
+    pub author: Option<String>,
+    pub committed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<CommitBrief> for JsCommitBrief {
+    fn from(c: CommitBrief) -> Self {
+        Self {
+            sha: c.sha,
+            headline: c.headline,
+            author: c.author,
+            committed_at: dt_opt(c.committed_at),
+            url: c.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsRepoSummary {
+    pub forge: String,
+    pub info: JsRepoInfo,
+    pub languages: Vec<String>,
+    pub head_commit: Option<JsCommitBrief>,
+    pub ci_state: String,
+    pub workflows: Vec<JsWorkflowRun>,
+    pub latest_release: Option<JsReleaseBrief>,
+    pub unreleased_commits: Option<f64>,
+    pub unreleased_capped: bool,
+    pub open_pr_count: f64,
+    pub open_prs: Vec<JsPullRequestBrief>,
+    pub open_issue_count: f64,
+    pub open_issues: Vec<JsIssueBrief>,
+    pub unchanged: bool,
+}
+
+impl From<RepoSummary> for JsRepoSummary {
+    fn from(s: RepoSummary) -> Self {
+        Self {
+            forge: s.forge.to_string(),
+            info: s.info.into(),
+            languages: s.languages,
+            head_commit: s.head_commit.map(Into::into),
+            ci_state: status_state_str(s.ci_state),
+            workflows: s.workflows.into_iter().map(Into::into).collect(),
+            latest_release: s.latest_release.map(Into::into),
+            unreleased_commits: s.unreleased_commits.map(|v| v as f64),
+            unreleased_capped: s.unreleased_capped,
+            open_pr_count: s.open_pr_count as f64,
+            open_prs: s.open_prs.into_iter().map(Into::into).collect(),
+            open_issue_count: s.open_issue_count as f64,
+            open_issues: s.open_issues.into_iter().map(Into::into).collect(),
+            unchanged: s.unchanged,
+        }
+    }
+}

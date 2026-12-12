@@ -6,10 +6,10 @@ use githarbor::{
     CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
     DispatchWorkflow, DownloadOpts, GetLatestReleaseOpts, IssueState, IssueStateFilter,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Owner, PrContextOpts, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset,
+    ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
+    MergeMethod, MergePullRequest, Owner, PrContextOpts, PullRequestStateFilter, Repository,
+    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, UpdateIssue,
+    UpdatePullRequest, UploadReleaseAsset,
 };
 use pyo3::prelude::*;
 
@@ -18,8 +18,8 @@ use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCiTriage, PyCodeSearchResult, PyComment, PyCommit,
     PyCommitStatus, PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel,
     PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction, PyRelease,
-    PyRepoInfo, PyReviewThread, PyTag, PyUser, PyWorkflow, PyWorkflowArtifact, PyWorkflowJob,
-    PyWorkflowRun, json_to_py,
+    PyRepoInfo, PyRepoSummary, PyReviewThread, PyTag, PyUser, PyWorkflow, PyWorkflowArtifact,
+    PyWorkflowJob, PyWorkflowRun, json_to_py,
 };
 
 #[pyclass(name = "Repository")]
@@ -1478,6 +1478,11 @@ impl PyOwner {
         })
     }
 
+    fn open_repository(&self, name: &str) -> PyResult<PyRepository> {
+        let repo = self.inner.open_repository(name).map_err(err_to_py)?;
+        Ok(PyRepository { inner: repo })
+    }
+
     #[pyo3(signature = (*, limit = None))]
     fn list_repositories<'py>(
         &self,
@@ -1491,6 +1496,61 @@ impl PyOwner {
                 .await
                 .map_err(err_to_py)?;
             Ok(items.into_iter().map(PyRepoInfo::from).collect::<Vec<_>>())
+        })
+    }
+
+    #[pyo3(signature = (
+        *,
+        limit = None,
+        exclude_forks = true,
+        include_archived = true,
+        max_prs_per_repo = 10,
+        max_issues_per_repo = 8,
+        max_workflows_per_repo = 10,
+        known_updated_at = None,
+        concurrency = 6,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn list_repository_summaries<'py>(
+        &self,
+        py: Python<'py>,
+        limit: Option<usize>,
+        exclude_forks: bool,
+        include_archived: bool,
+        max_prs_per_repo: usize,
+        max_issues_per_repo: usize,
+        max_workflows_per_repo: usize,
+        known_updated_at: Option<std::collections::HashMap<String, String>>,
+        concurrency: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let owner = self.inner.clone();
+        let mut opts = ListRepoSummariesOpts {
+            limit,
+            exclude_forks,
+            include_archived,
+            max_prs_per_repo,
+            max_issues_per_repo,
+            max_workflows_per_repo,
+            known_updated_at: std::collections::BTreeMap::new(),
+            concurrency,
+        };
+        if let Some(map) = known_updated_at {
+            for (k, v) in map {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&v) {
+                    opts.known_updated_at
+                        .insert(k.to_ascii_lowercase(), dt.with_timezone(&chrono::Utc));
+                }
+            }
+        }
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let items = owner
+                .list_repository_summaries(&opts)
+                .await
+                .map_err(err_to_py)?;
+            Ok(items
+                .into_iter()
+                .map(PyRepoSummary::from)
+                .collect::<Vec<_>>())
         })
     }
 

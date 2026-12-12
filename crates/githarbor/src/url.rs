@@ -26,6 +26,27 @@ pub struct OwnerRef {
     pub is_default_host: bool,
 }
 
+impl OwnerRef {
+    /// Build a [`RepoRef`] for a repository directly under this owner.
+    pub fn repo_ref(&self, name: &str) -> RepoRef {
+        self.repo_ref_with_owner(&self.name, name)
+    }
+
+    /// Build a [`RepoRef`] inheriting this owner's forge/host/base URLs with an explicit owner
+    /// path (useful for nested GitLab subgroups).
+    pub fn repo_ref_with_owner(&self, owner: &str, name: &str) -> RepoRef {
+        RepoRef {
+            forge: self.forge,
+            host: self.host.clone(),
+            api_base_url: self.api_base_url.clone(),
+            web_base_url: self.web_base_url.clone(),
+            owner: owner.to_string(),
+            name: name.to_string(),
+            is_default_host: self.is_default_host,
+        }
+    }
+}
+
 /// Normalize SCP-style SSH URLs (`git@host:owner/repo.git`) into a parseable `Url`.
 fn parse_git_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();

@@ -59,6 +59,16 @@ impl GitLabRepository {
         })
     }
 
+    pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
+        let full = format!("{}/{}", repo_ref.owner, repo_ref.name);
+        let project_id = encode_gitlab_segment(&full);
+        Self {
+            http,
+            repo_ref,
+            project_id,
+        }
+    }
+
     fn project_path(&self, suffix: &str) -> String {
         format!("/projects/{}{suffix}", self.project_id)
     }
@@ -1869,6 +1879,184 @@ impl GitLabOwner {
         )?;
         Ok(Self { http, owner_ref })
     }
+
+    async fn list_repository_summaries_graphql(
+        &self,
+        opts: &crate::model::ListRepoSummariesOpts,
+    ) -> Result<Option<Vec<crate::model::RepoSummary>>> {
+        let gql_url = self
+            .owner_ref
+            .api_base_url
+            .strip_suffix("/api/v4")
+            .map(|origin| format!("{origin}/api/graphql"))
+            .unwrap_or_else(|| "/api/graphql".to_string());
+
+        let prs_limit = opts.max_prs_per_repo.clamp(0, 25);
+        let issues_limit = opts.max_issues_per_repo.clamp(0, 25);
+        let pipelines_limit = opts.max_workflows_per_repo.clamp(1, 15);
+        let page_size = opts.limit.map(|l| l.clamp(1, 20)).unwrap_or(20);
+
+        let project_fields = format!(
+            r#"
+            pageInfo {{ hasNextPage endCursor }}
+            nodes {{
+                name
+                fullPath
+                description
+                visibility
+                archived
+                webUrl
+                httpUrlToRepo
+                starCount
+                forksCount
+                openIssuesCount
+                topics
+                createdAt
+                lastActivityAt
+                languages {{ name }}
+                repository {{ rootRef }}
+                releases(first: 1) {{
+                    nodes {{
+                        tagName
+                        name
+                        releasedAt
+                        commit {{ sha }}
+                        links {{ selfUrl }}
+                    }}
+                }}
+                pipelines(first: {pipelines_limit}) {{
+                    nodes {{
+                        id
+                        iid
+                        status
+                        ref
+                        sha
+                        path
+                        createdAt
+                        updatedAt
+                    }}
+                }}
+                mergeRequests(state: opened, first: {prs_limit}) {{
+                    count
+                    nodes {{
+                        iid
+                        title
+                        draft
+                        updatedAt
+                        webUrl
+                        author {{ username }}
+                        headPipeline {{ status }}
+                    }}
+                }}
+                issues(state: opened, first: {issues_limit}) {{
+                    count
+                    nodes {{
+                        iid
+                        title
+                        updatedAt
+                        webUrl
+                        author {{ username }}
+                        labels {{ nodes {{ title color description }} }}
+                    }}
+                }}
+            }}"#
+        );
+
+        let query = format!(
+            r#"query($fullPath: ID!, $first: Int!, $after: String) {{
+                group(fullPath: $fullPath) {{
+                    projects(first: $first, after: $after, includeSubgroups: false) {{
+                        {project_fields}
+                    }}
+                }}
+                namespace(fullPath: $fullPath) {{
+                    projects(first: $first, after: $after) {{
+                        {project_fields}
+                    }}
+                }}
+            }}"#
+        );
+
+        let mut summaries = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut matched_root = false;
+
+        for _ in 0..15 {
+            let payload = serde_json::json!({
+                "query": query,
+                "variables": {
+                    "fullPath": self.owner_ref.name,
+                    "first": page_size,
+                    "after": cursor,
+                }
+            });
+            let resp: serde_json::Value = self.http.post_json(&gql_url, &payload).await?;
+            if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
+                && !errors.is_empty()
+                && resp.get("data").is_none_or(serde_json::Value::is_null)
+            {
+                return Ok(None);
+            }
+
+            let conn = resp
+                .pointer("/data/group/projects")
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    resp.pointer("/data/namespace/projects")
+                        .filter(|v| !v.is_null())
+                });
+            let Some(conn) = conn else {
+                break;
+            };
+            matched_root = true;
+
+            let nodes = conn
+                .get("nodes")
+                .and_then(|n| n.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for node in nodes {
+                if node.is_null() {
+                    continue;
+                }
+                if let Some(summary) =
+                    parse_gitlab_gql_project_summary(&node, &self.owner_ref.web_base_url)
+                {
+                    if !opts.include_archived && summary.info.archived {
+                        continue;
+                    }
+                    summaries.push(summary);
+                    if let Some(limit) = opts.limit
+                        && summaries.len() >= limit
+                    {
+                        return Ok(Some(summaries));
+                    }
+                }
+            }
+
+            let has_next = conn
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next_cursor = conn
+                .pointer("/pageInfo/endCursor")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if !has_next {
+                break;
+            }
+            match next_cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => cursor = Some(c),
+                _ => break,
+            }
+        }
+
+        if !matched_root {
+            return Ok(None);
+        }
+        Ok(Some(summaries))
+    }
 }
 
 #[async_trait]
@@ -1879,6 +2067,24 @@ impl ForgeOwner for GitLabOwner {
 
     fn name(&self) -> &str {
         &self.owner_ref.name
+    }
+
+    fn open_repository(&self, owner: &str, name: &str) -> Result<crate::repository::Repository> {
+        let repo_ref = self.owner_ref.repo_ref_with_owner(owner, name);
+        let provider = GitLabRepository::from_http(self.http.clone(), repo_ref);
+        Ok(crate::repository::Repository::new(std::sync::Arc::new(
+            provider,
+        )))
+    }
+
+    async fn list_repository_summaries(
+        &self,
+        opts: &crate::model::ListRepoSummariesOpts,
+    ) -> Result<Vec<crate::model::RepoSummary>> {
+        match self.list_repository_summaries_graphql(opts).await {
+            Ok(Some(summaries)) => Ok(summaries),
+            Ok(None) | Err(_) => crate::owner::default_list_repository_summaries(self, opts).await,
+        }
     }
 
     async fn get_user(&self) -> Result<User> {
@@ -1991,3 +2197,292 @@ fn count_diff_lines(patch: &str) -> (u64, u64) {
 #[cfg(test)]
 mod tests;
 mod types;
+
+fn parse_gl_rfc3339_opt(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono::Utc>> {
+    v.and_then(|x| x.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+}
+
+fn parse_gitlab_gql_project_summary(
+    node: &serde_json::Value,
+    web_base_url: &str,
+) -> Option<crate::model::RepoSummary> {
+    use crate::model::{
+        IssueBrief, Label, PullRequestBrief, ReleaseBrief, RepoInfo, RepoSummary, WorkflowRun,
+    };
+
+    let full_path = node.get("fullPath")?.as_str()?.to_string();
+    let (owner, path_name) = match full_path.rsplit_once('/') {
+        Some((o, n)) => (o.to_string(), n.to_string()),
+        None => (String::new(), full_path.clone()),
+    };
+    let name = node
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(path_name);
+    let html_url = node
+        .get("webUrl")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{web_base_url}/{full_path}"));
+    let default_branch = node
+        .pointer("/repository/rootRef")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main")
+        .to_string();
+    let languages: Vec<String> = node
+        .get("languages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let primary_language = languages.first().cloned();
+    let topics: Vec<String> = node
+        .get("topics")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let open_issue_count = node
+        .pointer("/issues/count")
+        .and_then(|v| v.as_u64())
+        .or_else(|| node.get("openIssuesCount").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let last_activity = parse_gl_rfc3339_opt(node.get("lastActivityAt"));
+    let visibility = node
+        .get("visibility")
+        .and_then(|v| v.as_str())
+        .unwrap_or("private");
+
+    let info = RepoInfo {
+        owner,
+        name,
+        full_name: full_path,
+        description: node
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        default_branch: default_branch.clone(),
+        private: visibility != "public",
+        archived: node
+            .get("archived")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        fork: false,
+        stars: node.get("starCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        forks: node.get("forksCount").and_then(|v| v.as_u64()).unwrap_or(0),
+        open_issues_count: open_issue_count,
+        language: primary_language,
+        topics,
+        license: None,
+        html_url: html_url.clone(),
+        clone_url: node
+            .get("httpUrlToRepo")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        edit_base_uri: format!("{html_url}/-/blob/{default_branch}"),
+        created_at: parse_gl_rfc3339_opt(node.get("createdAt")),
+        updated_at: last_activity,
+        pushed_at: last_activity,
+    };
+
+    let latest_release = node
+        .pointer("/releases/nodes/0")
+        .filter(|v| !v.is_null())
+        .and_then(|rel| {
+            let tag_name = rel.get("tagName")?.as_str()?.to_string();
+            Some(ReleaseBrief {
+                tag_name,
+                name: rel.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                prerelease: false,
+                commit_sha: rel
+                    .pointer("/commit/sha")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                published_at: parse_gl_rfc3339_opt(rel.get("releasedAt")),
+                url: rel
+                    .pointer("/links/selfUrl")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            })
+        });
+
+    // Prefer pipelines on the default branch; fall back to latest overall pipeline
+    let all_pipelines: Vec<WorkflowRun> = node
+        .pointer("/pipelines/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let raw_id = p.get("id")?.as_str()?;
+                    let id = raw_id.rsplit('/').next().unwrap_or(raw_id).to_string();
+                    let status_raw = p
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_ascii_lowercase();
+                    let branch = p.get("ref").and_then(|v| v.as_str()).map(str::to_string);
+                    let path_rel = p.get("path").and_then(|v| v.as_str());
+                    let url = path_rel.map(|rel| format!("{web_base_url}{rel}"));
+                    let conclusion = match status_raw.as_str() {
+                        "success" => Some("success".to_string()),
+                        "failed" => Some("failure".to_string()),
+                        "canceled" | "cancelled" => Some("cancelled".to_string()),
+                        "skipped" => Some("skipped".to_string()),
+                        _ => None,
+                    };
+                    Some(WorkflowRun {
+                        id,
+                        workflow_id: "pipeline".to_string(),
+                        name: "GitLab CI".to_string(),
+                        status: status_raw,
+                        conclusion,
+                        branch,
+                        commit_sha: p.get("sha").and_then(|v| v.as_str()).map(str::to_string),
+                        run_number: p
+                            .get("iid")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok()),
+                        url,
+                        logs_url: None,
+                        created_at: parse_gl_rfc3339_opt(p.get("createdAt")),
+                        updated_at: parse_gl_rfc3339_opt(p.get("updatedAt")),
+                        started_at: None,
+                        completed_at: None,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let default_branch_pipelines: Vec<WorkflowRun> = all_pipelines
+        .iter()
+        .filter(|p| p.branch.as_deref() == Some(default_branch.as_str()))
+        .take(1)
+        .cloned()
+        .collect();
+    let workflows = if !default_branch_pipelines.is_empty() {
+        default_branch_pipelines
+    } else {
+        all_pipelines.into_iter().take(1).collect()
+    };
+
+    let ci_state =
+        crate::owner::aggregate_workflow_ci_state(&workflows, CommitStatusState::Unknown);
+
+    let open_pr_count = node
+        .pointer("/mergeRequests/count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let open_prs: Vec<PullRequestBrief> = node
+        .pointer("/mergeRequests/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|mr| {
+                    let number = mr.get("iid")?.as_str()?.parse::<u64>().ok()?;
+                    let title = mr.get("title")?.as_str()?.to_string();
+                    let ci = mr
+                        .pointer("/headPipeline/status")
+                        .and_then(|v| v.as_str())
+                        .map(CommitStatusState::parse_loose)
+                        .unwrap_or(CommitStatusState::Unknown);
+                    Some(PullRequestBrief {
+                        number,
+                        title,
+                        draft: mr.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+                        author: mr
+                            .pointer("/author/username")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        review_decision: None,
+                        ci_state: ci,
+                        updated_at: parse_gl_rfc3339_opt(mr.get("updatedAt")),
+                        url: mr
+                            .get("webUrl")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let open_issues: Vec<IssueBrief> = node
+        .pointer("/issues/nodes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|iss| {
+                    let number = iss.get("iid")?.as_str()?.parse::<u64>().ok()?;
+                    let title = iss.get("title")?.as_str()?.to_string();
+                    let labels = iss
+                        .pointer("/labels/nodes")
+                        .and_then(|v| v.as_array())
+                        .map(|ls| {
+                            ls.iter()
+                                .filter_map(|l| {
+                                    Some(Label {
+                                        name: l.get("title")?.as_str()?.to_string(),
+                                        color: l
+                                            .get("color")
+                                            .and_then(|c| c.as_str())
+                                            .unwrap_or_default()
+                                            .trim_start_matches('#')
+                                            .to_string(),
+                                        description: l
+                                            .get("description")
+                                            .and_then(|d| d.as_str())
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        url: None,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(IssueBrief {
+                        number,
+                        title,
+                        author: iss
+                            .pointer("/author/username")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        labels,
+                        updated_at: parse_gl_rfc3339_opt(iss.get("updatedAt")),
+                        url: iss
+                            .get("webUrl")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(RepoSummary {
+        forge: ForgeKind::GitLab,
+        info,
+        languages,
+        head_commit: None,
+        ci_state,
+        workflows,
+        latest_release,
+        unreleased_commits: None,
+        unreleased_capped: false,
+        open_pr_count,
+        open_prs,
+        open_issue_count,
+        open_issues,
+        unchanged: false,
+    })
+}

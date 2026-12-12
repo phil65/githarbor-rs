@@ -1161,3 +1161,137 @@ async fn recursive_download_rejects_path_traversal_entries() {
         .unwrap_err();
     assert!(matches!(err, Error::Validation(_)));
 }
+
+#[tokio::test]
+async fn github_owner_list_repository_summaries_graphql() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "phil65"
+        })))
+        .mount(&server)
+        .await;
+
+    let gql_body: serde_json::Value = serde_json::from_str(
+        r#"{
+            "data": {
+                "viewer": {
+                    "repositories": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                            {
+                                "name": "agentpool",
+                                "nameWithOwner": "phil65/agentpool",
+                                "owner": { "login": "phil65" },
+                                "description": "Agent framework",
+                                "url": "https://github.com/phil65/agentpool",
+                                "isPrivate": false,
+                                "isArchived": false,
+                                "isFork": false,
+                                "stargazerCount": 42,
+                                "forkCount": 3,
+                                "createdAt": "2025-01-01T00:00:00Z",
+                                "updatedAt": "2026-12-12T20:00:00Z",
+                                "pushedAt": "2026-12-12T22:00:00Z",
+                                "licenseInfo": { "spdxId": "MIT" },
+                                "primaryLanguage": { "name": "Python" },
+                                "languages": { "nodes": [{ "name": "Python" }, { "name": "Rust" }] },
+                                "repositoryTopics": { "nodes": [{ "topic": { "name": "ai" } }] },
+                                "latestRelease": {
+                                    "tagName": "v2.29.9",
+                                    "name": "v2.29.9",
+                                    "publishedAt": "2026-12-10T10:00:00Z",
+                                    "url": "https://github.com/phil65/agentpool/releases/tag/v2.29.9",
+                                    "isPrerelease": false,
+                                    "tagCommit": { "oid": "sha_rel" }
+                                },
+                                "openIssues": {
+                                    "totalCount": 1,
+                                    "nodes": [{
+                                        "number": 10,
+                                        "title": "Add provider",
+                                        "url": "https://github.com/phil65/agentpool/issues/10",
+                                        "updatedAt": "2026-12-11T12:00:00Z",
+                                        "author": { "login": "alice" },
+                                        "labels": { "nodes": [{ "name": "enhancement", "color": "0e8a16", "description": "" }] }
+                                    }]
+                                },
+                                "pullRequests": {
+                                    "totalCount": 1,
+                                    "nodes": [{
+                                        "number": 55,
+                                        "title": "feat: multi-forge",
+                                        "url": "https://github.com/phil65/agentpool/pull/55",
+                                        "isDraft": false,
+                                        "updatedAt": "2026-12-12T18:00:00Z",
+                                        "author": { "login": "phil65" },
+                                        "reviewDecision": "APPROVED",
+                                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] }
+                                    }]
+                                },
+                                "defaultBranchRef": {
+                                    "name": "main",
+                                    "target": {
+                                        "oid": "sha_head",
+                                        "committedDate": "2026-12-12T22:00:00Z",
+                                        "messageHeadline": "feat: latest change",
+                                        "url": "https://github.com/phil65/agentpool/commit/sha_head",
+                                        "author": { "name": "phil65" },
+                                        "statusCheckRollup": { "state": "FAILURE" },
+                                        "history": { "nodes": [{ "oid": "sha_head" }, { "oid": "sha_mid" }, { "oid": "sha_rel" }] },
+                                        "checkSuites": {
+                                            "nodes": [{
+                                                "status": "COMPLETED",
+                                                "conclusion": "SUCCESS",
+                                                "updatedAt": "2026-12-12T22:05:00Z",
+                                                "workflowRun": {
+                                                    "databaseId": 999,
+                                                    "runNumber": 42,
+                                                    "url": "https://github.com/phil65/agentpool/actions/runs/999",
+                                                    "workflow": { "id": "W_1", "name": "Build" }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(gql_body))
+        .mount(&server)
+        .await;
+
+    let owner = crate::open_owner(
+        "https://github.com/phil65",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    let summaries = owner
+        .list_repository_summaries(&crate::ListRepoSummariesOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    let s = &summaries[0];
+    assert_eq!(s.info.full_name, "phil65/agentpool");
+    // Workflow conclusion (SUCCESS) takes precedence over rollup FAILURE (continue-on-error jobs).
+    assert_eq!(s.ci_state, CommitStatusState::Success);
+    assert_eq!(s.unreleased_commits, Some(2));
+    assert!(!s.unreleased_capped);
+    assert_eq!(s.open_pr_count, 1);
+    assert_eq!(s.open_prs[0].ci_state, CommitStatusState::Success);
+    assert_eq!(s.open_issue_count, 1);
+    assert_eq!(s.languages, vec!["Python", "Rust"]);
+}

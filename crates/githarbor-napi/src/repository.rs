@@ -1189,12 +1189,63 @@ impl JsOwner {
     }
 
     #[napi]
+    pub fn open_repository(&self, name: String) -> napi::Result<JsRepository> {
+        self.inner
+            .open_repository(&name)
+            .map(JsRepository::new)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub async fn list_repositories(&self, limit: Option<u32>) -> napi::Result<Vec<JsRepoInfo>> {
         let items = self
             .inner
             .list_repositories(&ListOwnerReposOpts {
                 limit: limit.map(|v| v as usize),
             })
+            .await
+            .map_err(to_napi_err)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn list_repository_summaries(
+        &self,
+        options: Option<JsListRepoSummariesOptions>,
+    ) -> napi::Result<Vec<JsRepoSummary>> {
+        let mut opts = ListRepoSummariesOpts::default();
+        if let Some(o) = options {
+            opts.limit = o.limit.map(|v| v as usize);
+            if let Some(v) = o.exclude_forks {
+                opts.exclude_forks = v;
+            }
+            if let Some(v) = o.include_archived {
+                opts.include_archived = v;
+            }
+            if let Some(v) = o.max_prs_per_repo {
+                opts.max_prs_per_repo = v as usize;
+            }
+            if let Some(v) = o.max_issues_per_repo {
+                opts.max_issues_per_repo = v as usize;
+            }
+            if let Some(v) = o.max_workflows_per_repo {
+                opts.max_workflows_per_repo = v as usize;
+            }
+            if let Some(v) = o.concurrency {
+                opts.concurrency = v as usize;
+            }
+            if let Some(map) = o.known_updated_at {
+                for (k, ts_str) in map {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str) {
+                        opts.known_updated_at
+                            .insert(k.to_ascii_lowercase(), dt.with_timezone(&Utc));
+                    }
+                }
+            }
+        }
+        let items = self
+            .inner
+            .list_repository_summaries(&opts)
             .await
             .map_err(to_napi_err)?;
         Ok(items.into_iter().map(Into::into).collect())

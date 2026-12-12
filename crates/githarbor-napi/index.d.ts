@@ -13,7 +13,9 @@ export declare class Owner {
   get forge(): string
   get name(): string
   getUser(): Promise<JsUser>
+  openRepository(name: string): Repository
   listRepositories(limit?: number | undefined | null): Promise<Array<JsRepoInfo>>
+  listRepositorySummaries(options?: JsListRepoSummariesOptions | undefined | null): Promise<Array<JsRepoSummary>>
   createRepository(name: string, description?: string | undefined | null, private?: boolean | undefined | null): Promise<JsRepoInfo>
   deleteRepository(name: string): Promise<void>
 }
@@ -219,6 +221,14 @@ export interface JsCommit {
   filesChanged: Array<string>
 }
 
+export interface JsCommitBrief {
+  sha: string
+  headline: string
+  author?: string
+  committedAt?: string
+  url?: string
+}
+
 export interface JsCommitStats {
   additions: number
   deletions: number
@@ -371,6 +381,15 @@ export interface JsIssue {
   url?: string
 }
 
+export interface JsIssueBrief {
+  number: number
+  title: string
+  author?: string
+  labels: Array<JsLabel>
+  updatedAt?: string
+  url?: string
+}
+
 export interface JsLabel {
   name: string
   color: string
@@ -411,6 +430,18 @@ export interface JsListReleasesOptions {
   includeDrafts?: boolean
   includePrereleases?: boolean
   limit?: number
+}
+
+export interface JsListRepoSummariesOptions {
+  limit?: number
+  excludeForks?: boolean
+  includeArchived?: boolean
+  maxPrsPerRepo?: number
+  maxIssuesPerRepo?: number
+  maxWorkflowsPerRepo?: number
+  /** Map of lowercase `full_name` -> RFC 3339 timestamp for REST dirty-gate skipping. */
+  knownUpdatedAt?: Record<string, string>
+  concurrency?: number
 }
 
 export interface JsListWorkflowRunsOptions {
@@ -480,6 +511,17 @@ export interface JsPullRequest {
   url?: string
 }
 
+export interface JsPullRequestBrief {
+  number: number
+  title: string
+  draft: boolean
+  author?: string
+  reviewDecision?: string
+  ciState: string
+  updatedAt?: string
+  url?: string
+}
+
 export interface JsRateLimit {
   limit: number
   remaining: number
@@ -507,6 +549,15 @@ export interface JsRelease {
   url?: string
 }
 
+export interface JsReleaseBrief {
+  tagName: string
+  name?: string
+  prerelease: boolean
+  commitSha?: string
+  publishedAt?: string
+  url?: string
+}
+
 export interface JsRepoInfo {
   owner: string
   name: string
@@ -528,6 +579,23 @@ export interface JsRepoInfo {
   createdAt?: string
   updatedAt?: string
   pushedAt?: string
+}
+
+export interface JsRepoSummary {
+  forge: string
+  info: JsRepoInfo
+  languages: Array<string>
+  headCommit?: JsCommitBrief
+  ciState: string
+  workflows: Array<JsWorkflowRun>
+  latestRelease?: JsReleaseBrief
+  unreleasedCommits?: number
+  unreleasedCapped: boolean
+  openPrCount: number
+  openPrs: Array<JsPullRequestBrief>
+  openIssueCount: number
+  openIssues: Array<JsIssueBrief>
+  unchanged: boolean
 }
 
 export interface JsReviewThread {

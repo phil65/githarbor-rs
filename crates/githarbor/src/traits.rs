@@ -7,11 +7,13 @@ use crate::model::{
     CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry,
     ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
-    PullRequest, RateLimit, Reaction, Release, RepoInfo, ReviewThread, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
+    MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release, RepoInfo, RepoSummary,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun,
 };
+use crate::repository::Repository;
 
 /// Internal provider trait implemented by each Git hosting forge for a repository.
 #[async_trait]
@@ -184,8 +186,22 @@ pub trait ForgeOwner: Send + Sync {
     fn forge(&self) -> ForgeKind;
     fn name(&self) -> &str;
 
+    /// Open a repository handle sharing this owner's HTTP client, auth, and ETag cache.
+    fn open_repository(&self, owner: &str, name: &str) -> Result<Repository>;
+
     async fn get_user(&self) -> Result<User>;
     async fn list_repositories(&self, opts: &ListOwnerReposOpts) -> Result<Vec<RepoInfo>>;
     async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepoInfo>;
     async fn delete_repository(&self, name: &str) -> Result<()>;
+
+    /// Fetch batched dashboard summaries across this owner's repositories.
+    ///
+    /// GraphQL-capable forges (GitHub, GitLab) override this with batched queries; REST-only
+    /// forges inherit the bounded-concurrency, dirty-gated default implementation.
+    async fn list_repository_summaries(
+        &self,
+        opts: &ListRepoSummariesOpts,
+    ) -> Result<Vec<RepoSummary>> {
+        crate::owner::default_list_repository_summaries(self, opts).await
+    }
 }

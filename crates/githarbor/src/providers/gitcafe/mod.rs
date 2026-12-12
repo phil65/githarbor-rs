@@ -2273,6 +2273,19 @@ impl ForgeOwner for GitCafeOwner {
         &self.owner_ref.name
     }
 
+    fn open_repository(&self, owner: &str, name: &str) -> Result<crate::repository::Repository> {
+        let repo_ref = self.owner_ref.repo_ref_with_owner(owner, name);
+        let provider = GitCafeRepository {
+            http: self.http.clone(),
+            repo_ref,
+            poll: self.poll,
+            author: OnceCell::new(),
+        };
+        Ok(crate::repository::Repository::new(std::sync::Arc::new(
+            provider,
+        )))
+    }
+
     async fn get_user(&self) -> Result<User> {
         let path = format!("/explore/owners/{}", encode_segment(&self.owner_ref.name));
         let raw: CafeProfile = self.http.get_json(&path, &[]).await?;

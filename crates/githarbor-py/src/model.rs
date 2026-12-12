@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use githarbor::{
-    Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitStats,
-    CommitStatus, CommitStatusState, CompareResult, DiffFile, FailedJobSummary, FileContent,
-    FileEntry, FileKind, Issue, IssueState, Label, LanguageStats, LanguageUnit, Milestone,
-    PrContext, PullRequest, PullRequestState, RateLimit, Reaction, Release, RepoInfo, ReviewThread,
-    StatusCheck, Tag, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
-    WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
+    Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitBrief,
+    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, FailedJobSummary,
+    FileContent, FileEntry, FileKind, Issue, IssueBrief, IssueState, Label, LanguageStats,
+    LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief, PullRequestState, RateLimit,
+    Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary, ReviewThread, StatusCheck, Tag, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief,
+    WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1265,6 +1266,172 @@ impl From<WorkspaceBrief> for PyWorkspaceBrief {
     }
 }
 
+#[pyclass(name = "PullRequestBrief", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyPullRequestBrief {
+    pub number: u64,
+    pub title: String,
+    pub draft: bool,
+    pub author: Option<String>,
+    pub review_decision: Option<String>,
+    pub ci_state: String,
+    pub updated_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyPullRequestBrief {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<PullRequestBrief> for PyPullRequestBrief {
+    fn from(p: PullRequestBrief) -> Self {
+        Self {
+            number: p.number,
+            title: p.title,
+            draft: p.draft,
+            author: p.author,
+            review_decision: p.review_decision,
+            ci_state: status_state_str(p.ci_state),
+            updated_at: dt_opt(p.updated_at),
+            url: p.url,
+        }
+    }
+}
+
+#[pyclass(name = "IssueBrief", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyIssueBrief {
+    pub number: u64,
+    pub title: String,
+    pub author: Option<String>,
+    pub labels: Vec<PyLabel>,
+    pub updated_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyIssueBrief {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<IssueBrief> for PyIssueBrief {
+    fn from(i: IssueBrief) -> Self {
+        Self {
+            number: i.number,
+            title: i.title,
+            author: i.author,
+            labels: i.labels.into_iter().map(Into::into).collect(),
+            updated_at: dt_opt(i.updated_at),
+            url: i.url,
+        }
+    }
+}
+
+#[pyclass(name = "ReleaseBrief", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyReleaseBrief {
+    pub tag_name: String,
+    pub name: Option<String>,
+    pub prerelease: bool,
+    pub commit_sha: Option<String>,
+    pub published_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyReleaseBrief {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<ReleaseBrief> for PyReleaseBrief {
+    fn from(r: ReleaseBrief) -> Self {
+        Self {
+            tag_name: r.tag_name,
+            name: r.name,
+            prerelease: r.prerelease,
+            commit_sha: r.commit_sha,
+            published_at: dt_opt(r.published_at),
+            url: r.url,
+        }
+    }
+}
+
+#[pyclass(name = "CommitBrief", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyCommitBrief {
+    pub sha: String,
+    pub headline: String,
+    pub author: Option<String>,
+    pub committed_at: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyCommitBrief {
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<CommitBrief> for PyCommitBrief {
+    fn from(c: CommitBrief) -> Self {
+        Self {
+            sha: c.sha,
+            headline: c.headline,
+            author: c.author,
+            committed_at: dt_opt(c.committed_at),
+            url: c.url,
+        }
+    }
+}
+
+#[pyclass(name = "RepoSummary", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyRepoSummary {
+    pub forge: String,
+    pub info: PyRepoInfo,
+    pub languages: Vec<String>,
+    pub head_commit: Option<PyCommitBrief>,
+    pub ci_state: String,
+    pub workflows: Vec<PyWorkflowRun>,
+    pub latest_release: Option<PyReleaseBrief>,
+    pub unreleased_commits: Option<u64>,
+    pub unreleased_capped: bool,
+    pub open_pr_count: u64,
+    pub open_prs: Vec<PyPullRequestBrief>,
+    pub open_issue_count: u64,
+    pub open_issues: Vec<PyIssueBrief>,
+    pub unchanged: bool,
+}
+
+impl From<RepoSummary> for PyRepoSummary {
+    fn from(s: RepoSummary) -> Self {
+        Self {
+            forge: s.forge.to_string(),
+            info: s.info.into(),
+            languages: s.languages,
+            head_commit: s.head_commit.map(Into::into),
+            ci_state: status_state_str(s.ci_state),
+            workflows: s.workflows.into_iter().map(Into::into).collect(),
+            latest_release: s.latest_release.map(Into::into),
+            unreleased_commits: s.unreleased_commits,
+            unreleased_capped: s.unreleased_capped,
+            open_pr_count: s.open_pr_count,
+            open_prs: s.open_prs.into_iter().map(Into::into).collect(),
+            open_issue_count: s.open_issue_count,
+            open_issues: s.open_issues.into_iter().map(Into::into).collect(),
+            unchanged: s.unchanged,
+        }
+    }
+}
+
 pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCapabilities>()?;
     m.add_class::<PyCodeSearchResult>()?;
@@ -1272,6 +1439,11 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFailedJobSummary>()?;
     m.add_class::<PyCiTriage>()?;
     m.add_class::<PyWorkspaceBrief>()?;
+    m.add_class::<PyPullRequestBrief>()?;
+    m.add_class::<PyIssueBrief>()?;
+    m.add_class::<PyReleaseBrief>()?;
+    m.add_class::<PyCommitBrief>()?;
+    m.add_class::<PyRepoSummary>()?;
     m.add_class::<PyRepoInfo>()?;
     m.add_class::<PyUser>()?;
     m.add_class::<PyLabel>()?;

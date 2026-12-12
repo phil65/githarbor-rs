@@ -662,13 +662,79 @@ class WorkspaceBrief:
     ci_triage: CiTriage | None
     warnings: list[str]
 
+class PullRequestBrief:
+    number: int
+    title: str
+    draft: bool
+    author: str | None
+    review_decision: str | None
+    ci_state: CommitStatusState
+    updated_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class IssueBrief:
+    number: int
+    title: str
+    author: str | None
+    labels: list[Label]
+    updated_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class ReleaseBrief:
+    tag_name: str
+    name: str | None
+    prerelease: bool
+    commit_sha: str | None
+    published_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class CommitBrief:
+    sha: str
+    headline: str
+    author: str | None
+    committed_at: str | None
+    url: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class RepoSummary:
+    forge: ForgeKind
+    info: RepoInfo
+    languages: list[str]
+    head_commit: CommitBrief | None
+    ci_state: CommitStatusState
+    workflows: list[WorkflowRun]
+    latest_release: ReleaseBrief | None
+    unreleased_commits: int | None
+    unreleased_capped: bool
+    open_pr_count: int
+    open_prs: list[PullRequestBrief]
+    open_issue_count: int
+    open_issues: list[IssueBrief]
+    unchanged: bool
+
 class Owner:
     @property
     def forge(self) -> ForgeKind: ...
     @property
     def name(self) -> str: ...
+    def open_repository(self, name: str) -> Repository: ...
     async def get_user(self) -> User: ...
     async def list_repositories(self, *, limit: int | None = None) -> list[RepoInfo]: ...
+    async def list_repository_summaries(
+        self,
+        *,
+        limit: int | None = None,
+        exclude_forks: bool = True,
+        include_archived: bool = True,
+        max_prs_per_repo: int = 10,
+        max_issues_per_repo: int = 8,
+        max_workflows_per_repo: int = 10,
+        known_updated_at: dict[str, str] | None = None,
+        concurrency: int = 6,
+    ) -> list[RepoSummary]: ...
     async def create_repository(
         self, name: str, *, description: str = "", private: bool = False
     ) -> RepoInfo: ...
