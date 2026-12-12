@@ -1,0 +1,86 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "Gitea API"
+type = "github-release"
+repo = "go-gitea/gitea"
+prefix = "v"
+pin = "v28.4.0"
+url = "https://gitea.com/api/swagger"
+code = ["crates/githarbor/src/providers/gitea/"]
+
+[[watch]]
+name = "Gitly REST API"
+type = "github-commits"
+repo = "gitlylabs/gitly"
+branch = "master"
+paths = [
+  "api_v1_routes.v",
+  "repo/branch_routes.v",
+  "label_routes.v",
+  "repository_management_routes.v",
+]
+pin = "5caafe986aa6445e9b76b422435e8945cad76742"
+code = ["crates/githarbor/src/providers/gitly/"]
+
+[[watch]]
+name = "GitCafe OpenAPI"
+type = "http-schema"
+url = "https://git.cafe/api/openapi/json"
+format = "openapi"
+normalize_json = false
+pin_sha256 = "802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0"
+code = ["crates/githarbor/src/providers/gitcafe/"]
+
+[[watch]]
+name = "MCP specification"
+type = "github-release"
+repo = "modelcontextprotocol/modelcontextprotocol"
+pin = "2026-07-28"
+url = "https://modelcontextprotocol.io/specification/latest"
+code = ["crates/githarbor-cli/src/mcp/"]
+
+[[watch]]
+name = "rmcp crate"
+type = "crate"
+package = "rmcp"
+pin = "3.12.1"
+code = ["crates/githarbor-cli/src/mcp/"]
+
+[[watch]]
+name = "GitHub REST API"
+type = "manual"
+url = "https://docs.github.com/en/rest/about-the-rest-api/api-versions"
+pin = "2022-11-28"
+last_checked = "2026-12-06"
+cadence = "30d"
+code = ["crates/githarbor/src/providers/github/"]
+
+[[watch]]
+name = "GitLab REST API"
+type = "manual"
+url = "https://docs.gitlab.com/api/rest/"
+pin = "v4"
+last_checked = "2026-12-06"
+cadence = "30d"
+code = ["crates/githarbor/src/providers/gitlab/"]
+
+[[tasks]]
+id = "check-rust"
+name = "Format, clippy & test workspace"
+kind = "verify"
+cmd = "mbx fmt --all --check && mbx clippy --workspace --all-targets -- -D warnings && mbx test --workspace"
+cadence = "7d"
+
+[[tasks]]
+id = "test-napi"
+name = "Build & test TypeScript/Bun N-API bindings"
+kind = "verify"
+cmd = "cd crates/githarbor-napi && bun run build && bun run typecheck && bun test"
+
+[[tasks]]
+id = "test-py"
+name = "Test Python PyO3 bindings"
+kind = "verify"
+cmd = "cd crates/githarbor-py && uv run pytest -q"
