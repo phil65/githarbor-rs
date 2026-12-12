@@ -5,6 +5,21 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-13
+
+### Added
+- **Batched multi-forge owner summaries (`Owner::list_repository_summaries`)** and
+  `Owner::open_repository` across all 5 providers (`githarbor`, `githarbor-napi`, `githarbor-py`):
+  - **GitHub & GitLab**: GraphQL batching pulling repository metadata, languages, latest release,
+    open PRs/MRs, open issues, default-branch workflow/pipeline runs, and workflow-level CI health.
+  - **Gitea / Forgejo / Codeberg, Gitly, GitCafe**: bounded-concurrency dirty-gate REST fallback
+    (`known_updated_at` skips unchanged repositories) sharing the owner's ETag-cached `HttpClient`.
+
+### Fixed
+- **MCP error reporting**: return `CallToolResult` with `isError = true` for tool execution failures.
+- **Security & pagination hardening**: tightened provider pagination, diff/local handling, CLI/MCP,
+  and binding edge cases.
+
 ## [0.8.1] - 2026-12-09
 
 ### Fixed
@@ -226,6 +241,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`githarbor-py`, `< 1 ms` import time), and `napi-rs` TypeScript/Bun/Node bindings
   (`githarbor-napi`), plus automated GitHub Release / PyPI / npm workflows.
 
+[0.9.0]: https://github.com/phil65/githarbor-rs/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/phil65/githarbor-rs/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/phil65/githarbor-rs/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/phil65/githarbor-rs/compare/v0.6.0...v0.7.0
