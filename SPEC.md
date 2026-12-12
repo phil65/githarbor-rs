@@ -75,9 +75,10 @@ githarbor-rs/
 | `azure_devops` | Azure DevOps REST 7.1 provider (`dev.azure.com`, Azure DevOps Server) | no |
 | `cursor_origin` | Cursor Origin (`origin.cursor.com`) REST provider | no |
 | `tanstack_source` | TanStack Source (`source.tanstack.com`) REST v1 provider (beta API) | no |
+| `bitbucket` | Bitbucket Cloud (`bitbucket.org`) REST 2.0 provider | no |
 | `diff` | Unified diff parsing + `create_pull_request_from_diff` orchestration | yes |
 | `schema` | `schemars::JsonSchema` derives on public models and options | no |
-| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `diff`, `local`, `schema` | — |
+| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `bitbucket`, `diff`, `local`, `schema` | — |
 
 ### Evaluated and Left Out (v0.1)
 
@@ -88,6 +89,8 @@ githarbor-rs/
   added later as an optional provider: its owner is `organization/project`, work items, tags and
   iterations stand in for issues, labels and milestones (shared by all repositories of the
   project), and releases are `NotSupported`.
+  Bitbucket Cloud followed as the optional `bitbucket` provider, without issues, releases and
+  languages. Bitbucket Data Center / Server has a different API and stays out of scope.
 - **Local `gix` provider as a `Repository` impl**: Local checkouts lack issues, PRs, releases,
   workflows, and owners. Instead, v0.1 includes a zero-dep `.git/config` remote resolver, and
   optional `gix`-backed local augmentation (e.g. local diff → remote PR) is deferred to v0.2+.

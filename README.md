@@ -1,7 +1,7 @@
 # `githarbor-rs`
 
 Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`), **Cursor Origin** (`origin.cursor.com`) and **TanStack Source** (`source.tanstack.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`), **Cursor Origin** (`origin.cursor.com`), **TanStack Source** (`source.tanstack.com`) and **Bitbucket Cloud**, with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
 (`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
@@ -13,7 +13,8 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
   variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
   `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`, `AZURE_DEVOPS_EXT_PAT` for `dev.azure.com`, `CURSOR_AUTH_TOKEN` for
-  `origin.cursor.com`, `SRC_TOKEN` for `source.tanstack.com`),
+  `origin.cursor.com`, `SRC_TOKEN` for `source.tanstack.com`,
+  `BITBUCKET_TOKEN` or `BITBUCKET_EMAIL` + `BITBUCKET_API_TOKEN` for `bitbucket.org`),
   then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), `tea`
   (`config.yml`), and `src` (`hosts.json`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
@@ -51,14 +52,14 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "local", "schema"
+  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `bitbucket`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -257,6 +258,33 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
 Languages, contributors, milestones, branch comparison and changing the base of a pull request are
 not available in the API and return `NotSupported`.
 
+### Bitbucket Cloud (`bitbucket` feature)
+
+`https://bitbucket.org/<workspace>/<repo>` URLs (also `.../pull-requests/<n>` and SSH remotes) open
+the Bitbucket provider when the `bitbucket` feature is enabled (it is part of `all`). Self-hosted
+Bitbucket Data Center / Server has a different API and is refused.
+
+| Token | How to pass it |
+|---|---|
+| Repository, project or workspace access token | `BITBUCKET_TOKEN` (or `BITBUCKET_ACCESS_TOKEN`), or an explicit token |
+| Atlassian API token as Basic auth | `BITBUCKET_EMAIL` + `BITBUCKET_API_TOKEN`, or the explicit token `email:token` |
+| Atlassian API token as Bearer auth | `BITBUCKET_API_TOKEN` alone, or an explicit token |
+
+As for every forge, the variables are only used for the default host. Without a token Bitbucket
+allows 60 requests per hour.
+
+- **Pipelines**: a run id is the pipeline UUID (build numbers work too), a job is a step.
+  `workflow_id` on a run names the definition it ran (`default`, `branches:main`, `custom:deploy`)
+  and works as a filter and in `dispatch_workflow`. Step logs need a token.
+- **Pull requests**: `head_branch` also takes `workspace:branch` or `workspace/repo:branch`. "Closed"
+  means declined, superseded or merged; a declined pull request cannot be reopened. A merge that goes
+  to a merge queue is reported as an error saying so, because it is not merged yet. Lists carry
+  12-character head hashes, `get_pull_request` the full one.
+- **User names** are nicknames: not unique, and not usable in URLs.
+- **`NotSupported`**: issues, labels and milestones (Bitbucket removed its issue tracker in August
+  2026), reactions, releases, contributors, language breakdown, and pipeline definitions, reruns and
+  artifacts. Repository downloads and pull request tasks are reachable with `request_json`.
+
 ## Development
 
 ```bash
@@ -265,8 +293,8 @@ mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
 
-# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe, Azure DevOps and
-# TanStack Source with their features; Cursor Origin only its anonymous error answers)
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe, Azure DevOps,
+# TanStack Source and Bitbucket with their features; Cursor Origin only its anonymous error answers)
 mbx test -p githarbor --all-features --test live_forges -- --ignored --nocapture
 
 # Python bindings

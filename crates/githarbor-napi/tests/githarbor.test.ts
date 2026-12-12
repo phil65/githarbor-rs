@@ -771,5 +771,16 @@ describe("githarbor-napi", () => {
     expect(source.name).toBe("demo");
     expect(source.capabilities.languages).toBe(false);
     await expect(source.getLanguages()).rejects.toThrow(/not supported/i);
+
+    // Bitbucket Cloud (optional `bitbucket` feature, enabled via `all`)
+    const bitbucket = open("https://bitbucket.org/alice/demo/pull-requests/3", {
+      baseUrl,
+      token: "me@example.com:bb-bun",
+    });
+    expect(bitbucket.forge).toBe("bitbucket");
+    expect(bitbucket.owner).toBe("alice");
+    expect(bitbucket.name).toBe("demo");
+    expect(bitbucket.capabilities.releases).toBe(false);
+    await expect(bitbucket.listIssues()).rejects.toThrow(/not supported/i);
   });
 });

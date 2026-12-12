@@ -61,6 +61,15 @@ pin_sha256 = "c7f1fc9f799b74162453527803ff63748f3ba141397a25b9972f7b696c829b1d"
 code = ["crates/githarbor/src/providers/tanstack_source/"]
 
 [[watch]]
+name = "Bitbucket Cloud OpenAPI"
+type = "http-schema"
+url = "https://api.bitbucket.org/swagger.json"
+format = "openapi"
+normalize_json = false
+pin_sha256 = "b234eca23844d2f795d2582ae399a6e986ad0aa6a8667a2600be8404d895aafa"
+code = ["crates/githarbor/src/providers/bitbucket/"]
+
+[[watch]]
 name = "MCP specification"
 type = "github-release"
 repo = "modelcontextprotocol/modelcontextprotocol"

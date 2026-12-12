@@ -55,6 +55,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when the forge does not say): marks one that not every reader of the repository may see. GitLab
   fills it from confidential issues, TanStack Source from private issues and pull requests.
 - `HttpClient::put_bytes_with_headers` for uploads that carry a checksum header.
+- **Optional Bitbucket Cloud provider (`feature = "bitbucket"`, included in `all`)**:
+  - Adds `ForgeKind::Bitbucket` (`bitbucket`, alias `bb`), `BitbucketRepository`, and
+    `BitbucketOwner` for `https://bitbucket.org` (REST 2.0, OpenAPI document of `2026-12-13`).
+  - Repository info, workspaces & repository listing / creation / deletion, branches, tags, commits
+    (client-side message search), compare, files, recursive trees, workspace code search, build
+    statuses, pull requests (create also from forks, update, decline, files, diff, comments, review
+    threads with resolve / reopen, votes, merge with background tasks), Pipelines runs / steps /
+    logs / dispatch / stop, file commits, and `create_pull_request_from_diff`.
+  - Issues, labels, milestones, reactions, releases, contributors, language breakdown, and pipeline
+    definitions / reruns / artifacts return `NotSupported`: Bitbucket has no API for them (its issue
+    tracker was removed in August 2026).
+  - Tokens: `BITBUCKET_TOKEN`, `BITBUCKET_ACCESS_TOKEN`, or `BITBUCKET_API_TOKEN` (with
+    `BITBUCKET_EMAIL` as Basic auth); an explicit token may be `email:token`.
+  - `bitbucket.org` and its SSH hosts are detected; self-hosted Bitbucket Data Center / Server is
+    refused with a clear error, also by `open_auto()`.
+- Shared HTTP layer: `AuthScheme::Basic`, `HttpClient::post_json_raw` / `post_bytes_empty`, public
+  `HttpClient::resolve_next_link`, and messages from nested `{"error": {"message": ...}}` bodies.
 
 ### Fixed
 - GitHub `list_repository_summaries` returned an empty list for an owner that does not exist or

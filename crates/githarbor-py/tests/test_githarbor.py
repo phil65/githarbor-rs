@@ -711,6 +711,17 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     with pytest.raises(githarbor_rs.NotSupportedError):
         await source.get_languages()
 
+    bitbucket = githarbor_rs.open(
+        "https://bitbucket.org/alice/demo/pull-requests/3",
+        base_url=mock_server,
+        token="me@example.com:bb-py",
+    )
+    assert bitbucket.forge == "bitbucket"
+    assert (bitbucket.owner, bitbucket.name) == ("alice", "demo")
+    assert bitbucket.capabilities.releases is False
+    with pytest.raises(githarbor_rs.NotSupportedError):
+        await bitbucket.list_issues()
+
 
 def test_resolve_local_remote(tmp_path: Path) -> None:
     git_dir = tmp_path / ".git"
