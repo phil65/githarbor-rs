@@ -22,6 +22,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`gh` logins kept in the system keyring were ignored**, so requests silently went out
   unauthenticated. `gh auth token` is now asked for a host `gh` is logged in to (up to 5 s, reused
   for 5 minutes, never with environment tokens).
+- **The wrong `gh` account could be used**: when the active login was in the keyring and another user
+  still had a token in `hosts.yml`, that other token was sent.
 - **`current_pr` could return someone else's pull request** on GitLab and Gitea / Forgejo, when a
   fork's branch has the same name as the local one.
 - GitHub GraphQL errors (review threads) map to `RateLimited`, `NotFound`, and `Auth` instead of a
