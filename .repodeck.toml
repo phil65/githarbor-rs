@@ -34,6 +34,15 @@ pin_sha256 = "802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0"
 code = ["crates/githarbor/src/providers/gitcafe/"]
 
 [[watch]]
+name = "Cursor Origin OpenAPI"
+type = "http-schema"
+url = "https://cursor.com/docs/api/origin/openapi.yaml"
+format = "openapi"
+normalize_json = false
+pin_sha256 = "98a238452a6cfb2f83d522ffdbb466c3b200c83bef5aa36c7cadefb0b6486aa7"
+code = ["crates/githarbor/src/providers/cursor_origin/"]
+
+[[watch]]
 name = "MCP specification"
 type = "github-release"
 repo = "modelcontextprotocol/modelcontextprotocol"
