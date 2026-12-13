@@ -5,7 +5,7 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.1] - 2026-12-13
 
 ### Added
 - **`PullRequest.head_sha`, `head_repo`, and `from_fork`** on every forge and in the Python and
