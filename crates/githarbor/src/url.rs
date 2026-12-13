@@ -92,7 +92,8 @@ const CURSOR_ORIGIN_GIT_HOST: &str = "origin.cursor.com";
 const CURSOR_ORIGIN_WEB_BASE: &str = "https://cursor.com/codebase";
 
 /// Rewrite a Cursor Origin web URL (`https://cursor.com/codebase/<owner>/<repo>/...`) to the Git
-/// host it belongs to. Every other cursor.com page (including Origin's own
+/// host it belongs to, in the `/git/` form, whose prefix [`cursor_origin_segments`] strips, so that an
+/// owner named `git` keeps its name. Every other cursor.com page (including Origin's own
 /// `/codebase/settings/...`) is returned unchanged and not recognized as a repository.
 fn rewrite_cursor_origin_web_url(url: Url) -> Url {
     let is_cursor_web = matches!(url.scheme(), "http" | "https")
@@ -108,7 +109,7 @@ fn rewrite_cursor_origin_web_url(url: Url) -> Url {
     if owner.is_empty() || owner == "settings" {
         return url;
     }
-    Url::parse(&format!("https://{CURSOR_ORIGIN_GIT_HOST}/{rest}")).unwrap_or(url)
+    Url::parse(&format!("https://{CURSOR_ORIGIN_GIT_HOST}/git/{rest}")).unwrap_or(url)
 }
 
 /// Path segments of a Cursor Origin Git URL without the legacy `/git/` prefix, which the API's
@@ -122,10 +123,13 @@ fn cursor_origin_segments<'a, 's>(host: &str, segments: &'s [&'a str]) -> Result
             "not a Cursor Origin page: '{host}' URLs must start with /codebase/<owner>"
         )));
     }
-    Ok(match segments {
-        ["git", rest @ ..] if !rest.is_empty() => rest,
-        _ => segments,
-    })
+    match segments {
+        ["git"] => Err(Error::InvalidUrl(format!(
+            "'https://{CURSOR_ORIGIN_GIT_HOST}/git' names no owner"
+        ))),
+        ["git", rest @ ..] => Ok(rest),
+        _ => Ok(segments),
+    }
 }
 
 fn cursor_origin_web_base(is_default_host: bool, fallback: String) -> String {
@@ -537,6 +541,18 @@ mod tests {
             assert_eq!(owner.name, "acme");
             assert_eq!(owner.web_base_url, "https://cursor.com/codebase");
         }
+
+        // Web paths have no `/git/` prefix: there, `git` is an owner like any other.
+        for url in [
+            "https://cursor.com/codebase/git/rocket",
+            "https://cursor.com/codebase/git/rocket/pull/17",
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap();
+            assert_eq!((r.owner.as_str(), r.name.as_str()), ("git", "rocket"));
+            assert_eq!(parse_owner_url(url, &opts).unwrap().name, "git");
+        }
+        assert!(parse_owner_url("https://origin.cursor.com/git", &opts).is_err());
+        assert!(parse_repo_url("https://cursor.com/codebase/git", &opts).is_err());
 
         // A custom API base is not the default host, so no environment token goes there.
         let custom = ClientOptions::default().with_base_url("http://127.0.0.1:9999");

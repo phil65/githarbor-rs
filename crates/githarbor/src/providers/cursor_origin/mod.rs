@@ -363,10 +363,11 @@ impl CursorOriginRepository {
     }
 
     async fn comment_reactions(&self, comment_id: &str) -> Result<Vec<OriginReaction>> {
-        let raw: OriginComment = self
+        let result: Result<OriginComment> = self
             .http
             .get_json(&self.comment_path(comment_id), &[])
-            .await?;
+            .await;
+        let raw = self.explain_mirror(result, MIRROR_PULLS).await?;
         Ok(raw.reactions.unwrap_or_default())
     }
 
@@ -672,13 +673,27 @@ impl ForgeRepository for CursorOriginRepository {
                 *rev = self.resolve_commit(rev).await?;
             }
         }
-        let path = self.repo_path(&format!(
-            "/compare/{}",
-            encode_segment(&format!("{}...{}", revs[0], revs[1]))
-        ));
-        let summary: OriginComparison = self.http.get_json(&path, &[]).await?;
+        let compare_path = |base: &str, head: &str| {
+            let range = encode_segment(&format!("{base}...{head}"));
+            self.repo_path(&format!("/compare/{range}"))
+        };
+        let summary: OriginComparison = self
+            .http
+            .get_json(&compare_path(&revs[0], &revs[1]), &[])
+            .await?;
+        // Pin the files to the commits just compared: Origin re-resolves names on every page and
+        // rejects the page token once a branch has moved.
+        let pinned = |commit: &Option<OriginSha>, rev: &str| {
+            commit
+                .as_ref()
+                .map_or_else(|| rev.to_string(), |c| c.sha.clone())
+        };
+        let files_path = compare_path(
+            &pinned(&summary.base_commit, &revs[0]),
+            &pinned(&summary.head_commit, &revs[1]),
+        );
         let files: Vec<DiffFile> = self
-            .list_files(&format!("{path}/files"))
+            .list_files(&format!("{files_path}/files"))
             .await?
             .into_iter()
             .map(OriginFile::into_model)
@@ -686,8 +701,8 @@ impl ForgeRepository for CursorOriginRepository {
         Ok(CompareResult {
             base: base.to_string(),
             head: head.to_string(),
-            ahead_by: summary.ahead_by,
-            behind_by: summary.behind_by,
+            ahead_by: summary.ahead_by(),
+            behind_by: summary.behind_by(),
             commits: Vec::new(),
             total_additions: files.iter().map(|f| f.additions).sum(),
             total_deletions: files.iter().map(|f| f.deletions).sum(),
@@ -1200,15 +1215,17 @@ impl ForgeRepository for CursorOriginRepository {
         comment_id: &str,
         body: &str,
     ) -> Result<Comment> {
-        let raw: OriginComment = self
+        let result: Result<OriginComment> = self
             .http
             .patch_json(&self.comment_path(comment_id), &json!({ "body": body }))
-            .await?;
+            .await;
+        let raw = self.explain_mirror(result, MIRROR_PULLS).await?;
         Ok(raw.into_model(Some(self.pull_url(number)), None))
     }
 
     async fn delete_pr_comment(&self, _number: u64, comment_id: &str) -> Result<()> {
-        self.http.delete(&self.comment_path(comment_id)).await
+        let result = self.http.delete(&self.comment_path(comment_id)).await;
+        self.explain_mirror(result, MIRROR_PULLS).await
     }
 
     async fn list_comment_reactions(
@@ -1250,12 +1267,14 @@ impl ForgeRepository for CursorOriginRepository {
             None => content.as_str(),
         };
         // 204: the API does not describe the stored reaction.
-        self.http
+        let result = self
+            .http
             .post_empty(
                 &format!("{}/reactions", self.comment_path(comment_id)),
                 Some(&json!({ "emoji": emoji })),
             )
-            .await?;
+            .await;
+        self.explain_mirror(result, MIRROR_PULLS).await?;
         Ok(Reaction {
             id: None,
             content,
@@ -1375,10 +1394,11 @@ impl ForgeRepository for CursorOriginRepository {
         resolved: bool,
     ) -> Result<()> {
         let path = self.repo_path(&format!("/pulls/threads/{}", encode_segment(thread_id)));
-        let _: Value = self
+        let result: Result<Value> = self
             .http
             .patch_json(&path, &json!({ "resolved": resolved }))
-            .await?;
+            .await;
+        self.explain_mirror(result, MIRROR_PULLS).await?;
         Ok(())
     }
 
@@ -1573,9 +1593,11 @@ impl ForgeRepository for CursorOriginRepository {
     }
 
     async fn delete_label(&self, name: &str) -> Result<()> {
-        self.http
+        let result = self
+            .http
             .delete(&self.repo_path(&format!("/labels/{}", encode_segment(name))))
-            .await
+            .await;
+        self.explain_mirror(result, MIRROR_WRITES).await
     }
 
     async fn list_milestones(&self, _state: IssueStateFilter) -> Result<Vec<Milestone>> {
@@ -1705,7 +1727,11 @@ impl ForgeOwner for CursorOriginOwner {
                 },
             )
             .await
-            .map_err(|_| denied)?,
+            .map_err(|e| match e {
+                // Not an installation token either: the owner listing's answer says more.
+                Error::Auth(_) => denied,
+                other => other,
+            })?,
             other => other?,
         };
         Ok(raw

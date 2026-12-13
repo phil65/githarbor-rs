@@ -592,7 +592,7 @@ async fn commits() {
 }
 
 #[tokio::test]
-async fn compare_resolves_refs_with_slashes() {
+async fn compare_resolves_refs_with_slashes_and_pins_the_files() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(RawPath("/repos/acme/rocket/git/commits/feature%2Flogin"))
@@ -602,22 +602,69 @@ async fn compare_resolves_refs_with_slashes() {
     get(
         &server,
         &format!("{ROOT}/compare/main...{HEAD}"),
-        json!({ "status": "ahead", "aheadBy": 2, "behindBy": 0 }),
+        json!({
+            "status": "ahead", "aheadBy": 2, "behindBy": 0,
+            "baseCommit": { "sha": PARENT }, "headCommit": { "sha": HEAD }
+        }),
     )
     .await;
-    get(
-        &server,
-        &format!("{ROOT}/compare/main...{HEAD}/files"),
-        json!({ "files": [file_body()] }),
-    )
-    .await;
+    // `main` may move meanwhile: the files are read at the compared commits, on every page.
+    let files = format!("{ROOT}/compare/{PARENT}...{HEAD}/files");
+    Mock::given(method("GET"))
+        .and(path(&files))
+        .and(query_param_is_missing("pageToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [file_body()], "nextPageToken": "p2"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(&files))
+        .and(query_param("pageToken", "p2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "files": [file_body()] })))
+        .expect(1)
+        .mount(&server)
+        .await;
     let result = repo(&server)
         .compare_branches("main", "feature/login")
         .await
         .unwrap();
     assert_eq!((result.ahead_by, result.behind_by), (Some(2), Some(0)));
     assert_eq!(result.head, "feature/login");
-    assert_eq!((result.total_additions, result.total_deletions), (6, 3));
+    assert_eq!((result.total_additions, result.total_deletions), (12, 6));
+}
+
+#[tokio::test]
+async fn compare_counts_left_out_as_zero() {
+    for (body, expected) in [
+        (
+            json!({ "status": "ahead", "aheadBy": 2 }),
+            (Some(2), Some(0)),
+        ),
+        (
+            json!({ "status": "behind", "behindBy": 3 }),
+            (Some(0), Some(3)),
+        ),
+        (json!({ "status": "identical" }), (Some(0), Some(0))),
+        // Not a zero: the two disagree, or nothing is known.
+        (
+            json!({ "status": "diverged", "aheadBy": 2 }),
+            (Some(2), None),
+        ),
+        (json!({ "behindBy": 1 }), (None, Some(1))),
+    ] {
+        let server = MockServer::start().await;
+        get(&server, &format!("{ROOT}/compare/main...dev"), body).await;
+        get(
+            &server,
+            &format!("{ROOT}/compare/main...dev/files"),
+            json!({}),
+        )
+        .await;
+        let result = repo(&server).compare_branches("main", "dev").await.unwrap();
+        assert_eq!((result.ahead_by, result.behind_by), expected);
+    }
 }
 
 #[tokio::test]
@@ -1053,8 +1100,16 @@ async fn mirrors_say_where_pull_requests_and_checks_are() {
         .respond_with(rpc_error(403, 7, "permission denied"))
         .mount(&server)
         .await;
-    Mock::given(method("POST"))
-        .respond_with(rpc_error(400, 9, "repository is mirrored"))
+    for verb in ["POST", "PATCH", "DELETE"] {
+        Mock::given(method(verb))
+            .respond_with(rpc_error(400, 9, "repository is mirrored"))
+            .mount(&server)
+            .await;
+    }
+    get(&server, &format!("{ROOT}/labels"), json!({})).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{ROOT}/pulls/comments/cmt_1")))
+        .respond_with(rpc_error(404, 5, "resource not found"))
         .mount(&server)
         .await;
     let repo = repo(&server);
@@ -1072,6 +1127,17 @@ async fn mirrors_say_where_pull_requests_and_checks_are() {
     );
     assert_mirror_error(repo.get_commit_status(HEAD).await);
     assert_mirror_error(repo.create_branch("x", HEAD).await);
+    assert_mirror_error(repo.update_pr_comment(17, "cmt_1", "x").await);
+    assert_mirror_error(repo.delete_pr_comment(17, "cmt_1").await);
+    assert_mirror_error(repo.list_comment_reactions(17, "cmt_1", true).await);
+    assert_mirror_error(repo.add_comment_reaction(17, "cmt_1", "heart", true).await);
+    assert_mirror_error(
+        repo.remove_comment_reaction(17, "cmt_1", "heart", true)
+            .await,
+    );
+    assert_mirror_error(repo.resolve_pr_review_thread(17, "cth_1", true).await);
+    assert_mirror_error(repo.delete_label("bug").await);
+    assert!(repo.list_labels().await.unwrap().is_empty());
     // The code of a mirror stays readable.
     assert_eq!(repo.get_info().await.unwrap().name, "rocket");
 }
@@ -1873,6 +1939,41 @@ async fn owner_lists_repositories_with_user_and_installation_tokens() {
         .unwrap();
     assert_eq!(repos.len(), 1);
     assert_eq!(repos[0].owner, "acme");
+}
+
+#[tokio::test]
+async fn owner_listing_keeps_the_fallbacks_own_errors() {
+    // (status of `/installation/repos`, whether the caller sees the first 403 instead)
+    for (status, expect_denied) in [(429, false), (400, false), (403, true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme"))
+            .respond_with(rpc_error(403, 7, "user credential required"))
+            .mount(&server)
+            .await;
+        let mut answer = rpc_error(status, 8, "from the fallback");
+        if status == 429 {
+            answer = answer.insert_header("retry-after", "60");
+        }
+        Mock::given(method("GET"))
+            .and(path("/installation/repos"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let err = owner(&server)
+            .list_repositories(&ListOwnerReposOpts::default())
+            .await
+            .unwrap_err();
+        match (status, &err) {
+            (429, Error::RateLimited { reset_at, .. }) => assert!(reset_at.is_some()),
+            (400, Error::Validation(_)) | (403, _) => {}
+            _ => panic!("{err:?}"),
+        }
+        assert_eq!(
+            err.to_string().contains("user credential required"),
+            expect_denied
+        );
+    }
 }
 
 #[tokio::test]

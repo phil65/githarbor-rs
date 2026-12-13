@@ -437,10 +437,34 @@ impl OriginCommit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct OriginComparison {
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default, deserialize_with = "opt_u64")]
-    pub(super) ahead_by: Option<u64>,
+    ahead_by: Option<u64>,
     #[serde(default, deserialize_with = "opt_u64")]
-    pub(super) behind_by: Option<u64>,
+    behind_by: Option<u64>,
+    #[serde(default)]
+    pub(super) base_commit: Option<OriginSha>,
+    #[serde(default)]
+    pub(super) head_commit: Option<OriginSha>,
+}
+
+impl OriginComparison {
+    /// Protobuf JSON may leave out a zero count; `status` says when a missing one means zero.
+    fn count(&self, count: Option<u64>, zero_when: &str) -> Option<u64> {
+        count.or_else(|| {
+            let status = self.status.as_deref()?;
+            (status == "identical" || status == zero_when).then_some(0)
+        })
+    }
+
+    pub(super) fn ahead_by(&self) -> Option<u64> {
+        self.count(self.ahead_by, "behind")
+    }
+
+    pub(super) fn behind_by(&self) -> Option<u64> {
+        self.count(self.behind_by, "ahead")
+    }
 }
 
 /// Changed file of a commit, comparison or pull request (`CommitFile` / `PullRequestFile`).
