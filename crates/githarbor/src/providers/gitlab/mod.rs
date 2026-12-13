@@ -791,9 +791,17 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
-        let path = self.project_path(&format!("/merge_requests/{number}"));
-        let raw: GlMergeRequest = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        Ok(self.raw_merge_request(number).await?.into_model())
+    }
+
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        Ok(self.raw_merge_request(number).await?.sha)
+    }
+
+    async fn get_pr_with_diff_head(&self, number: u64) -> Result<(PullRequest, Option<String>)> {
+        let raw = self.raw_merge_request(number).await?;
+        let head = raw.diff_head().map(str::to_string);
+        Ok((raw.into_model(), head))
     }
 
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>> {

@@ -92,7 +92,7 @@ pub(crate) async fn render_prompt(
                 .pr_context(number, &PrContextOpts::default())
                 .await
                 .map_err(map_err)?;
-            mcp.seen_heads.saw_pull(&repo, &ctx.pr);
+            mcp.seen_heads.saw(&repo, number, ctx.diff_head_sha.clone());
             let json = to_json_text(&ctx)?;
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,
@@ -135,7 +135,7 @@ pub(crate) async fn render_prompt(
                 .pr_context(number, &PrContextOpts::default())
                 .await
                 .map_err(map_err)?;
-            mcp.seen_heads.saw_pull(&repo, &ctx.pr);
+            mcp.seen_heads.saw(&repo, number, ctx.diff_head_sha.clone());
             let json = to_json_text(&ctx)?;
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,

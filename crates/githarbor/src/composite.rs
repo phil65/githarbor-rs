@@ -63,6 +63,9 @@ pub struct PrContext {
     pub diff: Option<String>,
     pub diff_truncated: bool,
     pub diff_total_bytes: usize,
+    /// Head commit that `files` and `diff` are of, to merge or approve exactly that. `None` when it
+    /// is not known, or when the files or the requested diff could not be read.
+    pub diff_head_sha: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -320,7 +323,7 @@ impl Repository {
     /// Optional sub-queries that are unsupported by the forge or fail transiently degrade into
     /// entries in [`PrContext::warnings`] instead of aborting the call.
     pub async fn pr_context(&self, number: u64, opts: &PrContextOpts) -> Result<PrContext> {
-        let pr = self.get_pull_request(number).await?;
+        let (pr, diff_head_sha) = self.get_pr_with_diff_head(number).await?;
         // A fork's branch name means nothing in this repository (or names another branch of it), so
         // the head commit identifies the checks; the name is only a fallback for our own branches.
         let status_ref = match pr.head_sha.as_deref().filter(|sha| !sha.is_empty()) {
@@ -347,6 +350,7 @@ impl Repository {
 
         let (status_res, files_res, threads_res, diff_res) =
             tokio::join!(status_fut, files_fut, threads_fut, diff_fut);
+        let diff_head_sha = diff_head_sha.filter(|_| files_res.is_ok() && diff_res.is_ok());
 
         let mut warnings = Vec::new();
 
@@ -401,6 +405,7 @@ impl Repository {
             diff,
             diff_truncated,
             diff_total_bytes,
+            diff_head_sha,
             warnings,
         })
     }

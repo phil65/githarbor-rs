@@ -23,7 +23,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names the line comments that are already there or stay as drafts, and says what is not known, so that
   nobody posts them twice.
 - `Repository::get_pr_head_sha` (tip of the branch), `Repository::get_pr_diff_head_sha` (head of the
-  files and the diff) and `Repository::web_base_url`; `SubmitReview::new`.
+  files and the diff, `None` when not known), `PrContext::diff_head_sha` and `Repository::web_base_url`;
+  `SubmitReview::new`.
 
 ### Changed
 - **MCP: `merge_pull_request` and approvals through `submit_pr_review` need a head commit that was
@@ -31,14 +32,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   approve another one, or one it never showed. `expected_head_sha` names a head explicitly,
   `check_head: false` switches the check off. Reviews with line comments are checked the same way, others
   with `check_head: true`.
-- `PullRequest::head_sha` of an open pull request is the head that its files and diff show. That takes one
-  more request on Gitea and Forgejo (`get_pull_request`, `current_pr`).
+- `get_pull_request` reports as `head_sha` the head that the files and the diff show, as far as the forge
+  tells it, else the tip of the branch as before. That takes one more request on Gitea and Forgejo.
 - `Repository::add_pr_review_comment` refuses an empty path or text and the line 0 itself.
 
 ### Fixed
 - **The diff of another head right after a push**: Azure DevOps reported the new head with the diff of the
-  previous one and now diffs the head it reports; Gitea and Forgejo did the same and now report the head of
-  the diff; TanStack Source refuses a diff that is not of the current head.
+  previous one and now diffs the head it reports; GitLab, Gitea and Forgejo could do the same and now report
+  the head of the diff; TanStack Source refuses a diff that is not of the current head.
 - **GitLab: `add_pr_review_comment` on an unchanged line was refused**, because GitLab wants its number
   in both files. It now comes from the diff, like the old path of a renamed file.
 

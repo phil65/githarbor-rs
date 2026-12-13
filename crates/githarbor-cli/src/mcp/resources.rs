@@ -116,7 +116,7 @@ pub(crate) async fn read_uri(
             .pr_context(number, &PrContextOpts::default())
             .await
             .map_err(map_resource_err)?;
-        mcp.seen_heads.saw_pull(&repo, &ctx.pr);
+        mcp.seen_heads.saw(&repo, number, ctx.diff_head_sha.clone());
         return Ok(json_resource(uri, to_json_text(&ctx)?));
     }
 

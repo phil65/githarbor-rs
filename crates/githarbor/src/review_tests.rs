@@ -330,17 +330,51 @@ async fn gitea_names_the_pending_comments_that_a_failure_leaves() {
         (vec![], ids(&["53", "54"]), 0, NO, NO, Some("5".into()))
     );
 
-    // Only the user's own: nothing of this review is there.
+    // Only the user's own: nothing of this review is there, unless it was published. There is an
+    // approval without a text, and whose it is cannot be told.
     let own = json!(kept.as_array().unwrap()[..3]);
+    let refusal = (422, json!({ "message": "no such line" }));
     for kept in [own, json!([])] {
-        let fake = gitea(FORGEJO, failure.clone(), kept).await;
+        let fake = gitea(FORGEJO, failure.clone(), kept.clone()).await;
         let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-        assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+        assert_eq!(parts(&error), (vec![], vec![], 3, NO, None, None));
+        for other in [
+            review(ReviewEvent::RequestChanges, ""),
+            review(ReviewEvent::Approve, "LGTM"),
+        ] {
+            let error = fake.repo.submit_pr_review(7, &other).await.unwrap_err();
+            assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+        }
+        let fake = gitea(FORGEJO, refusal.clone(), kept).await;
+        let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+        assert!(matches!(error, Error::Validation(_)), "{error:?}");
     }
 
     // It cannot be read what is left.
-    let fake = gitea(FORGEJO, failure, json!("not a list")).await;
-    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    let blind = json!("not a list");
+    let fake = gitea(FORGEJO, failure, blind.clone()).await;
+    let with_text = review(ReviewEvent::RequestChanges, "text");
+    let error = fake.repo.submit_pr_review(7, &with_text).await.unwrap_err();
+    assert_eq!(parts(&error), (vec![], vec![], 3, None, None, None));
+    // Also a review without line comments.
+    let alone = SubmitReview::new(ReviewEvent::Approve, "LGTM");
+    let error = fake.repo.submit_pr_review(7, &alone).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::PartialReview {
+                total: 0,
+                unknown: 0,
+                summary: None,
+                verdict: None,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // A refusal publishes nothing, but may leave the comments that it had saved.
+    let fake = gitea(FORGEJO, refusal, blind).await;
+    let error = fake.repo.submit_pr_review(7, &with_text).await.unwrap_err();
     assert_eq!(parts(&error), (vec![], vec![], 3, NO, NO, None));
 }
 
@@ -363,6 +397,8 @@ struct GitLab {
     delete_elsewhere: bool,
     /// Publishing fails after this many drafts.
     fail_publish: Option<usize>,
+    /// With a clear refusal.
+    refuse_publish: bool,
     /// And it goes on after that: the drafts are published right after they were listed.
     publish_late: bool,
     fail_delete: bool,
@@ -385,6 +421,7 @@ impl Default for GitLab {
             lose_answer: false,
             delete_elsewhere: false,
             fail_publish: None,
+            refuse_publish: false,
             publish_late: false,
             fail_delete: false,
             fail_list: false,
@@ -465,12 +502,20 @@ impl GitLab {
                     let keep = self.keep;
                     self.drafts
                         .retain(|(id, _)| keep == Some(*id) || !ids.contains(&json!(id)));
+                    if self.refuse_publish {
+                        return Some((403, json!({ "message": "403 Forbidden" })));
+                    }
                     if self.fail_publish.is_some() {
                         return refused();
                     }
                     Some((204, Value::Null))
                 }
-                ("DELETE", _) if self.fail_delete => refused(),
+                ("DELETE", _) if self.fail_delete => {
+                    if tried && self.publish_late {
+                        self.drafts.clear();
+                    }
+                    refused()
+                }
                 ("DELETE", _) if tried && self.publish_late => None,
                 ("DELETE", route) => {
                     let id: u64 = route.rsplit('/').next()?.parse().ok()?;
@@ -632,9 +677,9 @@ async fn gitlab_says_what_a_failed_publish_has_done() {
     let approval = review(ReviewEvent::Approve, "text");
     let changes = review(ReviewEvent::RequestChanges, "text");
     for (req, done, expected) in [
-        // Approved, but without the comments.
-        (&approval, 0, (vec![], vec![], 0, NO, YES, None)),
-        // The text and the state come after the comments: they may be there.
+        // Approved, but without the comments. What else it did is not known.
+        (&approval, 0, (vec![], vec![], 0, None, YES, None)),
+        (&changes, 0, (vec![], vec![], 0, None, None, None)),
         (
             &approval,
             2,
@@ -650,9 +695,38 @@ async fn gitlab_says_what_a_failed_publish_has_done() {
         let error = fake.repo.submit_pr_review(7, req).await.unwrap_err();
         assert_eq!(parts(&error), expected);
     }
+    // Every comment was deleted again, and there was nothing else. Or it was refused clearly.
+    let plain = review(ReviewEvent::Comment, "");
     let fake = failing(0).start().await;
-    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    let error = fake.repo.submit_pr_review(7, &plain).await.unwrap_err();
     assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+    let refused = GitLab {
+        refuse_publish: true,
+        ..failing(0)
+    };
+    let fake = refused.clone().start().await;
+    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    assert!(matches!(error, Error::Auth(_)), "{error:?}");
+    let halfway = GitLab {
+        fail_publish: Some(1),
+        ..refused
+    };
+    let fake = halfway.start().await;
+    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    assert_eq!(parts(&error), (ids(&["11"]), vec![], 0, None, None, None));
+
+    // Deleting them fails as well: they are drafts only as long as they can be seen.
+    for (publish_late, drafts, unknown) in [(false, ids(&["11", "12", "13"]), 0), (true, vec![], 3)]
+    {
+        let stuck = GitLab {
+            publish_late,
+            fail_delete: true,
+            ..failing(0)
+        };
+        let fake = stuck.start().await;
+        let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+        assert_eq!(parts(&error), (vec![], drafts, unknown, None, None, None));
+    }
 
     let late = GitLab {
         publish_late: true,
@@ -867,8 +941,8 @@ struct GitCafe {
     discard_elsewhere: bool,
     /// Submitting fails, after it was done (`true`) or not.
     fail_submit: Option<bool>,
-    /// And the second time too.
-    fail_replay: bool,
+    /// And the second time too, with this status.
+    fail_replay: Option<u16>,
     fail_discard: bool,
 }
 
@@ -948,8 +1022,11 @@ impl GitCafe {
                         receipt = Some(body["requestId"].clone());
                         draft = None;
                     }
-                    if self.fail_submit.is_some() && (sends == 1 || self.fail_replay) {
+                    if self.fail_submit.is_some() && sends == 1 {
                         return boom();
+                    }
+                    if let Some(status) = self.fail_replay {
+                        return refuse(status, "no");
                     }
                     Some((201, json!({ "id": "review_1" })))
                 }
@@ -1036,7 +1113,8 @@ async fn gitcafe_discards_its_own_draft_only() {
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
     assert_eq!(
         parts(&error),
-        (vec![], ids(&["c2"]), 0, NO, NO, Some("d1".into()))
+        // The second comment had no answer, so it may be in the draft too.
+        (vec![], ids(&["c2"]), 1, NO, NO, Some("d1".into()))
     );
     // Also without a comment in it, as it blocks the next review.
     let empty = GitCafe {
@@ -1047,7 +1125,7 @@ async fn gitcafe_discards_its_own_draft_only() {
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
     assert_eq!(
         parts(&error),
-        (vec![], vec![], 0, NO, NO, Some("d1".into()))
+        (vec![], vec![], 1, NO, NO, Some("d1".into()))
     );
 
     // A comment without an answer made a newer version, which is discarded as well.
@@ -1120,20 +1198,35 @@ async fn gitcafe_finds_out_whether_a_review_was_submitted() {
         assert_eq!(writes[4], writes[5]);
         assert_eq!(writes.len(), 6);
     }
-    // No answer at all. Without its draft, it may be there.
-    let silent = |done| GitCafe {
-        fail_submit: Some(done),
-        fail_replay: true,
-        ..Default::default()
-    };
-    let fake = silent(true).start().await;
-    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert_eq!(parts(&error), (vec![], vec![], 3, None, None, None));
-    // With it, it is not, and the draft is discarded.
-    let fake = silent(false).start().await;
-    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(!matches!(error, Error::PartialReview { .. }), "{error:?}");
-    assert_eq!(fake.steps().await.last().unwrap(), "DELETE /review-draft/");
+    // No answer at all, or a refusal of the second request, which says nothing about the first one.
+    for status in [503, 429, 401, 409, 404] {
+        let silent = |done| GitCafe {
+            fail_submit: Some(done),
+            fail_replay: Some(status),
+            ..Default::default()
+        };
+        // Without its draft, it may be there.
+        let fake = silent(true).start().await;
+        let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+        assert_eq!(parts(&error), (vec![], vec![], 3, None, None, None));
+        // With it, it is not, and the draft is discarded.
+        let fake = silent(false).start().await;
+        let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+        assert!(!matches!(error, Error::PartialReview { .. }), "{error:?}");
+        assert_eq!(fake.steps().await.last().unwrap(), "DELETE /review-draft/");
+        // The draft cannot be discarded. There was neither a text nor a verdict to lose.
+        let stuck = GitCafe {
+            fail_discard: true,
+            ..silent(false)
+        };
+        let fake = stuck.start().await;
+        let plain = review(ReviewEvent::Comment, "");
+        let error = fake.repo.submit_pr_review(7, &plain).await.unwrap_err();
+        assert_eq!(
+            parts(&error),
+            (vec![], vec![], 3, NO, NO, Some("d1".into()))
+        );
+    }
 }
 
 /// The draft route wants a text, and takes null for none.
@@ -1306,6 +1399,10 @@ async fn azure(trouble: Trouble) -> Fake {
                     200,
                     json!({ "authenticatedUser": { "id": "me", "providerDisplayName": "Me" } }),
                 ));
+            }
+            if path == "/acme/web/_apis/git/repositories/app/refs" {
+                let tip = json!({ "name": "refs/heads/feat", "objectId": head });
+                return Some((200, json!({ "value": [tip] })));
             }
             let refused = || Some((403, json!({ "message": "no" })));
             match (verb, path.strip_prefix(AZURE)?) {

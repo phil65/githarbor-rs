@@ -1103,6 +1103,8 @@ pub struct JsPrContext {
     pub diff: Option<String>,
     pub diff_truncated: bool,
     pub diff_total_bytes: f64,
+    /// Head commit that `files` and `diff` are of, when that is known and both could be read.
+    pub diff_head_sha: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1116,6 +1118,7 @@ impl From<PrContext> for JsPrContext {
             diff: c.diff,
             diff_truncated: c.diff_truncated,
             diff_total_bytes: c.diff_total_bytes as f64,
+            diff_head_sha: c.diff_head_sha,
             warnings: c.warnings,
         }
     }

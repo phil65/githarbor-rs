@@ -23,7 +23,7 @@ use crate::model::{
     StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
     Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
-use crate::review::Written;
+use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -119,6 +119,15 @@ fn line_comment(comment: &ReviewLineComment) -> serde_json::Value {
     body
 }
 
+/// What the API calls a verdict, also as the state of the published review.
+fn event_name(event: ReviewEvent) -> &'static str {
+    match event {
+        ReviewEvent::Approve => "APPROVED",
+        ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+        ReviewEvent::Comment => "COMMENT",
+    }
+}
+
 /// Whether a server of this version has comments on several lines: Forgejo since 16.0. Its versions
 /// look like `16.0.1+gitea-1.22.0`; Gitea would ignore the field and comment on the first line.
 fn has_line_ranges(version: &str) -> bool {
@@ -154,8 +163,14 @@ impl GiteaRepository {
         self.http.get_json(&path, &[]).await
     }
 
-    /// The commit that the diff of a pull request ends at.
-    async fn pull_ref(&self, number: u64) -> Result<Option<String>> {
+    /// The commit that the diff of a pull request ends at. The server takes `head.sha` from the
+    /// branch, but the diff and the files from `refs/pull/{n}/head`, which it moves in the background
+    /// after a push (`GetBranchCommit` in `services/convert/pull.go`, `DownloadDiffOrPatch` in
+    /// `services/pull/patch.go`).
+    ///
+    /// `None` also when the ref cannot be read: that takes the right to read the code, which a token
+    /// for pull requests may not have.
+    async fn pull_ref(&self, number: u64) -> Option<String> {
         #[derive(Deserialize)]
         struct Ref {
             #[serde(rename = "ref")]
@@ -177,31 +192,25 @@ impl GiteaRepository {
         let refs = match self.http.get_json(&path, &[]).await {
             Ok(Refs::All(refs)) => refs,
             Ok(Refs::One(one)) => vec![one],
-            Err(Error::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
+            Err(_) => return None,
         };
         let name = format!("refs/pull/{number}/head");
-        Ok(refs
-            .into_iter()
+        refs.into_iter()
             .find(|r| r.name == name)
-            .map(|r| r.object.sha))
+            .map(|r| r.object.sha)
     }
 
     /// The forge saves the comments of a review one by one as pending ones and then publishes them
-    /// together. After a failure, say which of `comments` it has kept.
+    /// together with the text and the verdict. After a failure, say what is there.
     ///
-    /// A pending comment with the same place and text counts as one of them, whichever call made
-    /// it: sending it again would double it.
-    async fn explain_pending(
-        &self,
-        number: u64,
-        comments: &[ReviewLineComment],
-        error: Error,
-    ) -> Error {
+    /// A pending comment with the same place and text counts as one of the request, whichever call
+    /// made it: sending it again would double it.
+    async fn explain_failure(&self, number: u64, req: &SubmitReview, error: Error) -> Error {
         #[derive(Deserialize)]
         struct Review {
             id: u64,
             state: Option<String>,
+            body: Option<String>,
         }
         #[derive(Deserialize)]
         struct Pending {
@@ -214,29 +223,37 @@ impl GiteaRepository {
             original_position: Option<u64>,
             extra_lines_count: Option<u64>,
         }
+        let comments = &req.comments;
+        let lost = is_ambiguous(&error);
         // Refused before the first comment.
-        if comments.is_empty() || matches!(error, Error::Auth(_) | Error::RateLimited { .. }) {
+        if !lost
+            && (comments.is_empty() || matches!(error, Error::Auth(_) | Error::RateLimited { .. }))
+        {
             return error;
         }
         let mut written = Written::of(comments);
+        let all_unknown = |written: &mut Written| {
+            written.unknown = comments.len();
+            if lost {
+                written.unanswered(!req.body.trim().is_empty(), req.event);
+            }
+        };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        let pending = async {
-            // A pending one is only listed for its author.
+        let found = async {
             let reviews: Vec<Review> = self.http.paginate_link(&path, &[], None).await?;
-            let review = reviews
-                .into_iter()
-                .rfind(|r| r.state.as_deref() == Some("PENDING"));
-            let Some(review) = review else {
-                return Ok(None);
+            // A pending one is only listed for its author.
+            let is_pending = |r: &&Review| r.state.as_deref() == Some("PENDING");
+            let Some(id) = reviews.iter().rfind(is_pending).map(|r| r.id) else {
+                return Ok((reviews, None));
             };
-            let path = format!("{path}/{}/comments", review.id);
+            let path = format!("{path}/{id}/comments");
             let found: Vec<Pending> = self.http.get_json(&path, &[]).await?;
-            Ok::<_, Error>(Some((review.id, found)))
+            Ok::<_, Error>((reviews, Some((id, found))))
         }
         .await;
-        match pending {
-            Ok(None) => {}
-            Ok(Some((review, mut found))) => {
+        match found {
+            Ok((reviews, pending)) => {
+                let (id, mut found) = pending.unwrap_or_default();
                 for comment in comments {
                     let first = comment.range_start().unwrap_or(comment.line);
                     let (new, old) = if comment.is_old_side() {
@@ -256,11 +273,18 @@ impl GiteaRepository {
                     }
                 }
                 if !written.drafts.is_empty() {
-                    written.draft_review = Some(review.to_string());
+                    written.draft_review = Some(id.to_string());
+                } else if lost
+                    // This one, or an earlier one that says the same.
+                    && reviews.iter().any(|r| {
+                        r.state.as_deref() == Some(event_name(req.event))
+                            && r.body.as_deref().unwrap_or_default().trim() == req.body.trim()
+                    })
+                {
+                    all_unknown(&mut written);
                 }
             }
-            // It may have kept all of them.
-            Err(_) => written.unknown = comments.len(),
+            Err(_) => all_unknown(&mut written),
         }
         written.fail(error)
     }
@@ -910,9 +934,7 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
-        let mut pull = self.raw_pull(number).await?.into_model();
-        self.settle_head(&mut pull).await?;
-        Ok(pull)
+        Ok(self.get_pr_with_diff_head(number).await?.0)
     }
 
     async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
@@ -920,17 +942,19 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
-        self.pull_ref(number).await
+        Ok(self.pull_ref(number).await)
     }
 
-    /// The server takes `head.sha` from the branch, but the diff and the files from
-    /// `refs/pull/{n}/head`, which it moves in the background after a push (`GetBranchCommit` in
-    /// `services/convert/pull.go`, `DownloadDiffOrPatch` in `services/pull/patch.go`).
-    async fn settle_head(&self, pull: &mut PullRequest) -> Result<()> {
-        if pull.state == PullRequestState::Open && pull.head_sha.is_some() {
-            pull.head_sha = self.pull_ref(pull.number).await?;
+    async fn get_pr_with_diff_head(&self, number: u64) -> Result<(PullRequest, Option<String>)> {
+        let mut pull = self.raw_pull(number).await?.into_model();
+        // Nothing moves any more once it is closed.
+        if pull.state != PullRequestState::Open {
+            let head = pull.head_sha.clone();
+            return Ok((pull, head));
         }
-        Ok(())
+        let head = self.pull_ref(number).await;
+        pull.head_sha = head.clone().or(pull.head_sha);
+        Ok((pull, head))
     }
 
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>> {
@@ -1100,11 +1124,6 @@ impl ForgeRepository for GiteaRepository {
             submitted_at: Option<DateTime<Utc>>,
             html_url: Option<String>,
         }
-        let event = match req.event {
-            ReviewEvent::Approve => "APPROVED",
-            ReviewEvent::RequestChanges => "REQUEST_CHANGES",
-            ReviewEvent::Comment => "COMMENT",
-        };
         self.check_ranges(&req.comments).await?;
         let commit_id = match req.expected_head_sha {
             // The lines count in one commit, so name it.
@@ -1120,7 +1139,7 @@ impl ForgeRepository for GiteaRepository {
             .post_json(
                 &path,
                 &Body {
-                    event,
+                    event: event_name(req.event),
                     body: &req.body,
                     commit_id: commit_id.as_deref(),
                     comments: req.comments.iter().map(line_comment).collect(),
@@ -1133,7 +1152,7 @@ impl ForgeRepository for GiteaRepository {
         let sent = explain_refusal(sent, pinned, None, self.get_pr_head_sha(number)).await;
         let resp = match sent {
             Ok(resp) => resp,
-            Err(e) => return Err(self.explain_pending(number, &req.comments, e).await),
+            Err(e) => return Err(self.explain_failure(number, req, e).await),
         };
         Ok(Comment {
             id: resp.id.to_string(),

@@ -395,15 +395,11 @@ impl Workspace {
         // those is ours only if its head is checked out here, which then also beats our own branch.
         let head_sha = self.head_sha()?;
         let checked_out = |pr: &PullRequest| pr.head_sha.is_some() && pr.head_sha == head_sha;
-        let mut found = prs
+        Ok(prs
             .into_iter()
             .filter(|pr| pr.source_branch == branch)
             .filter(|pr| pr.from_fork != Some(true) || checked_out(pr))
-            .min_by_key(|pr| (!checked_out(pr), pr.from_fork == Some(true)));
-        if let Some(ref mut pr) = found {
-            self.remote.settle_head(pr).await?;
-        }
-        Ok(found)
+            .min_by_key(|pr| (!checked_out(pr), pr.from_fork == Some(true))))
     }
 
     /// Fetch the remote CI / commit status checks for the local `HEAD` commit.

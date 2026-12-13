@@ -437,7 +437,13 @@ pub(super) struct GlMergeRequest {
 }
 
 impl GlMergeRequest {
+    /// Head commit of the diff, which may be older than `sha` right after a push.
+    pub(super) fn diff_head(&self) -> Option<&str> {
+        self.diff_refs.as_ref()?.head_sha.as_deref()
+    }
+
     pub(super) fn into_model(self) -> PullRequest {
+        let diff_head = self.diff_head().map(str::to_string);
         let state = match self.state.to_ascii_lowercase().as_str() {
             "merged" => PullRequestState::Merged,
             "closed" => PullRequestState::Closed,
@@ -456,7 +462,7 @@ impl GlMergeRequest {
             draft: self.draft.or(self.work_in_progress).unwrap_or(false),
             source_branch: self.source_branch,
             target_branch: self.target_branch,
-            head_sha: self.sha,
+            head_sha: diff_head.or(self.sha),
             // GitLab names the source project by id only.
             head_repo: None,
             from_fork: self

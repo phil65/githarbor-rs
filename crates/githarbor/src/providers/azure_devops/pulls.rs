@@ -16,13 +16,12 @@ use crate::model::{
     ReviewLineComment, ReviewThread, StatusCheck, SubmitReview,
 };
 use crate::review::Written;
-use crate::traits::ForgeRepository;
 
 /// Lists cut descriptions at this many UTF-16 units; only a single pull request has all of it.
 const LIST_DESCRIPTION_LIMIT: usize = 400;
 
 /// Code of "the source branch has been modified since the last merge attempt" (HTTP 409).
-pub(super) const SOURCE_MODIFIED: &str = "TF401192";
+const SOURCE_MODIFIED: &str = "TF401192";
 
 /// Artifact-scoped policy evaluations are still a preview resource in 7.1.
 const POLICY_EVALUATIONS_VERSION: &str = "7.1-preview.1";
@@ -121,10 +120,41 @@ impl AzureDevOpsRepository {
 
     /// The head commit, also while `lastMergeSourceCommit` is still the previous one.
     pub(super) async fn current_head(&self, raw: &AzPullRequest) -> Result<Option<String>> {
-        let known = || raw.head_sha().map(str::to_string);
         if !raw.head_is_stale() {
-            return Ok(known());
+            return Ok(raw.head_sha().map(str::to_string));
         }
+        self.pushed_head(raw).await
+    }
+
+    /// The tip of the source branch, also before Azure DevOps has noticed a push to it: the pull
+    /// request itself then still looks settled. The branch of a fork is another repository's, so its
+    /// last known push has to do.
+    pub(super) async fn source_tip(&self, raw: &AzPullRequest) -> Result<Option<String>> {
+        if raw.state() != PullRequestState::Open {
+            return Ok(raw.head_sha().map(str::to_string));
+        }
+        if raw.fork_source.is_none() {
+            let name = &raw.source_ref_name;
+            let filter = name.trim_start_matches("refs/").to_string();
+            // Every ref that starts like it.
+            let refs = paginate_token(
+                &self.http,
+                &self.git("/refs"),
+                &[("filter", filter)],
+                Some(1),
+                |r: &AzRef| r.name == *name,
+            )
+            .await?;
+            if let Some(found) = refs.into_iter().next() {
+                return Ok(Some(found.object_id));
+            }
+        }
+        self.pushed_head(raw).await
+    }
+
+    /// The head of the last push that Azure DevOps has recorded for the pull request.
+    async fn pushed_head(&self, raw: &AzPullRequest) -> Result<Option<String>> {
+        let known = || raw.head_sha().map(str::to_string);
         match self.raw_iterations(raw.pull_request_id).await {
             Ok(iterations) => Ok(iterations
                 .into_iter()
@@ -136,6 +166,32 @@ impl AzureDevOpsRepository {
             Err(Error::Auth(_)) => Ok(known()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Why a completion pinned to `pinned` was refused.
+    pub(super) async fn explain_completion<T>(
+        &self,
+        result: Result<T>,
+        pinned: Option<&str>,
+        number: u64,
+    ) -> Result<T> {
+        let (Err(Error::Validation(text)), Some(expected)) = (&result, pinned) else {
+            return result;
+        };
+        let head = match self.raw_pull(number).await {
+            Ok(raw) => self.source_tip(&raw).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let same = head
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected));
+        if same && text.contains(SOURCE_MODIFIED) {
+            return Err(Error::Validation(format!(
+                "Azure DevOps has not processed the last push to pull request #{number} yet; try \
+                 again in a moment ({text})"
+            )));
+        }
+        explain_refusal(result, pinned, Some(SOURCE_MODIFIED), async { Ok(head) }).await
     }
 
     /// A single pull request comes without labels, and the labels endpoint needs a sign-in even in
@@ -562,8 +618,7 @@ impl AzureDevOpsRepository {
                         .or(raw.merge_status)
                         .unwrap_or_default()
                 )));
-                let head = self.get_pr_head_sha(number);
-                return explain_refusal(failed, pinned, Some(SOURCE_MODIFIED), head).await;
+                return self.explain_completion(failed, pinned, number).await;
             }
             if raw.state() == PullRequestState::Closed {
                 return Err(Error::Validation(format!(

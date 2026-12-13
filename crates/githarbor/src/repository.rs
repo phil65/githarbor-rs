@@ -308,16 +308,18 @@ impl Repository {
     }
 
     /// Commit that [`list_pr_files`](Self::list_pr_files) and [`get_pr_diff`](Self::get_pr_diff) are
-    /// of, like [`PullRequest::head_sha`]. Right after a push, Gitea and Forgejo still show the
-    /// previous head there. Read it before the diff: then a push in between makes it too old, never
-    /// too new.
+    /// of, `None` when that is not known. Right after a push, GitLab, Gitea and Forgejo may still
+    /// show the previous head there. Read it before the diff: then a push in between makes it too
+    /// old, never too new.
     pub async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
         self.inner.get_pr_diff_head_sha(number).await
     }
 
-    #[cfg(feature = "local")]
-    pub(crate) async fn settle_head(&self, pull: &mut PullRequest) -> Result<()> {
-        self.inner.settle_head(pull).await
+    pub(crate) async fn get_pr_with_diff_head(
+        &self,
+        number: u64,
+    ) -> Result<(PullRequest, Option<String>)> {
+        self.inner.get_pr_with_diff_head(number).await
     }
 
     pub async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {

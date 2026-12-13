@@ -1,7 +1,9 @@
 //! What the forges share for reviews with line comments.
 
 use crate::error::{Error, Result};
-use crate::model::{CreatePullRequestReviewComment, DiffSide, ForgeKind, ReviewLineComment};
+use crate::model::{
+    CreatePullRequestReviewComment, DiffSide, ForgeKind, ReviewEvent, ReviewLineComment,
+};
 
 impl ReviewLineComment {
     /// First line of a range, `None` for a comment on one line.
@@ -139,6 +141,12 @@ impl Written {
             draft_review: self.draft_review,
             source: Box::new(source),
         }
+    }
+
+    /// The request that publishes the text and the verdict got no clear answer.
+    pub fn unanswered(&mut self, has_text: bool, event: ReviewEvent) {
+        self.summary = (!has_text).then_some(false);
+        self.verdict = (event == ReviewEvent::Comment).then_some(false);
     }
 
     /// The request for the next line comment failed.

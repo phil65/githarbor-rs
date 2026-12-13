@@ -1923,7 +1923,8 @@ impl GitHarborMcp {
             opts.max_diff_bytes = max;
         }
         let ctx = repo.pr_context(p.number, &opts).await.map_err(map_err)?;
-        self.seen_heads.saw_pull(&repo, &ctx.pr);
+        self.seen_heads
+            .saw(&repo, p.number, ctx.diff_head_sha.clone());
         to_tool_json(&ctx)
     }
 

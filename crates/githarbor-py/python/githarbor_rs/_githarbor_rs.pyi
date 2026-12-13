@@ -701,6 +701,7 @@ class PrContext:
     diff: str | None
     diff_truncated: bool
     diff_total_bytes: int
+    diff_head_sha: str | None
     warnings: list[str]
 
 class FailedJobSummary:

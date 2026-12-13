@@ -19,6 +19,8 @@ struct Forge {
     /// Push just before the diff or the files are read.
     push_before_content: bool,
     head_unreadable: bool,
+    /// `files` or `diff`: it cannot be read.
+    missing: &'static str,
     merged: u32,
     /// Bodies of the reviews.
     reviews: Vec<Value>,
@@ -40,7 +42,10 @@ impl Forge {
             .get("accept")
             .is_some_and(|a| a.to_str().unwrap().contains("diff"));
         let route = r.url.path().to_lowercase();
+        let boom = || ResponseTemplate::new(500).set_body_json(json!({ "message": "boom" }));
         match (r.method.as_str(), route.as_str()) {
+            ("GET", "/repos/acme/app/pulls/7") if wants_diff && self.missing == "diff" => boom(),
+            ("GET", "/repos/acme/app/pulls/7/files") if self.missing == "files" => boom(),
             ("GET", "/repos/acme/app/pulls/7") if wants_diff => {
                 self.before_content();
                 ResponseTemplate::new(200).set_body_string("+code\n")
@@ -437,6 +442,66 @@ async fn resources_and_prompts_count_as_shown() {
         .await
         .unwrap();
     session.merge(json!({})).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_context_without_its_content_does_not_count() {
+    let params = |value: Value| serde_json::from_value(value).unwrap();
+    for missing in ["files", "diff"] {
+        let session = Session::start(REPO).await;
+        session.set(|f| f.missing = missing);
+        session.read_with("get_pr_context").await;
+        resources::read_uri(&session.mcp, "githarbor://pr/7")
+            .await
+            .unwrap();
+        for name in ["review-pr", "address-pr-feedback"] {
+            let prompt = json!({ "name": name, "arguments": { "number": "7" } });
+            prompts::render_prompt(&session.mcp, params(prompt))
+                .await
+                .unwrap();
+        }
+        let error = session.merge(json!({})).await.unwrap_err();
+        assert!(error.0.contains("was not shown"), "{missing}: {error}");
+        // Nobody asked for the diff.
+        let files = json!({ "number": 7, "include_diff": false });
+        session.mcp.get_pr_context(args(files)).await.unwrap();
+        assert_eq!(session.merge(json!({})).await.is_ok(), missing == "diff");
+        // The pull request itself names its head.
+        session.read_with("get_pull_request").await;
+        session.merge(json!({})).await.unwrap();
+    }
+}
+
+/// Without the right to read the code, Gitea does not say which head its diff is of.
+#[tokio::test]
+async fn content_of_an_unknown_head_does_not_count() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(|r: &Request| {
+            let ok = ResponseTemplate::new(200);
+            match (r.method.as_str(), r.url.path()) {
+                ("GET", "/repos/acme/app/pulls/7") => ok.set_body_json(pull(NEW)),
+                ("GET", "/repos/acme/app/pulls/7/files") => ok.set_body_json(json!([])),
+                ("GET", "/repos/acme/app/pulls/7.diff") => ok.set_body_string("+code\n"),
+                ("POST", "/repos/acme/app/pulls/7/merge") => ok,
+                _ => ResponseTemplate::new(403).set_body_json(json!({ "message": "no" })),
+            }
+        })
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_cli_credentials(false)
+        .with_max_retries(0);
+    let mcp = GitHarborMcp::new(Some("https://codeberg.org/acme/app".into()), opts);
+    let number = || json!({ "number": 7 });
+    mcp.get_pr_diff(args(number())).await.unwrap();
+    mcp.list_pr_files(args(number())).await.unwrap();
+    mcp.get_pr_context(args(number())).await.unwrap();
+    let error = mcp.merge_pull_request(args(number())).await.unwrap_err();
+    assert!(error.0.contains("get_pull_request"), "{error}");
+    mcp.get_pull_request(args(number())).await.unwrap();
+    mcp.merge_pull_request(args(number())).await.unwrap();
 }
 
 /// Forgejo moves the branch first and the diff a moment later. In between, an agent that reads the

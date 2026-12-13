@@ -5,6 +5,7 @@ mod types;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -52,6 +53,8 @@ const MAX_RUN_PAGES: usize = 30;
 const MAX_SEARCH_PAGES: usize = 1000;
 /// Lines of a job log per request. The forge answers 1,000 when no range is given.
 const LOG_LINES: usize = 10_000;
+/// Before the files and the diff are read again after a push.
+const DETAILS_DELAY: Duration = Duration::from_millis(500);
 /// A Git pack with no objects, which is what `git push` sends for a new ref to an existing commit:
 /// the header (`PACK`, version 2, 0 objects) and its SHA-1.
 const EMPTY_PACK: &[u8] =
@@ -701,29 +704,48 @@ impl TanStackSourceRepository {
             .await
     }
 
-    /// `files` or `diff` of a pull request, of the head that its detail reports. The answers name
-    /// their commits themselves, so those of another head are noticed.
-    async fn pull_details(&self, number: u64, kind: &str) -> Result<SrcPullDetails> {
+    async fn raw_details(&self, number: u64, kind: &str) -> Result<SrcPullDetails> {
         let path = self.repo_path(&format!("/pulls/{number}/{kind}"));
-        let mut tries = 0;
+        self.http.get_json(&path, &[]).await
+    }
+
+    /// The diff of a pull request and, on request, its files, of the head that its detail reports.
+    /// The answers name their commits themselves, so those of another head are noticed.
+    async fn pull_details(
+        &self,
+        number: u64,
+        with_files: bool,
+    ) -> Result<(SrcPullDetails, Option<SrcPullDetails>)> {
+        let mut first = true;
         loop {
-            let details: SrcPullDetails = self.http.get_json(&path, &[]).await?;
-            let Some(shown) = details.head_sha.as_deref().filter(|s| !s.is_empty()) else {
-                return Ok(details);
+            let files = async {
+                if with_files {
+                    self.raw_details(number, "files").await.map(Some)
+                } else {
+                    Ok(None)
+                }
             };
-            let pull = self.raw_pull(number).await?;
+            let diff = self.raw_details(number, "diff");
+            let (pull, diff, files) = tokio::try_join!(self.raw_pull(number), diff, files)?;
             // Nothing can be merged unseen any more once it is closed.
             let head = pull.head_sha.filter(|_| pull.state == "open");
-            let Some(head) = head.filter(|head| !head.is_empty() && head != shown) else {
-                return Ok(details);
+            let head = head.unwrap_or_default();
+            let other = [Some(&diff), files.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.head_sha.as_deref())
+                .find(|shown| !head.is_empty() && !shown.is_empty() && *shown != head);
+            let Some(shown) = other else {
+                return Ok((diff, files));
             };
-            tries += 1;
-            if tries == 2 {
+            if !first {
                 return Err(Error::Validation(format!(
-                    "TanStack Source still shows the {kind} of {shown}, but the head of pull \
-                     request #{number} is {head}; try again in a moment"
+                    "TanStack Source still shows {shown}, but the head of pull request #{number} \
+                     is {head}; try again in a moment"
                 )));
             }
+            first = false;
+            tokio::time::sleep(DETAILS_DELAY).await;
         }
     }
 
@@ -1526,10 +1548,8 @@ impl ForgeRepository for TanStackSourceRepository {
     /// The files come with no patch, so the diff is read too. A file that the forge cut off has
     /// none.
     async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
-        let (files, diff) = tokio::try_join!(
-            self.pull_details(number, "files"),
-            self.pull_details(number, "diff")
-        )?;
+        let (diff, files) = self.pull_details(number, true).await?;
+        let files = files.unwrap_or_default();
         if files.head_sha != diff.head_sha {
             return Err(Error::Validation(format!(
                 "pull request #{number} changed while its files were read; try again"
@@ -1558,7 +1578,7 @@ impl ForgeRepository for TanStackSourceRepository {
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
-        let diff = self.pull_details(number, "diff").await?;
+        let (diff, _) = self.pull_details(number, false).await?;
         if diff.truncated {
             return Err(Error::Validation(format!(
                 "the diff of pull request #{number} is over the size limits of TanStack Source \

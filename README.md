@@ -191,9 +191,15 @@ one. An agent that never looked at the pull request is refused until it reads it
 `expected_head_sha`, or passes `check_head: false`. Comments and change requests are checked when they have
 line comments, a SHA is passed, or with `check_head: true`.
 
-`PullRequest.head_sha` is always the head that the files and the diff show. Right after a push, Gitea and
-Forgejo have a new branch but still the old diff: there it is the old head, which does not merge, until the
-forge has caught up. `get_pr_head_sha` is the tip of the branch, `get_pr_diff_head_sha` the head of the diff.
+Reading the files, the diff, or a context counts only when they could be read and the forge says which head
+they are of; `get_pull_request` always counts, as it names the head.
+
+Right after a push, GitLab, Gitea and Forgejo may have a new branch but still the old diff.
+`get_pr_diff_head_sha` is the head of the diff, or nothing when the forge does not tell (Gitea and Forgejo
+want the right to read the code for it). `get_pull_request` reports that head too, and the tip of the branch
+when it is not known. `PullRequest.head_sha` from a list, `create_pull_request` or `update_pull_request` can
+be ahead of the diff. `get_pr_head_sha` is always the tip of the branch, and `pr_context` has
+`diff_head_sha` for what it shows.
 
 Where the forge compares the head itself, a push cannot slip in. Elsewhere githarbor reads the head right
 before the write, and a push within that moment (one or two requests) goes unnoticed:
@@ -204,7 +210,7 @@ before the write, and a push within that moment (one or two requests) goes unnot
 | GitLab | checked by the forge | approval: checked by the forge; notes: read before |
 | Gitea / Forgejo | checked by the forge | read before; the review names the commit |
 | GitCafe | checked by the forge | checked by the forge |
-| Azure DevOps | checked by the forge | read before |
+| Azure DevOps | checked by the forge | read before; from a fork, only a push that Azure DevOps has noticed |
 | Cursor Origin | checked by the forge | filed on exactly the version that was read |
 | TanStack Source | checked by the forge | read before; with line comments checked by the forge |
 | Bitbucket Cloud | read before | read before |
@@ -242,6 +248,8 @@ most 50 line comments.
 When a review is there only in part, the error is `Error::PartialReview` (Python `PartialReviewError`): the
 ids of the comments that were posted and of those that stay as drafts, how many it does not know about
 (after a timeout, for example), and whether the text and the verdict are there. Send only the rest again.
+GitHub, Cursor Origin and TanStack Source take the whole review in one request: without an answer, the error
+is the one of the connection, and the review may be there.
 That includes a push between the comments and the vote on Azure DevOps and Bitbucket, where no vote is cast
 then. Drafts are deleted after a failure. On GitLab the approval comes before the drafts are published, so a
 refused approval leaves nothing behind, and after publishing githarbor checks that no draft was left.

@@ -33,7 +33,7 @@ use crate::model::{
     SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
     Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
-use crate::review::{Written, check_count, is_ambiguous, unless_ambiguous};
+use crate::review::{Written, check_count, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -765,8 +765,9 @@ impl GitCafeRepository {
         &self,
         number: u64,
         mut review: Value,
-        comments: &[ReviewLineComment],
+        req: &SubmitReview,
     ) -> Result<CafeReviewReceipt> {
+        let comments = &req.comments;
         let pull = self.repo_path(&format!("/pulls/{number}"));
         let at = format!("{pull}/review-draft/");
         let changes: CafePullBase = self
@@ -831,9 +832,13 @@ impl GitCafeRepository {
                 }
             }
         }
-        let mut submitted = Some(false);
+        // Whether the review may have been submitted: one answer that got lost is enough.
+        let mut lost = false;
         let error = match result {
-            Err(e) => e,
+            Err(e) => {
+                written.unknown = usize::from(is_ambiguous(&e));
+                e
+            }
             Ok(()) => {
                 review["draft"] = json!(draft);
                 let path = format!("{pull}/reviews");
@@ -841,36 +846,26 @@ impl GitCafeRepository {
                 // The same `requestId` again returns the receipt of a review that was submitted
                 // although its answer got lost.
                 if sent.as_ref().is_err_and(is_ambiguous) {
+                    lost = true;
                     sent = self.http.post_json(&path, &review).await;
                 }
                 match sent {
                     Ok(receipt) => return Ok(receipt),
-                    Err(e) => {
-                        submitted = unless_ambiguous(&e);
-                        e
-                    }
+                    Err(e) => e,
                 }
             }
         };
-        match self.discard_draft(&at, draft).await {
-            // Nobody has seen anything.
-            Ok(true) => {}
-            // Somebody discarded it, or it was submitted after all.
-            Ok(false) if submitted == Some(false) => {}
-            Ok(false) => {
+        let discarded = self.discard_draft(&at, draft).await;
+        match discarded {
+            // The draft was still there, or somebody else discarded it: nobody has seen anything.
+            Ok(deleted) if deleted || !lost => written.unknown = 0,
+            _ if lost => {
                 written.unknown = comments.len();
-                (written.summary, written.verdict) = (None, None);
+                written.unanswered(!req.body.is_empty(), req.event);
             }
-            Err(id) => {
-                if submitted.is_none() {
-                    (written.summary, written.verdict) = (None, None);
-                    written.unknown = comments.len();
-                } else {
-                    written.drafts = added_ids;
-                }
-                written.draft_review = Some(id);
-            }
+            _ => written.drafts = added_ids,
         }
+        written.draft_review = discarded.err();
         Err(written.fail(error))
     }
 
@@ -1977,7 +1972,7 @@ impl ForgeRepository for GitCafeRepository {
                 .post_json(&self.repo_path(&format!("/pulls/{number}/reviews")), &body)
                 .await
         } else {
-            self.submit_draft(number, body, &req.comments).await
+            self.submit_draft(number, body, req).await
         };
         let receipt: CafeReviewReceipt = explain_refusal(
             receipt,

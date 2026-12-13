@@ -49,7 +49,8 @@ impl SeenHeads {
         heads.insert(key, head);
     }
 
-    /// `head_sha` of a pull request is the head that its diff shows.
+    /// The details of a pull request name its head to the agent, so that counts also where they show
+    /// none of its content.
     pub fn saw_pull(&self, repo: &Repository, pull: &PullRequest) {
         self.saw(repo, pull.number, pull.head_sha.clone());
     }
@@ -77,7 +78,8 @@ impl SeenHeads {
                     .ok_or_else(|| {
                         ToolError::new(format!(
                             "the head commit of #{number} was not shown in this session, so it \
-                             cannot be checked. Read the pull request first (get_pr_context), pass \
+                             cannot be checked. Read the pull request first (get_pr_context, or \
+                             get_pull_request for the head alone), pass \
                              expected_head_sha, or pass check_head=false to skip the check"
                         ))
                     })

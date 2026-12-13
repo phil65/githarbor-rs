@@ -133,15 +133,17 @@ pub trait ForgeRepository: Send + Sync {
     async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
         Ok(self.get_pull_request(number).await?.head_sha)
     }
-    /// Commit that `list_pr_files` and `get_pr_diff` are of. Right after a push, a forge that
-    /// computes them in the background may still have the previous head here.
+    /// Commit that `list_pr_files` and `get_pr_diff` are of, `None` when that is not known. Right
+    /// after a push, a forge that computes them in the background may still have the previous head
+    /// here.
     async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
-        self.get_pr_head_sha(number).await
+        Ok(self.get_pr_with_diff_head(number).await?.1)
     }
-    /// Make `head_sha` of a pull request from a list the one of its diff, where a forge's lists can
-    /// be ahead of that.
-    async fn settle_head(&self, _pull: &mut PullRequest) -> Result<()> {
-        Ok(())
+    /// `get_pull_request` and `get_pr_diff_head_sha` together.
+    async fn get_pr_with_diff_head(&self, number: u64) -> Result<(PullRequest, Option<String>)> {
+        let pull = self.get_pull_request(number).await?;
+        let head = pull.head_sha.clone();
+        Ok((pull, head))
     }
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()>;
 

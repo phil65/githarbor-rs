@@ -1263,6 +1263,8 @@ async fn an_expected_head_is_compared_with_the_latest_push() {
         ])),
     )
     .await;
+    // The source branch is gone already: the last push is what there is.
+    get(&server, &format!("{GIT}/refs"), list(json!([]))).await;
     let pinned = |sha: &str| MergePullRequest {
         expected_head_sha: Some(sha.into()),
         ..Default::default()

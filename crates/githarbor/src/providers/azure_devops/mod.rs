@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::error::{Error, Result};
-use crate::head::{confirm_head, confirm_if_expected, explain_refusal};
+use crate::head::confirm_if_expected;
 use crate::http::{HttpClient, encode_segment};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -1197,7 +1197,8 @@ impl ForgeRepository for AzureDevOpsRepository {
 
     /// A review is a vote (approve: 10, request changes: -5 "wait for author") plus, when there is
     /// a text, a comment thread. Neither has a check of the head commit: it is read right before
-    /// the write, and a push in between is not noticed.
+    /// the write, and a push in between is not noticed. Neither is a push to a fork that Azure DevOps
+    /// has not recorded yet.
     ///
     /// Each line comment is a thread of its own. They come first and the vote last, with the head
     /// read again in between.
@@ -1262,6 +1263,11 @@ impl ForgeRepository for AzureDevOpsRepository {
 
     async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
         let raw = self.raw_pull(number).await?;
+        self.source_tip(&raw).await
+    }
+
+    async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
+        let raw = self.raw_pull(number).await?;
         self.current_head(&raw).await
     }
 
@@ -1287,13 +1293,12 @@ impl ForgeRepository for AzureDevOpsRepository {
             )));
         }
         // Right after a push, `lastMergeSourceCommit` is still the previous head.
-        let pinned = match req.expected_head_sha.as_deref() {
-            Some(expected) => {
-                let head = self.current_head(&raw).await?;
-                Some(confirm_head(expected, head.as_deref(), number)?)
-            }
-            None => None,
-        };
+        let pinned = confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.source_tip(&raw),
+        )
+        .await?;
         let Some(head) = pinned.as_deref().or(raw.head_sha()) else {
             return Err(Error::Validation(format!(
                 "Azure DevOps has not prepared the merge of pull request #{number} yet"
@@ -1315,13 +1320,9 @@ impl ForgeRepository for AzureDevOpsRepository {
             .http
             .patch_json(&self.pull_path(number, ""), &body)
             .await;
-        let updated = explain_refusal(
-            updated,
-            pinned.as_deref(),
-            Some(pulls::SOURCE_MODIFIED),
-            self.get_pr_head_sha(number),
-        )
-        .await?;
+        let updated = self
+            .explain_completion(updated, pinned.as_deref(), number)
+            .await?;
         self.wait_completed(updated, pinned.as_deref()).await
     }
 

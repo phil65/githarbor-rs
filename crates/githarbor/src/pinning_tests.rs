@@ -69,6 +69,16 @@ fn azure_pull(status: &str, head: &str) -> Value {
     })
 }
 
+/// The source branch of [`azure_pull`], and another one whose name starts like it.
+fn azure_refs(head: &str) -> Value {
+    json!({ "value": [
+        { "name": "refs/heads/feature", "objectId": "ab".repeat(20) },
+        { "name": "refs/heads/feat", "objectId": head }
+    ] })
+}
+
+const AZURE: &str = "/acme/web/_apis/git/repositories/app";
+
 fn bitbucket_pull(state: &str, hash: &str) -> Value {
     json!({
         "id": 7, "title": "T", "state": state,
@@ -182,10 +192,11 @@ const FAKES: [Fake; 8] = [
         url: Some("https://dev.azure.com/acme/web/_git/app"),
         pull: "/acme/web/_apis/git/repositories/app/pullRequests/7",
         pull_body: |head| azure_pull("active", head),
-        other: |path, _| {
-            (path == "/acme/_apis/connectionData").then(
-                || json!({ "authenticatedUser": { "id": "me", "providerDisplayName": "Me" } }),
-            )
+        other: |path, head| match path {
+            "/acme/_apis/connectionData" => {
+                Some(json!({ "authenticatedUser": { "id": "me", "providerDisplayName": "Me" } }))
+            }
+            _ => (path == format!("{AZURE}/refs")).then(|| azure_refs(head)),
         },
         refusal: "TF401192: The source branch has been modified since the last merge attempt.",
         merge: Write {
@@ -700,10 +711,103 @@ async fn gitea_reports_the_head_of_its_diff() {
     assert_eq!(repo.get_pr_head_sha(7).await.unwrap().as_deref(), Some(NEW));
     let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
     assert!(matches!(error, Error::HeadMoved { .. }), "{error:?}");
-    // Nothing moves behind a merged one, and an unknown head is none.
+    // Nothing moves behind a merged one.
     let merged = repo.get_pull_request(8).await.unwrap();
     assert_eq!(merged.head_sha.as_deref(), Some(NEW));
-    assert_eq!(repo.get_pull_request(9).await.unwrap().head_sha, None);
+}
+
+/// The ref takes the right to read code, which pull requests do not need.
+#[tokio::test]
+async fn gitea_pull_requests_stay_readable_without_their_ref() {
+    for status in [401, 403, 404, 500] {
+        let (_server, repo) =
+            forge(
+                "https://codeberg.org/acme/app",
+                move |_, target, _| match target.split('?').next().unwrap() {
+                    "/repos/acme/app/pulls/7" => (200, github_pull(NEW)),
+                    "/repos/acme/app/pulls/7/files" => (200, json!([])),
+                    _ => (status, json!({ "message": "no" })),
+                },
+            )
+            .await;
+        // The tip of the branch, as ever. What the diff shows is not known.
+        let pull = repo.get_pull_request(7).await.unwrap();
+        assert_eq!(pull.head_sha.as_deref(), Some(NEW), "{status}");
+        assert_eq!(repo.get_pr_diff_head_sha(7).await.unwrap(), None);
+        let opts = crate::PrContextOpts {
+            include_diff: false,
+            ..Default::default()
+        };
+        let context = repo.pr_context(7, &opts).await.unwrap();
+        assert_eq!(context.pr.head_sha.as_deref(), Some(NEW));
+        assert_eq!(context.files, []);
+        assert_eq!(context.diff_head_sha, None);
+    }
+}
+
+#[tokio::test]
+async fn gitlab_reports_the_head_of_its_diff() {
+    for (refs, diff_head) in [
+        (json!({ "head_sha": OLD }), Some(OLD)),
+        (json!({ "head_sha": NEW }), Some(NEW)),
+        (json!({ "head_sha": null }), None),
+        (Value::Null, None),
+    ] {
+        let (_server, repo) = forge("https://gitlab.com/acme/app", move |_, target, _| {
+            if target.contains("/diffs") {
+                return (200, json!([]));
+            }
+            let mut mr = (FAKES[1].pull_body)(NEW);
+            mr["diff_refs"] = refs.clone();
+            (200, mr)
+        })
+        .await;
+        let pull = repo.get_pull_request(7).await.unwrap();
+        assert_eq!(pull.head_sha.as_deref(), diff_head.or(Some(NEW)));
+        let shown = repo.get_pr_diff_head_sha(7).await.unwrap();
+        assert_eq!(shown.as_deref(), diff_head);
+        let context = repo.pr_context(7, &Default::default()).await.unwrap();
+        assert_eq!(context.diff_head_sha, shown, "{:?}", context.warnings);
+        // What would be merged is the branch.
+        assert_eq!(repo.get_pr_head_sha(7).await.unwrap().as_deref(), Some(NEW));
+        if diff_head == Some(OLD) {
+            let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+            assert!(matches!(error, Error::HeadMoved { .. }), "{error:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_context_without_its_files_or_diff_names_no_head_for_them() {
+    for missing in [None, Some("files"), Some("diff")] {
+        let (_server, repo) = forge("", move |_, target, _| match target.rsplit('/').next() {
+            Some("7") => (200, (FAKES[6].pull_body)(NEW)),
+            Some(kind @ ("files" | "diff")) if missing == Some(kind) => {
+                (500, json!({ "error": "boom" }))
+            }
+            Some("files") => (200, json!({ "headSha": NEW, "files": [] })),
+            Some("diff") => (200, json!({ "headSha": NEW, "patch": "" })),
+            _ => (404, json!({ "error": "no route" })),
+        })
+        .await;
+        let context = repo.pr_context(7, &Default::default()).await.unwrap();
+        let expected = missing.is_none().then_some(NEW);
+        assert_eq!(context.diff_head_sha.as_deref(), expected, "{missing:?}");
+        assert_eq!(context.pr.head_sha.as_deref(), Some(NEW));
+    }
+}
+
+#[tokio::test]
+async fn tanstack_source_reads_the_head_once() {
+    let (server, repo) = forge("", |_, target, _| match target.rsplit('/').next() {
+        Some("7") => (200, (FAKES[6].pull_body)(NEW)),
+        _ => (200, json!({ "headSha": NEW, "files": [], "patch": "" })),
+    })
+    .await;
+    repo.get_pr_diff(7).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    repo.list_pr_files(7).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -786,25 +890,92 @@ async fn an_empty_head_does_not_hide_the_refusal() {
     );
 }
 
-/// The read behind a refusal can fail or be too early; the forge's own code is enough.
+/// The forge says that the branch changed. If it is at the expected head, it is the forge that has
+/// not seen the last push yet. If the head cannot be read then, the code is enough.
 #[tokio::test]
 async fn azure_devops_refusals_are_known_by_their_code() {
-    let (_server, repo) = forge(
-        "https://dev.azure.com/acme/web/_git/app",
-        |verb, _, _| match verb {
-            "GET" => (200, azure_pull("active", OLD)),
-            _ => (
-                409,
-                json!({ "message": "TF401192: The source branch has been modified." }),
-            ),
-        },
-    )
-    .await;
-    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::HeadMoved { actual: None, .. }),
-        "{error:?}"
-    );
+    for readable in [true, false] {
+        let mut refused = false;
+        let (_server, repo) = forge(
+            "https://dev.azure.com/acme/web/_git/app",
+            move |verb, target, _| {
+                if verb == "PATCH" {
+                    refused = true;
+                    let message = "TF401192: The source branch has been modified.";
+                    return (409, json!({ "message": message }));
+                }
+                if refused && !readable {
+                    return (404, json!({ "message": "gone" }));
+                }
+                if target.starts_with(&format!("{AZURE}/refs")) {
+                    return (200, azure_refs(NEW));
+                }
+                (200, azure_pull("active", OLD))
+            },
+        )
+        .await;
+        let error = repo.merge_pull_request(7, &pinned(NEW)).await.unwrap_err();
+        if readable {
+            assert!(matches!(&error, Error::Validation(_)), "{error:?}");
+            assert!(error.to_string().contains("try again"), "{error}");
+        } else {
+            assert!(
+                matches!(&error, Error::HeadMoved { actual: None, .. }),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// Before Azure DevOps has noticed a push, the pull request looks settled at the previous head.
+#[tokio::test]
+async fn azure_devops_notices_a_push_before_the_pull_request_does() {
+    for fork in [false, true] {
+        let writes = Arc::new(Mutex::new(0));
+        let count = writes.clone();
+        let (_server, repo) = forge(
+            "https://dev.azure.com/acme/web/_git/app",
+            move |verb, target, _| {
+                if verb != "GET" {
+                    *count.lock().unwrap() += 1;
+                    return (200, json!({}));
+                }
+                let path = target.split('?').next().unwrap();
+                if path == "/acme/_apis/connectionData" {
+                    return (200, json!({ "authenticatedUser": { "id": "me" } }));
+                }
+                if path == format!("{AZURE}/refs") {
+                    assert!(target.contains("filter=heads%2Ffeat"), "{target}");
+                    // The branch of that name here is not the one of the fork.
+                    return (200, azure_refs(if fork { OLD } else { NEW }));
+                }
+                if path.ends_with("/iterations") {
+                    let pushed = json!({ "id": 2, "sourceRefCommit": { "commitId": NEW } });
+                    return (200, json!({ "value": [pushed] }));
+                }
+                let mut pull = azure_pull("active", OLD);
+                if fork {
+                    pull["forkSource"] = json!({ "name": "refs/heads/feat" });
+                }
+                (200, pull)
+            },
+        )
+        .await;
+        let approval = SubmitReview::new(ReviewEvent::Approve, "").with_expected_head(OLD);
+        for error in [
+            repo.submit_pr_review(7, &approval).await.unwrap_err(),
+            repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::HeadMoved { actual: Some(a), .. } if a == NEW),
+                "{error:?}"
+            );
+        }
+        assert_eq!(*writes.lock().unwrap(), 0);
+        // The diff is still the one of the previous head.
+        let shown = repo.get_pr_diff_head_sha(7).await.unwrap();
+        assert_eq!(shown.as_deref(), Some(OLD));
+    }
 }
 
 /// The merge was accepted, and failed in the background because of a push.
@@ -883,7 +1054,10 @@ async fn azure_devops_completions_that_a_push_cancels_name_the_new_head() {
     let mut head = OLD;
     let (_server, repo) = forge(
         "https://dev.azure.com/acme/web/_git/app",
-        move |verb, _, _| {
+        move |verb, target, _| {
+            if target.starts_with(&format!("{AZURE}/refs")) {
+                return (200, azure_refs(head));
+            }
             let answer = azure_pull("active", head);
             if verb == "PATCH" {
                 head = NEW;

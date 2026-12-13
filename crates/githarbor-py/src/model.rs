@@ -1241,6 +1241,7 @@ pub struct PyPrContext {
     pub diff: Option<String>,
     pub diff_truncated: bool,
     pub diff_total_bytes: usize,
+    pub diff_head_sha: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1254,6 +1255,7 @@ impl From<PrContext> for PyPrContext {
             diff: c.diff,
             diff_truncated: c.diff_truncated,
             diff_total_bytes: c.diff_total_bytes,
+            diff_head_sha: c.diff_head_sha,
             warnings: c.warnings,
         }
     }

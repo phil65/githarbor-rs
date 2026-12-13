@@ -34,6 +34,10 @@ pub enum Error {
 
     /// A review was written only in part, or it is not known which parts were. Sending all of it
     /// again would repeat what is there.
+    ///
+    /// GitHub, Cursor Origin and TanStack Source take a review in one request, and a review without
+    /// line comments is one on most forges: without an answer to it, the error is [`Error::Http`] or
+    /// [`Error::Decode`], and the review may be there.
     #[error("{}", partial_review(self))]
     PartialReview {
         /// Ids of the published line comments, in the order of the request. On GitLab those of the

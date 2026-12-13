@@ -386,8 +386,7 @@ impl GitLabRepository {
             confirm_head(expected, mr.sha.as_deref(), number)?;
         }
         // The lines of the diff must be those of the head.
-        let diff_head = mr.diff_refs.as_ref().and_then(|r| r.head_sha.as_deref());
-        if diff_head.is_none() || diff_head != mr.sha.as_deref() {
+        if mr.diff_head().is_none() || mr.diff_head() != mr.sha.as_deref() {
             return Err(Error::Validation(format!(
                 "GitLab has not prepared the diff of !{number} for its head commit yet"
             )));
@@ -442,22 +441,24 @@ impl GitLabRepository {
         let published = self.http.post_empty(&path, Some(&body)).await;
         // GitLab keeps a draft that it could not publish and still reports a success, so look.
         let left = self.drafts(number).await;
-        written.verdict = Some(match req.event {
-            ReviewEvent::Approve => true,
-            ReviewEvent::RequestChanges => published.is_ok(),
-            ReviewEvent::Comment => false,
-        });
-        written.summary = Some(has_text && published.is_ok());
+        let untouched = left
+            .as_ref()
+            .is_ok_and(|left| drafts.iter().all(|id| left.iter().any(|d| d.id == *id)));
+        match &published {
+            Ok(()) => {
+                written.summary = Some(has_text);
+                written.verdict = Some(req.event != ReviewEvent::Comment);
+            }
+            Err(e) if !is_ambiguous(e) && untouched => {}
+            Err(_) => written.unanswered(has_text, req.event),
+        }
+        if approve {
+            written.verdict = Some(true);
+        }
         let left = match left {
             Ok(left) => left,
             Err(e) => {
                 written.unknown = drafts.len();
-                if published.is_err() {
-                    written.summary = (!has_text).then_some(false);
-                    if req.event == ReviewEvent::RequestChanges {
-                        written.verdict = None;
-                    }
-                }
                 let error = published.err().unwrap_or_else(|| {
                     Error::Validation(format!(
                         "GitLab accepted the review, but it could not be verified that it \
@@ -471,16 +472,17 @@ impl GitLabRepository {
         let (failed, done): (Vec<u64>, Vec<u64>) = drafts.iter().partition(|id| is_left(id));
         written.posted = done.iter().map(u64::to_string).collect();
         if !failed.is_empty() {
-            // GitLab may still be at it after a timeout.
             (written.drafts, written.unknown) = self.discard(number, &failed).await;
         }
         if let Err(e) = published {
-            // The text and the state come after the comments.
-            if !done.is_empty() || written.unknown > 0 {
-                written.summary = (!has_text).then_some(false);
-                if req.event == ReviewEvent::RequestChanges {
-                    written.verdict = None;
-                }
+            // GitLab may still be at it after a timeout. Then a draft that could not be deleted is
+            // only one if it is still there.
+            if is_ambiguous(&e) && !written.drafts.is_empty() {
+                let now = self.drafts(number).await.unwrap_or_default();
+                let kept = written.drafts.len();
+                let is_there = |id: &String| now.iter().any(|d| d.id.to_string() == *id);
+                written.drafts.retain(is_there);
+                written.unknown += kept - written.drafts.len();
             }
             return Err(written.fail(e));
         }

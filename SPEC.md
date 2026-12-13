@@ -202,7 +202,7 @@ methods) instead of long positional argument lists.
 | **Issues** | `get_issue(number)`, `list_issues(opts)`, `create_issue(req)`, `update_issue(number, req)`, `list_issue_comments(number)`, `add_issue_comment(number, body)` |
 | **Pull / Merge Requests** | `get_pull_request(number)`, `list_pull_requests(opts)`, `create_pull_request(req)`, `update_pull_request(number, req)`, `create_pull_request_from_diff(req)`, `list_pr_files(number)`, `get_pr_diff(number)`, `list_pr_comments(number)`, `add_pr_comment(number, body)`, `add_pr_review_comment(req)`, `submit_pr_review(number, req)`, `merge_pull_request(number, req)` |
 | **Line comments** | `comments: Vec<ReviewLineComment>` (`path`, `line`, `start_line`, `side: New \| Old`, `body`) in `submit_pr_review`; `start_line` and `side` in `add_pr_review_comment`. Checked completely before the first write; `Error::PartialReview` (posted, drafts, unknown) when a forge that takes several requests fails in between |
-| **Pinning** | `get_pr_head_sha(number)` (tip of the branch), `get_pr_diff_head_sha(number)` (head of files and diff, like `PullRequest.head_sha`); `expected_head_sha` in `submit_pr_review` and `merge_pull_request`: nothing is written unless the head is that commit, else `Error::HeadMoved { expected, actual }` |
+| **Pinning** | `get_pr_head_sha(number)` (tip of the branch), `get_pr_diff_head_sha(number)` (head of files and diff, `None` when not known; `get_pull_request` reports it as `head_sha`, lists need not), `PrContext.diff_head_sha`; `expected_head_sha` in `submit_pr_review` and `merge_pull_request`: nothing is written unless the head is that commit, else `Error::HeadMoved { expected, actual }` |
 | **Releases** | `get_release(tag)`, `get_latest_release(opts)`, `list_releases(opts)`, `create_release(req)` |
 | **CI / Workflows** | `list_workflows()`, `get_workflow(id)`, `get_workflow_run(id)` |
 | **Escape hatch** | `request_json(method, path, body)` — authenticated raw forge REST call reusing retries & base URL |
@@ -318,6 +318,7 @@ about units!)*
   - `githarbor mcp [--repo <url-or-path>]` — stdio MCP server via `rmcp` (instant startup,
     replaces Python `FastMCP`). It keeps the head commit it last showed per repository and pull
     request (tools, resources and prompts), and merges or approves only that one unless told
-    otherwise (`expected_head_sha`, `check_head`). The head is the one of the diff and is read before
-    it, so it is never newer than what was shown.
+    otherwise (`expected_head_sha`, `check_head`). For tools that show files or a diff it is the head
+    of those, read before them, so it is never newer than what was shown; an unknown one, or content
+    that could not be read, does not count.
 - `<repo>` defaults to `.` (automatically resolved via local `.git/config` remote discovery!).

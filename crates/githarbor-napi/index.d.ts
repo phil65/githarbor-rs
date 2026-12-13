@@ -489,6 +489,8 @@ export interface JsPrContext {
   diff?: string
   diffTruncated: boolean
   diffTotalBytes: number
+  /** Head commit that `files` and `diff` are of, when that is known and both could be read. */
+  diffHeadSha?: string
   warnings: Array<string>
 }
 
