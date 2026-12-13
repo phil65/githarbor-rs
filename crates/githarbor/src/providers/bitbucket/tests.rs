@@ -697,7 +697,7 @@ async fn tree_paths_are_normalized_before_counting_depths() {
         page(json!([entry("src/lib/sub/x.rs", "commit_file", json!([]))])),
     )
     .await;
-    for dir in ["src/lib", "src//lib", "//src///lib/"] {
+    for dir in ["src/lib", "src//lib", "//src///lib/", "./src/./lib"] {
         let all = repo(&server).list_tree(dir, None, true).await.unwrap();
         let paths: Vec<_> = all.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["src/lib/sub", "src/lib/sub/x.rs"], "{dir}");

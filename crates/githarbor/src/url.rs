@@ -77,6 +77,7 @@ fn parse_git_url(raw: &str) -> Result<Url> {
     }
 }
 
+/// Host names are case-insensitive, but only `http(s)` URLs are parsed into lower case.
 fn canonical_default_host(host: &str) -> String {
     match host.to_ascii_lowercase().as_str() {
         "www.github.com" => "github.com".to_string(),
@@ -87,7 +88,7 @@ fn canonical_default_host(host: &str) -> String {
         "www.bitbucket.org" | "ssh.bitbucket.org" | "altssh.bitbucket.org" => {
             "bitbucket.org".to_string()
         }
-        _ => host.to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -404,9 +405,11 @@ fn host_with_port(url: &Url) -> Result<(String, String)> {
     Ok((host, hwp))
 }
 
-fn web_scheme(url: &Url) -> &str {
+/// Scheme of the web and API base URLs. The public forges get `https` even for an `http://` URL, as
+/// requests carry the token.
+fn web_scheme(url: &Url, is_default_host: bool) -> &'static str {
     match url.scheme() {
-        "http" => "http",
+        "http" if !is_default_host => "http",
         _ => "https",
     }
 }
@@ -417,7 +420,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     ensure_bitbucket_cloud(forge, &host, opts)?;
-    let scheme = web_scheme(&url);
+    let scheme = web_scheme(&url, is_default_host);
 
     let raw_path = url.path().trim_matches('/');
     let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -511,7 +514,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     ensure_bitbucket_cloud(forge, &host, opts)?;
-    let scheme = web_scheme(&url);
+    let scheme = web_scheme(&url, is_default_host);
 
     let raw_path = url.path().trim_matches('/');
     let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
@@ -574,7 +577,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
 pub(crate) fn extract_origin(raw: &str) -> Result<(String, String)> {
     let url = parse_git_url(raw)?;
     let (_, hwp) = host_with_port(&url)?;
-    let scheme = web_scheme(&url).to_string();
+    let scheme = web_scheme(&url, false).to_string();
     Ok((scheme, hwp))
 }
 
@@ -847,6 +850,49 @@ mod tests {
             serde_json::to_string(&ForgeKind::AzureDevOps).unwrap(),
             "\"azure-devops\""
         );
+    }
+
+    #[test]
+    fn public_forges_never_get_plain_http() {
+        let opts = ClientOptions::default();
+        for host in [
+            "github.com",
+            "gitlab.com",
+            "codeberg.org",
+            "gitly.org",
+            "git.cafe",
+            "source.tanstack.com",
+            "bitbucket.org",
+            "origin.cursor.com",
+        ] {
+            let repo = parse_repo_url(&format!("http://{host}/o/r"), &opts).unwrap();
+            assert!(repo.is_default_host, "{host}");
+            assert!(repo.api_base_url.starts_with("https://"), "{host}");
+            assert!(repo.web_base_url.starts_with("https://"), "{host}");
+            let owner = parse_owner_url(&format!("http://{host}/o"), &opts).unwrap();
+            assert!(owner.api_base_url.starts_with("https://"), "{host}");
+        }
+        let azure = parse_repo_url("http://dev.azure.com/org/project/_git/r", &opts).unwrap();
+        assert!(azure.api_base_url.starts_with("https://"));
+        // A self-hosted server may have nothing else.
+        let local = parse_repo_url(
+            "http://git.lan:3000/o/r",
+            &opts.with_forge(ForgeKind::Gitea),
+        )
+        .unwrap();
+        assert_eq!(local.api_base_url, "http://git.lan:3000/api/v1");
+    }
+
+    #[test]
+    fn host_names_are_case_insensitive_in_ssh_urls() {
+        let opts = ClientOptions::default();
+        for (url, host) in [
+            ("ssh://git@Bitbucket.org/o/r.git", "bitbucket.org"),
+            ("ssh://git@GitHub.com/o/r.git", "github.com"),
+            ("ssh://git@GitLab.Example.org/o/r.git", "gitlab.example.org"),
+        ] {
+            assert_eq!(parse_repo_url(url, &opts).unwrap().host, host, "{url}");
+        }
     }
 
     #[test]

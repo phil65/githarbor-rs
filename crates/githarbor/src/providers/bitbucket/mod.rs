@@ -936,8 +936,16 @@ impl ForgeRepository for BitbucketRepository {
     ) -> Result<Vec<FileEntry>> {
         let mut rev = self.path_rev(git_ref).await?;
         let depth = if recursive { TREE_DEPTH } else { 1 };
-        // Without empty segments, as the API reports paths: depths are counted in segments.
-        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        // Without empty and `.` segments, as the API reports paths: depths are counted in segments.
+        let segments: Vec<&str> = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if segments.contains(&"..") {
+            return Err(Error::Validation(format!(
+                "path must not contain '..': '{path}'"
+            )));
+        }
         let mut pending = vec![(segments.join("/"), depth)];
         let mut out = Vec::new();
         while let Some((dir, depth)) = pending.pop() {

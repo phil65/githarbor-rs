@@ -1575,6 +1575,43 @@ async fn github_summaries_keep_partial_errors_and_retry_bad_gateways() {
 }
 
 #[tokio::test]
+async fn github_summaries_without_any_readable_repository_are_an_error() {
+    let answer = |nodes: serde_json::Value, errors: serde_json::Value| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {"repositoryOwner": {"repositories": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": nodes
+            }}},
+            "errors": errors
+        }))
+    };
+    let sso = serde_json::json!([{
+        "type": "FORBIDDEN",
+        "path": ["repositoryOwner", "repositories", "nodes", 0],
+        "message": "Resource protected by organization SAML enforcement"
+    }]);
+    let (_server, owner) = github_owner_with_graphql(vec![
+        answer(serde_json::json!([null]), sso.clone()),
+        answer(serde_json::Value::Null, sso),
+        // An owner without repositories is no error.
+        answer(serde_json::json!([]), serde_json::json!([])),
+    ])
+    .await;
+    let opts = crate::ListRepoSummariesOpts::default();
+    for _ in 0..2 {
+        let err = owner.list_repository_summaries(&opts).await.unwrap_err();
+        assert!(matches!(err, Error::Auth(_)), "{err:?}");
+    }
+    assert!(
+        owner
+            .list_repository_summaries(&opts)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn github_summaries_of_an_unreadable_owner_are_an_error() {
     let answer = |errors: serde_json::Value| {
         ResponseTemplate::new(200)

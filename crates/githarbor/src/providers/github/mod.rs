@@ -2389,11 +2389,14 @@ impl ForgeOwner for GitHubOwner {
 
             let errors = graphql_errors(&resp);
             let root = if use_viewer {
-                resp.pointer("/data/viewer/repositories")
+                "viewer"
             } else {
-                resp.pointer("/data/repositoryOwner/repositories")
+                "repositoryOwner"
             };
-            let Some(conn) = root.filter(|conn| !conn.is_null()) else {
+            let conn = resp
+                .pointer(&format!("/data/{root}/repositories"))
+                .filter(|conn| !conn.is_null());
+            let Some(conn) = conn else {
                 return Err(match errors {
                     Some(errors) => graphql_error("summaries", errors, &headers),
                     None => Error::NotFound(format!("GitHub owner '{}'", self.owner_ref.name)),
@@ -2405,16 +2408,23 @@ impl ForgeOwner for GitHubOwner {
                 .and_then(|n| n.as_array())
                 .cloned()
                 .unwrap_or_default();
+            // Such as an organization that wants a single sign-on for this token.
+            if let Some(errors) = errors
+                && nodes.iter().all(serde_json::Value::is_null)
+            {
+                return Err(graphql_error("summaries", errors, &headers));
+            }
 
             for (index, node) in nodes.into_iter().enumerate() {
                 if node.is_null() {
+                    tracing::warn!(owner = %self.owner_ref.name, index, ?errors, "unreadable repository left out");
                     continue;
                 }
                 if let Some(mut summary) =
                     parse_github_gql_repo_summary(&node, &self.owner_ref.web_base_url)
                 {
                     if let Some(errors) = errors {
-                        attribute_graphql_errors(errors, index, &mut summary.warnings);
+                        attribute_graphql_errors(errors, root, index, &mut summary.warnings);
                     }
                     if !opts.include_archived && summary.info.archived {
                         continue;

@@ -80,6 +80,10 @@ Four new forges. Their writes are tested against a mock server only: see the REA
 - GitHub `list_repository_summaries` returned an empty list for an owner that does not exist or
   cannot be read; it is an error now. Rate limits are reported as `RateLimited`, and 502 / 503 / 504
   answers are retried as intended.
+- **An `http://` URL of a public forge sent the token unencrypted** (GitLab, Codeberg, gitea.com, Gitly,
+  GitCafe). Requests to the public hosts now always use `https`; self-hosted servers keep the scheme
+  of the URL.
+- Host names in `ssh://` and `git://` URLs are case-insensitive.
 
 ## [0.9.1] - 2026-12-13
 

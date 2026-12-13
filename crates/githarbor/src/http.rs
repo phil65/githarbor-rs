@@ -1665,15 +1665,20 @@ pub fn graphql_errors(resp: &serde_json::Value) -> Option<&Vec<serde_json::Value
 }
 
 /// Add the GraphQL errors of a partial answer that concern list node `index` to its `warnings`. An
-/// error that names no node concerns all of them.
+/// error that names no node concerns all of them. Those of another root field than `root` are skipped.
 pub fn attribute_graphql_errors(
     errors: &[serde_json::Value],
+    root: &str,
     index: usize,
     warnings: &mut Vec<String>,
 ) {
     for error in errors {
         // Such as `["viewer", "repositories", "nodes", 3, "issues"]`.
         let path = error.get("path").and_then(|p| p.as_array());
+        let field = path.and_then(|p| p.first()).and_then(|f| f.as_str());
+        if field.is_some_and(|field| field != root) {
+            continue;
+        }
         let mut in_node = path
             .into_iter()
             .flatten()
@@ -1908,6 +1913,27 @@ mod tests {
     #[derive(Debug, Deserialize, PartialEq)]
     struct Item {
         id: u64,
+    }
+
+    #[test]
+    fn graphql_errors_stay_with_their_root_and_node() {
+        let errors = serde_json::json!([
+            {"path": ["group", "projects", "nodes", 0, "issues"], "message": "denied"},
+            {"path": ["namespace", "projects", "nodes", 0, "issues"], "message": "denied"},
+            {"path": ["namespace"], "message": "gone"},
+            {"message": "timeout"}
+        ]);
+        let of = |root, index| {
+            let mut warnings = Vec::new();
+            attribute_graphql_errors(errors.as_array().unwrap(), root, index, &mut warnings);
+            warnings
+        };
+        assert_eq!(
+            of("group", 0),
+            ["issues unavailable: denied", "data unavailable: timeout"]
+        );
+        assert_eq!(of("group", 1), ["data unavailable: timeout"]);
+        assert_eq!(of("namespace", 0).len(), 3);
     }
 
     #[tokio::test]

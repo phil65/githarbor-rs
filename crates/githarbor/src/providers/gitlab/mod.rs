@@ -2001,14 +2001,12 @@ impl GitLabOwner {
                 return Ok(None);
             }
 
-            let conn = resp
-                .pointer("/data/group/projects")
-                .filter(|v| !v.is_null())
-                .or_else(|| {
-                    resp.pointer("/data/namespace/projects")
-                        .filter(|v| !v.is_null())
-                });
-            let Some(conn) = conn else {
+            let conn = ["group", "namespace"].into_iter().find_map(|root| {
+                resp.pointer(&format!("/data/{root}/projects"))
+                    .filter(|v| !v.is_null())
+                    .map(|conn| (root, conn))
+            });
+            let Some((root, conn)) = conn else {
                 break;
             };
             matched_root = true;
@@ -2018,15 +2016,20 @@ impl GitLabOwner {
                 .and_then(|n| n.as_array())
                 .cloned()
                 .unwrap_or_default();
+            // Nothing readable: let the REST calls find out why.
+            if graphql_errors(&resp).is_some() && nodes.iter().all(serde_json::Value::is_null) {
+                return Ok(None);
+            }
             for (index, node) in nodes.into_iter().enumerate() {
                 if node.is_null() {
+                    tracing::warn!(owner = %self.owner_ref.name, index, "unreadable project left out");
                     continue;
                 }
                 if let Some(mut summary) =
                     parse_gitlab_gql_project_summary(&node, &self.owner_ref.web_base_url)
                 {
                     if let Some(errors) = graphql_errors(&resp) {
-                        attribute_graphql_errors(errors, index, &mut summary.warnings);
+                        attribute_graphql_errors(errors, root, index, &mut summary.warnings);
                     }
                     if !opts.include_archived && summary.info.archived {
                         continue;
