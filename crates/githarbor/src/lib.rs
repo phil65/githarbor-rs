@@ -1,5 +1,5 @@
-//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps, and
-//! Cursor Origin repositories.
+//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps,
+//! Cursor Origin, and TanStack Source repositories.
 
 #[cfg(any(feature = "gitcafe", feature = "cursor_origin"))]
 mod commit_author;
@@ -27,7 +27,8 @@ use std::path::Path;
     feature = "gitly",
     feature = "gitcafe",
     feature = "azure_devops",
-    feature = "cursor_origin"
+    feature = "cursor_origin",
+    feature = "tanstack_source"
 ))]
 use std::sync::Arc;
 
@@ -216,6 +217,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::TanStackSource => {
+            #[cfg(feature = "tanstack_source")]
+            {
+                let p = providers::tanstack_source::TanStackSourceRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "tanstack_source"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "tanstack_source provider (enable `tanstack_source` feature)",
+                    forge: ForgeKind::TanStackSource,
+                })
+            }
+        }
     }
 }
 
@@ -323,6 +339,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "cursor-origin provider (enable `cursor_origin` feature)",
                     forge: ForgeKind::CursorOrigin,
+                })
+            }
+        }
+        ForgeKind::TanStackSource => {
+            #[cfg(feature = "tanstack_source")]
+            {
+                let p = providers::tanstack_source::TanStackSourceOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "tanstack_source"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "tanstack_source provider (enable `tanstack_source` feature)",
+                    forge: ForgeKind::TanStackSource,
                 })
             }
         }

@@ -79,7 +79,7 @@ pub enum AuthScheme {
 }
 
 /// Resolve an API token from explicit options, default-host environment variables,
-/// or host-scoped CLI credential configs (`gh`, `glab`, `tea`).
+/// or host-scoped CLI credential configs (`gh`, `glab`, `tea`, `src`).
 ///
 /// Safety guarantees:
 /// - Explicit `opts.token` always wins.
@@ -112,6 +112,9 @@ pub fn resolve_token(
             // The `origin` CLI's variable for a ready Bearer token. Its `CURSOR_API_KEY` is not
             // one: the CLI exchanges it, Origin rejects it.
             ForgeKind::CursorOrigin => &["CURSOR_AUTH_TOKEN"],
+            ForgeKind::TanStackSource => {
+                src_env_vars(std::env::var("SRC_HOST").ok().as_deref(), &lower_host)
+            }
         };
 
         for var in env_vars {
@@ -139,6 +142,15 @@ pub fn resolve_token(
     }
 
     None
+}
+
+/// `SRC_TOKEN`, unless `SRC_HOST` is set and names another host: like the `src` CLI, the token is
+/// for that host then.
+fn src_env_vars(src_host: Option<&str>, host: &str) -> &'static [&'static str] {
+    match src_host.map(str::trim) {
+        Some(named) if !named.is_empty() && !named.eq_ignore_ascii_case(host) => &[],
+        _ => &["SRC_TOKEN"],
+    }
 }
 
 const MAX_ETAG_ENTRIES: usize = 256;
@@ -755,7 +767,7 @@ impl HttpClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<T> {
-        self.send_bytes(Method::POST, path_or_url, query, content_type, bytes)
+        self.send_bytes(Method::POST, path_or_url, query, content_type, None, bytes)
             .await
     }
 
@@ -767,7 +779,7 @@ impl HttpClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<T> {
-        self.send_bytes(Method::PUT, path_or_url, query, content_type, bytes)
+        self.send_bytes(Method::PUT, path_or_url, query, content_type, None, bytes)
             .await
     }
 
@@ -779,8 +791,27 @@ impl HttpClient {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<T> {
-        self.send_bytes(Method::PATCH, path_or_url, query, content_type, bytes)
+        self.send_bytes(Method::PATCH, path_or_url, query, content_type, None, bytes)
             .await
+    }
+
+    /// [`Self::put_bytes`] with extra request headers (e.g. the checksum of the body).
+    pub async fn put_bytes_with_headers<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        content_type: &str,
+        headers: &HeaderMap,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        self.send_bytes(
+            Method::PUT,
+            path_or_url,
+            &[],
+            content_type,
+            Some(headers),
+            bytes,
+        )
+        .await
     }
 
     /// Execute a non-retried request with a raw binary body and explicit `Content-Type`.
@@ -790,11 +821,12 @@ impl HttpClient {
         path_or_url: &str,
         query: &[(&str, String)],
         content_type: &str,
+        extra_req_headers: Option<&HeaderMap>,
         bytes: Vec<u8>,
     ) -> Result<T> {
         let url = self.build_url(path_or_url);
         let mut req = self.client.request(method, &url);
-        req = self.apply_headers(req, None, true);
+        req = self.apply_headers(req, extra_req_headers, true);
         req = req.header(reqwest::header::CONTENT_TYPE, content_type);
         if !query.is_empty() {
             req = req.query(query);
@@ -2070,6 +2102,18 @@ mod tests {
                 .unwrap(),
             ForgeKind::GitCafe
         );
+    }
+
+    #[test]
+    fn src_token_is_only_for_the_host_that_src_host_names() {
+        let host = "source.tanstack.com";
+        assert_eq!(src_env_vars(None, host), ["SRC_TOKEN"]);
+        assert_eq!(src_env_vars(Some(" "), host), ["SRC_TOKEN"]);
+        assert_eq!(
+            src_env_vars(Some("Source.TanStack.com"), host),
+            ["SRC_TOKEN"]
+        );
+        assert!(src_env_vars(Some("source.example.org"), host).is_empty());
     }
 
     #[test]

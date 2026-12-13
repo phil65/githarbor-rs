@@ -150,6 +150,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         "git.cafe" => Some(ForgeKind::GitCafe),
         h if is_azure_devops_host(h) => Some(ForgeKind::AzureDevOps),
         CURSOR_ORIGIN_GIT_HOST => Some(ForgeKind::CursorOrigin),
+        "source.tanstack.com" => Some(ForgeKind::TanStackSource),
         _ => None,
     };
 
@@ -211,6 +212,7 @@ fn default_api_base(
                 format!("{scheme}://{host_with_port}/v1/origin")
             }
         }
+        ForgeKind::TanStackSource => format!("{scheme}://{host_with_port}/api/v1"),
     }
 }
 
@@ -342,6 +344,16 @@ fn azure_devops_owner_path(raw: &str, host: &str, segments: &[&str]) -> Result<S
     Ok(owner.join("/"))
 }
 
+/// The plain name of a TanStack Source owner: web and Git addresses spell it `@owner` (also
+/// percent-encoded), API paths `owner`.
+fn without_owner_mark(segment: &str) -> String {
+    segment
+        .strip_prefix('@')
+        .or_else(|| segment.strip_prefix("%40"))
+        .unwrap_or(segment)
+        .to_string()
+}
+
 fn host_with_port(url: &Url) -> Result<(String, String)> {
     let raw_host = url
         .host_str()
@@ -422,6 +434,7 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
                 )));
             }
         },
+        ForgeKind::TanStackSource => (without_owner_mark(segments[0]), segments[1]),
     };
 
     let name = name_raw
@@ -491,6 +504,7 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
         | ForgeKind::GitCafe
         | ForgeKind::AzureDevOps => segments[0].to_string(),
         ForgeKind::CursorOrigin => cursor_origin_segments(&host, &segments)?[0].to_string(),
+        ForgeKind::TanStackSource => without_owner_mark(segments[0]),
     };
 
     let mut web_base_url = format!("{scheme}://{hwp}");
@@ -871,6 +885,62 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ForgeKind::CursorOrigin).unwrap(),
             "\"cursor-origin\""
+        );
+    }
+
+    #[test]
+    fn parses_tanstack_source_urls_with_and_without_the_owner_mark() {
+        let opts = ClientOptions::default();
+        for url in [
+            "https://source.tanstack.com/@TanStack/router",
+            "https://source.tanstack.com/%40TanStack/router",
+            "https://source.tanstack.com/TanStack/router",
+            "https://source.tanstack.com/@TanStack/router.git",
+            "https://source.tanstack.com/@TanStack/router/pull/7",
+            "https://source.tanstack.com/@TanStack/router/issues/7",
+            "https://source.tanstack.com/@TanStack/router/tree/main/docs",
+            // The forge has no SSH, but the remote still names the repository.
+            "git@source.tanstack.com:@TanStack/router.git",
+            "git@source.tanstack.com:TanStack/router.git",
+            "ssh://git@source.tanstack.com/@TanStack/router.git",
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap();
+            assert_eq!(r.forge, ForgeKind::TanStackSource, "{url}");
+            assert_eq!(
+                (r.owner.as_str(), r.name.as_str()),
+                ("TanStack", "router"),
+                "{url}"
+            );
+            assert_eq!(r.api_base_url, "https://source.tanstack.com/api/v1");
+            assert_eq!(r.web_base_url, "https://source.tanstack.com");
+            assert!(r.is_default_host);
+        }
+        assert!(parse_repo_url("https://source.tanstack.com/@/router", &opts).is_err());
+
+        for url in [
+            "https://source.tanstack.com/@TanStack",
+            "https://source.tanstack.com/TanStack",
+        ] {
+            let owner = parse_owner_url(url, &opts).unwrap();
+            assert_eq!(owner.forge, ForgeKind::TanStackSource);
+            assert_eq!(owner.name, "TanStack");
+        }
+
+        // The mark belongs to this forge only.
+        let gitea = opts.with_forge(ForgeKind::Gitea);
+        let other = parse_repo_url("https://git.example.org/@team/app", &gitea).unwrap();
+        assert_eq!(other.owner, "@team");
+
+        for name in ["tanstack-source", "tanstack", "tanstacksource"] {
+            assert_eq!(
+                name.parse::<ForgeKind>().unwrap(),
+                ForgeKind::TanStackSource
+            );
+        }
+        assert_eq!(ForgeKind::TanStackSource.to_string(), "tanstack-source");
+        assert_eq!(
+            serde_json::to_string(&ForgeKind::TanStackSource).unwrap(),
+            "\"tanstack-source\""
         );
     }
 

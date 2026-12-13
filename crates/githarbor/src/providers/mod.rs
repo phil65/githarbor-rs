@@ -12,3 +12,5 @@ pub mod github;
 pub mod gitlab;
 #[cfg(feature = "gitly")]
 pub mod gitly;
+#[cfg(feature = "tanstack_source")]
+pub mod tanstack_source;

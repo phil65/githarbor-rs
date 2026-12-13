@@ -1,4 +1,4 @@
-//! Host-scoped CLI credential discovery for `gh`, `glab`, and `tea`.
+//! Host-scoped CLI credential discovery for `gh`, `glab`, `tea`, and `src`.
 //!
 //! Reads standard CLI configuration files strictly keyed by hostname so tokens are
 //! never leaked across hosts:
@@ -6,6 +6,7 @@
 //!   (a login kept in the system keyring has no token there; `gh auth token` is asked for it)
 //! - GitLab CLI (`glab`): `$GLAB_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/glab-cli/config.yml` or `~/.config/glab-cli/config.yml`
 //! - Gitea/Forgejo CLI (`tea`): `$TEA_CONFIG_DIR/config.yml` or `$XDG_CONFIG_HOME/tea/config.yml` or `~/.config/tea/config.yml`
+//! - TanStack Source CLI (`src`): `$XDG_CONFIG_HOME/src/hosts.json` or `~/.config/src/hosts.json`
 
 use std::collections::HashMap;
 use std::io::BufRead as _;
@@ -29,7 +30,7 @@ const GH_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
 const GH_MISSING_TTL: Duration = Duration::from_secs(10);
 
 /// Discover an API token for `(forge, host)` from the corresponding CLI tool's local
-/// configuration file (`gh`, `glab`, or `tea`), strictly matching `host`.
+/// configuration file (`gh`, `glab`, `tea`, or `src`), strictly matching `host`.
 ///
 /// For a `gh` login on `host` whose token is in the system keyring, `gh auth token` is run.
 pub fn discover_cli_token(forge: ForgeKind, host: &str) -> Option<SecretString> {
@@ -152,6 +153,7 @@ pub(crate) fn parse_cli_config(forge: ForgeKind, content: &str, host: &str) -> O
         ForgeKind::Gitea => parse_tea_config_yml(content, &target),
         ForgeKind::Gitly | ForgeKind::GitCafe | ForgeKind::AzureDevOps => None,
         ForgeKind::CursorOrigin => None,
+        ForgeKind::TanStackSource => parse_src_hosts_json(content, &target),
     }
 }
 
@@ -238,8 +240,29 @@ fn candidate_config_paths(forge: ForgeKind) -> Vec<PathBuf> {
         }
         ForgeKind::Gitly | ForgeKind::GitCafe | ForgeKind::AzureDevOps => {}
         ForgeKind::CursorOrigin => {}
+        ForgeKind::TanStackSource => {
+            if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
+                paths.push(PathBuf::from(xdg).join("src").join("hosts.json"));
+            } else if let Some(home) = home_dir() {
+                paths.push(home.join(".config").join("src").join("hosts.json"));
+            }
+            if let Some(appdata) = non_empty_env("APPDATA") {
+                paths.push(PathBuf::from(appdata).join("src").join("hosts.json"));
+            }
+        }
     }
     paths
+}
+
+/// The active account of `target_host` in the `hosts.json` of the `src` CLI:
+/// `{ "<host>": { "user", "token", ... } }`.
+fn parse_src_hosts_json(content: &str, target_host: &str) -> Option<String> {
+    let hosts: serde_json::Map<String, serde_json::Value> = serde_json::from_str(content).ok()?;
+    let (_, entry) = hosts
+        .iter()
+        .find(|(host, _)| normalize_host(host) == target_host)?;
+    let token = entry.get("token")?.as_str()?.trim();
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -663,6 +686,30 @@ pub(crate) fn discover_cli_token_from_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_src_hosts_json_strictly_by_host() {
+        // The shape that `src auth login` writes.
+        let json = r#"{
+          "source.tanstack.com": {
+            "user": "ana", "token": "tsp_active", "gitProtocol": "https", "source": "device",
+            "users": { "bob": { "token": "tsp_other", "source": "token" } }
+          },
+          "localhost:5173": { "user": "dev", "token": "tsp_dev", "gitProtocol": "https" }
+        }"#;
+        let parse = |host: &str| parse_cli_config(ForgeKind::TanStackSource, json, host);
+        assert_eq!(parse("source.tanstack.com").as_deref(), Some("tsp_active"));
+        assert_eq!(parse("Source.TanStack.com").as_deref(), Some("tsp_active"));
+        assert_eq!(parse("tanstack.com"), None);
+        assert_eq!(parse("localhost"), None);
+        assert_eq!(parse(""), None);
+        for damaged in ["", "[]", r#"{"source.tanstack.com": {"token": ""}}"#] {
+            assert_eq!(
+                parse_cli_config(ForgeKind::TanStackSource, damaged, "source.tanstack.com"),
+                None
+            );
+        }
+    }
 
     #[test]
     fn parses_gh_hosts_direct_and_multi_user() {
