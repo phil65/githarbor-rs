@@ -54,7 +54,7 @@ forge built in).
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.10" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "local", "schema"
+  githarbor = "0.11" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "local", "schema"
   ```
 
 ## Forges
