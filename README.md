@@ -6,7 +6,11 @@ features, **Gitly**, **GitCafe**, **Azure DevOps**, **Bitbucket Cloud**, **Curso
 **TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI & MCP server** (all with every
 forge built in).
 
+Documentation: <https://phil65.github.io/githarbor-rs/> · Rust API: <https://docs.rs/githarbor>
+
 ## Highlights
+
+<!-- --8<-- [start:highlights] -->
 
 - **One shared core** across Rust (`githarbor`), Python (`githarbor-rs`), TypeScript/Bun
   (`githarbor-rs`), and CLI/MCP (`githarbor-cli`).
@@ -36,6 +40,8 @@ forge built in).
   repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
   cross-forge `create_pull_request_from_diff`, and a raw `request_json` escape hatch.
 
+<!-- --8<-- [end:highlights] -->
+
 ## Installation
 
 - **Python** (CPython >= 3.14, prebuilt `abi3` wheels):
@@ -59,6 +65,8 @@ forge built in).
 
 ## Forges
 
+<!-- --8<-- [start:forges] -->
+
 | Forge | Cargo feature | Live tests |
 |---|---|---|
 | GitHub, GitLab, Gitea / Forgejo / Codeberg | `github`, `gitlab`, `gitea` (default) | reads of public repositories |
@@ -74,6 +82,8 @@ Cursor Origin that is all there is: their **writes** (creating, commenting, revi
 whatever needs a login follow the API documentation and have never run against the real service. Try
 them on a test repository first, and please report what does not work.
 
+<!-- --8<-- [end:forges] -->
+
 ## Workspace layout
 
 | Crate | Purpose |
@@ -86,6 +96,8 @@ them on a test repository first, and please report what does not work.
 ## Quickstart
 
 ### Rust
+
+<!-- --8<-- [start:rust] -->
 
 ```rust
 use githarbor::{ClientOptions, SearchCodeOpts, SearchIssuesOpts, open_auto, open_workspace};
@@ -109,7 +121,11 @@ async fn main() -> githarbor::Result<()> {
 }
 ```
 
+<!-- --8<-- [end:rust] -->
+
 ### Python (async-only)
+
+<!-- --8<-- [start:python] -->
 
 ```python
 import asyncio
@@ -130,7 +146,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+<!-- --8<-- [end:python] -->
+
 ### TypeScript / Bun
+
+<!-- --8<-- [start:typescript] -->
 
 ```ts
 import { openAuto, openWorkspace } from "githarbor-rs";
@@ -146,7 +166,11 @@ const brief = await ws.brief(); // local status + open PR + CI status + unresolv
 console.log(brief.status, brief.pr, brief.ciTriage);
 ```
 
+<!-- --8<-- [end:typescript] -->
+
 ### CLI & MCP server
+
+<!-- --8<-- [start:cli] -->
 
 ```bash
 githarbor info                                   # resolves `.` from .git/config
@@ -172,7 +196,11 @@ githarbor mcp --toolset review --read-only       # scope exposed MCP tools (full
 Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of
 automatic `gh`/`glab`/`tea`/`src` config token discovery.
 
+<!-- --8<-- [end:cli] -->
+
 ### Merging and reviewing only what was read
+
+<!-- --8<-- [start:merging] -->
 
 Between reading a pull request and merging it, somebody can push. `expected_head_sha` on
 `merge_pull_request` and `submit_pr_review` names the head commit that was read (`PullRequest.head_sha`,
@@ -216,7 +244,11 @@ before the write, and a push within that moment (one or two requests) goes unnot
 | Bitbucket Cloud | read before | read before |
 | Gitly | no merges | `NotSupported`: it reports no head commit |
 
+<!-- --8<-- [end:merging] -->
+
 ### Reviews with line comments
+
+<!-- --8<-- [start:reviews] -->
 
 `submit_pr_review` takes comments on lines of the diff and posts them together with the verdict. `line`
 counts in the new file; with `"side": "old"` (removed lines) in the old one; `start_line` makes it a range.
@@ -258,7 +290,11 @@ Comments that you have pending on the same pull request are published along on G
 Source. With an unfinished review of yours, Cursor Origin and GitCafe refuse another one, and on GitLab
 before 19.7 githarbor does, as it would publish your drafts too.
 
+<!-- --8<-- [end:reviews] -->
+
 ### GitCafe (`gitcafe` feature)
+
+<!-- --8<-- [start:gitcafe] -->
 
 `https://git.cafe/<owner>/<repo>` URLs (also `.../pull/<n>`, `.../issues/<n>`, SSH remotes) open
 the GitCafe provider when the `gitcafe` feature is enabled (it is part of `all`, so the CLI and the
@@ -271,7 +307,11 @@ author, taken (like the `cafe` CLI) from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` 
 workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
 are not available in the GitCafe API and return `NotSupported`.
 
+<!-- --8<-- [end:gitcafe] -->
+
 ### Azure DevOps (`azure_devops` feature)
+
+<!-- --8<-- [start:azure-devops] -->
 
 A repository is `organization/project/repository`, so the owner is `organization/project` and the
 name is the repository. These URL forms open the provider (project and repository names are decoded,
@@ -311,7 +351,11 @@ error.
 Releases, contributors, commit search, creating labels, reactions other than on comments and
 repository descriptions are not available and return `NotSupported`.
 
+<!-- --8<-- [end:azure-devops] -->
+
 ### Cursor Origin (`cursor_origin` feature)
+
+<!-- --8<-- [start:cursor-origin] -->
 
 Git remotes (`https://origin.cursor.com/<owner>/<repo>.git`, SSH, and the older `/git/<owner>/...`
 form) and web pages (`https://cursor.com/codebase/<owner>/<repo>`, also `.../pull/<n>`) open the
@@ -339,7 +383,11 @@ one, since Origin would merge both. Rebase merges, custom merge messages, issues
 workflow runs, milestones, languages, contributors, reactions on a pull request itself (comments
 have them), public repositories and repository descriptions do not exist there and return `NotSupported`.
 
+<!-- --8<-- [end:cursor-origin] -->
+
 ### TanStack Source (`tanstack_source` feature)
+
+<!-- --8<-- [start:tanstack-source] -->
 
 `https://source.tanstack.com/@<owner>/<repo>` URLs (with or without the `@`, also `.../pull/<n>`,
 `.../issues/<n>`) open the TanStack Source provider when the `tanstack_source` feature is enabled
@@ -363,7 +411,11 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
 Languages, contributors, milestones, branch comparison and changing the base of a pull request are
 not available in the API and return `NotSupported`.
 
+<!-- --8<-- [end:tanstack-source] -->
+
 ### Bitbucket Cloud (`bitbucket` feature)
+
+<!-- --8<-- [start:bitbucket] -->
 
 `https://bitbucket.org/<workspace>/<repo>` URLs (also `.../pull-requests/<n>` and SSH remotes) open
 the Bitbucket provider when the `bitbucket` feature is enabled (it is part of `all`). Self-hosted
@@ -388,6 +440,8 @@ allows 60 requests per hour.
 - **`NotSupported`**: issues, labels and milestones (Bitbucket removed its issue tracker in August
   2026), reactions, releases, contributors, language breakdown, and pipeline definitions, reruns and
   artifacts. Repository downloads and pull request tasks are reachable with `request_json`.
+
+<!-- --8<-- [end:bitbucket] -->
 
 ## Development
 

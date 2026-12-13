@@ -7,6 +7,10 @@
 (`pyo3`, async-only) and **TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI &
 MCP server**. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the full design and milestones.
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/githarbor-rs/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Layout
 
 - `crates/githarbor/` — core Rust library (`error`, `model`, `url`, `local`, `http`, `traits`,
