@@ -1,0 +1,582 @@
+//! Pull request helpers: models, diffs, threads, completion and branch policies.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::AzureDevOpsRepository;
+use super::client::{map_concurrent, paginate_skip};
+use super::patch::{FileDiff, file_diff};
+use super::types::*;
+use crate::error::{Error, Result};
+use crate::model::{
+    Comment, CommitStatusState, CreatePullRequestReviewComment, PullRequest, PullRequestState,
+    ReviewThread, StatusCheck,
+};
+
+/// Lists cut descriptions at this many UTF-16 units; only a single pull request has all of it.
+const LIST_DESCRIPTION_LIMIT: usize = 400;
+
+/// Artifact-scoped policy evaluations are still a preview resource in 7.1.
+const POLICY_EVALUATIONS_VERSION: &str = "7.1-preview.1";
+
+/// A comment id is only unique within its thread, so ids are `{thread}:{comment}`.
+pub(super) fn comment_key(thread: u64, comment: u64) -> String {
+    format!("{thread}:{comment}")
+}
+
+pub(super) fn parse_comment_key(id: &str) -> Result<(u64, u64)> {
+    id.split_once(':')
+        .and_then(|(t, c)| Some((t.trim().parse().ok()?, c.trim().parse().ok()?)))
+        .ok_or_else(|| {
+            Error::Validation(format!(
+                "invalid Azure DevOps pull request comment id '{id}' (expected 'thread:comment')"
+            ))
+        })
+}
+
+impl AzureDevOpsRepository {
+    pub(super) fn pull_path(&self, number: u64, suffix: &str) -> String {
+        self.git(&format!("/pullRequests/{number}{suffix}"))
+    }
+
+    pub(super) async fn raw_pull(&self, number: u64) -> Result<AzPullRequest> {
+        self.http.get_json(&self.pull_path(number, ""), &[]).await
+    }
+
+    pub(super) async fn list_raw_pulls(
+        &self,
+        query: &[(&str, String)],
+        limit: Option<usize>,
+        predicate: impl FnMut(&AzPullRequest) -> bool,
+    ) -> Result<Vec<AzPullRequest>> {
+        paginate_skip(
+            &self.http,
+            &self.git("/pullrequests"),
+            query,
+            ("$skip", "$top"),
+            limit,
+            predicate,
+        )
+        .await
+    }
+
+    /// Replace descriptions the list endpoint cut off with the full ones.
+    pub(super) async fn full_descriptions(
+        &self,
+        mut pulls: Vec<AzPullRequest>,
+    ) -> Result<Vec<AzPullRequest>> {
+        let cut: Vec<u64> = pulls
+            .iter()
+            .filter(|p| {
+                p.description
+                    .as_ref()
+                    .is_some_and(|d| d.encode_utf16().count() >= LIST_DESCRIPTION_LIMIT)
+            })
+            .map(|p| p.pull_request_id)
+            .collect();
+        let full = map_concurrent(cut, |number| {
+            let (http, path) = (self.http.clone(), self.pull_path(number, ""));
+            async move { http.get_json::<AzPullRequest>(&path, &[]).await }
+        })
+        .await?;
+        let mut full: HashMap<u64, Option<String>> = full
+            .into_iter()
+            .map(|p| (p.pull_request_id, p.description))
+            .collect();
+        for pull in &mut pulls {
+            if let Some(description) = full.remove(&pull.pull_request_id) {
+                pull.description = description;
+            }
+        }
+        Ok(pulls)
+    }
+
+    async fn raw_iterations(&self, number: u64) -> Result<Vec<AzIteration>> {
+        let list: AzList<AzIteration> = self
+            .http
+            .get_json(&self.pull_path(number, "/iterations"), &[])
+            .await?;
+        Ok(list.value)
+    }
+
+    /// A single pull request with its labels and the current head commit.
+    pub(super) async fn pull(&self, number: u64) -> Result<PullRequest> {
+        let mut raw = self.raw_pull(number).await?;
+        if raw.labels.is_none() {
+            raw.labels = Some(self.pull_labels(&raw).await?);
+        }
+        if raw.head_is_stale() {
+            match self.raw_iterations(number).await {
+                Ok(iterations) => {
+                    if let Some(head) = iterations
+                        .into_iter()
+                        .max_by_key(|i| i.id)
+                        .and_then(|i| i.source_ref_commit)
+                    {
+                        raw.last_merge_source_commit = Some(head);
+                    }
+                }
+                // Iterations need a sign-in even in public projects.
+                Err(Error::Auth(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(self.pull_model(raw))
+    }
+
+    /// A single pull request comes without labels, and the labels endpoint needs a sign-in even in
+    /// public projects; the list endpoint includes them for everybody.
+    async fn pull_labels(&self, raw: &AzPullRequest) -> Result<Vec<AzPrLabel>> {
+        let number = raw.pull_request_id;
+        match self
+            .http
+            .get_json::<AzList<AzPrLabel>>(&self.pull_path(number, "/labels"), &[])
+            .await
+        {
+            Ok(list) => return Ok(list.value),
+            Err(Error::Auth(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let query = [
+            ("searchCriteria.status", "all".to_string()),
+            ("searchCriteria.sourceRefName", raw.source_ref_name.clone()),
+            ("searchCriteria.targetRefName", raw.target_ref_name.clone()),
+        ];
+        let found = self
+            .list_raw_pulls(&query, Some(1), |p| p.pull_request_id == number)
+            .await?;
+        Ok(found
+            .into_iter()
+            .next()
+            .and_then(|p| p.labels)
+            .unwrap_or_default())
+    }
+
+    pub(super) fn pull_model(&self, raw: AzPullRequest) -> PullRequest {
+        let state = raw.state();
+        let mergeable = raw.mergeable();
+        let merged = state == PullRequestState::Merged;
+        let closed = state != PullRequestState::Open;
+        let from_fork = raw.fork_source.is_some();
+        let head_repo = match raw.fork_source {
+            Some(ref fork) => fork.repository.as_ref().and_then(|r| {
+                let project = r.project.as_ref().filter(|p| !p.name.is_empty())?;
+                (!r.name.is_empty()).then(|| format!("{}/{}/{}", self.org, project.name, r.name))
+            }),
+            None => Some(self.full_name()),
+        };
+        PullRequest {
+            number: raw.pull_request_id,
+            title: raw.title,
+            body: raw.description.unwrap_or_default(),
+            state,
+            draft: raw.is_draft,
+            source_branch: short_ref(&raw.source_ref_name).to_string(),
+            target_branch: short_ref(&raw.target_ref_name).to_string(),
+            head_sha: raw.last_merge_source_commit.map(|c| c.commit_id),
+            head_repo,
+            from_fork: Some(from_fork),
+            author: raw.created_by.map(AzIdentity::into_user),
+            // Azure DevOps pull requests have reviewers, but no assignees.
+            assignees: Vec::new(),
+            labels: raw
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(AzPrLabel::into_label)
+                .collect(),
+            merged_by: raw.closed_by.filter(|_| merged).map(AzIdentity::into_user),
+            mergeable,
+            commits_count: None,
+            review_comments_count: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            created_at: raw.creation_date,
+            updated_at: None,
+            merged_at: raw.closed_date.filter(|_| merged),
+            closed_at: raw.closed_date.filter(|_| closed),
+            url: Some(self.pull_url(raw.pull_request_id)),
+            visibility: None,
+        }
+    }
+
+    fn pull_url(&self, number: u64) -> String {
+        format!("{}/pullrequest/{number}", self.repo_url())
+    }
+
+    // --- Diffs ---------------------------------------------------------------------------
+
+    /// All changed files between two commits' merge base and `head`, plus ahead / behind counts.
+    pub(super) async fn changed_files(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<(Vec<ChangedFile>, Option<u64>, Option<u64>)> {
+        let path = self.git("/diffs/commits");
+        let mut files = Vec::new();
+        let mut skip = 0;
+        loop {
+            let query = [
+                ("baseVersionType", "commit".to_string()),
+                ("baseVersion", base.to_string()),
+                ("targetVersionType", "commit".to_string()),
+                ("targetVersion", head.to_string()),
+                ("diffCommonCommit", "true".to_string()),
+                ("$skip", skip.to_string()),
+                ("$top", "1000".to_string()),
+            ];
+            let page: AzCommitDiffs = self.http.get_json(&path, &query).await?;
+            files.extend(page.changes.iter().filter_map(AzChange::file));
+            skip += page.changes.len();
+            if page.all_changes_included || page.changes.is_empty() {
+                return Ok((files, page.ahead_count, page.behind_count));
+            }
+        }
+    }
+
+    /// Diff every file from its two blobs. The last result is kept: asking for the files and the
+    /// unified diff of a pull request (often at the same time) reads the blobs once.
+    pub(super) async fn diff_files(
+        &self,
+        base: &str,
+        head: &str,
+        files: Vec<ChangedFile>,
+    ) -> Result<Arc<Vec<FileDiff>>> {
+        let key = (base.to_string(), head.to_string());
+        let mut last = self.last_diff.lock().await;
+        if let Some((cached, diffs)) = last.as_ref()
+            && *cached == key
+        {
+            return Ok(diffs.clone());
+        }
+        let blob = |id: &Option<String>| id.as_ref().map(|id| self.git(&format!("/blobs/{id}")));
+        let diffs = map_concurrent(files, |file| {
+            let http = self.http.clone();
+            // Nothing to read when the content did not change, or when it is another repository's.
+            let same = file.old_blob == file.new_blob || file.submodule;
+            let paths = if same {
+                (None, None)
+            } else {
+                (blob(&file.old_blob), blob(&file.new_blob))
+            };
+            async move {
+                let read = async |path: Option<String>| match path {
+                    Some(p) => {
+                        http.get_bytes(&p, &[("$format", "octetStream".to_string())])
+                            .await
+                    }
+                    None => Ok(Vec::new()),
+                };
+                let (old, new) = tokio::try_join!(read(paths.0), read(paths.1))?;
+                tokio::task::spawn_blocking(move || file_diff(&file, &old, &new))
+                    .await
+                    .map_err(|e| Error::Io(std::io::Error::other(e)))
+            }
+        })
+        .await?;
+        let diffs = Arc::new(diffs);
+        *last = Some((key, diffs.clone()));
+        Ok(diffs)
+    }
+
+    pub(super) async fn pull_diff(&self, number: u64) -> Result<Arc<Vec<FileDiff>>> {
+        let raw = self.raw_pull(number).await?;
+        // Both commits belong to the same trial merge, so they describe one state.
+        let (Some(head), Some(base)) = (
+            raw.last_merge_source_commit.as_ref(),
+            raw.last_merge_target_commit.as_ref(),
+        ) else {
+            return Err(Error::Validation(format!(
+                "Azure DevOps has not computed the changes of pull request #{number} yet"
+            )));
+        };
+        let (base, head) = (&base.commit_id, &head.commit_id);
+        let (files, _, _) = self.changed_files(base, head).await?;
+        self.diff_files(base, head, files).await
+    }
+
+    // --- Comments and threads ------------------------------------------------------------
+
+    /// Threads with at least one comment written by somebody.
+    pub(super) async fn threads(&self, number: u64) -> Result<Vec<AzThread>> {
+        let list: AzList<AzThread> = self
+            .http
+            .get_json(&self.pull_path(number, "/threads"), &[])
+            .await?;
+        Ok(list
+            .value
+            .into_iter()
+            .filter_map(|mut t| {
+                t.comments.retain(AzComment::is_visible);
+                (!t.is_deleted && !t.comments.is_empty()).then_some(t)
+            })
+            .collect())
+    }
+
+    pub(super) fn comment_model(&self, number: u64, thread: u64, raw: AzComment) -> Comment {
+        let created_at = raw.published_date.unwrap_or_default();
+        Comment {
+            id: comment_key(thread, raw.id),
+            body: raw.content.unwrap_or_default(),
+            author: raw.author.unwrap_or_default().into_user(),
+            created_at,
+            updated_at: raw.last_content_updated_date.filter(|d| *d != created_at),
+            reply_to: raw
+                .parent_comment_id
+                .filter(|p| *p > 0)
+                .map(|p| comment_key(thread, p)),
+            url: Some(format!("{}?discussionId={thread}", self.pull_url(number))),
+        }
+    }
+
+    pub(super) fn thread_model(&self, number: u64, raw: AzThread) -> ReviewThread {
+        ReviewThread {
+            id: raw.id.to_string(),
+            path: raw.file_path().map(|p| trim_slash(p).to_string()),
+            line: raw.thread_context.as_ref().and_then(AzThreadContext::line),
+            is_resolved: raw.is_resolved(),
+            // Azure DevOps moves a thread along with later pushes and does not mark it outdated.
+            is_outdated: false,
+            comments: raw
+                .comments
+                .into_iter()
+                .map(|c| self.comment_model(number, raw.id, c))
+                .collect(),
+        }
+    }
+
+    /// Open a thread (status `active`, like the web UI) and return its first comment.
+    pub(super) async fn create_thread(
+        &self,
+        number: u64,
+        body: &str,
+        context: Option<(Value, Value)>,
+    ) -> Result<Comment> {
+        let mut payload = json!({
+            "comments": [{ "parentCommentId": 0, "content": body, "commentType": "text" }],
+            "status": "active",
+        });
+        if let Some((thread, pull)) = context {
+            payload["threadContext"] = thread;
+            payload["pullRequestThreadContext"] = pull;
+        }
+        let raw: AzThread = self
+            .http
+            .post_json(&self.pull_path(number, "/threads"), &payload)
+            .await?;
+        let first = raw
+            .comments
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Decode {
+                context: "pull request thread".into(),
+                message: "the created thread has no comment".into(),
+            })?;
+        Ok(self.comment_model(number, raw.id, first))
+    }
+
+    pub(super) async fn create_review_comment(
+        &self,
+        req: &CreatePullRequestReviewComment,
+    ) -> Result<Comment> {
+        let iterations = self.raw_iterations(req.number).await?;
+        let latest = iterations.iter().max_by_key(|i| i.id);
+        let iteration = if req.commit_id.is_empty() {
+            latest
+        } else {
+            iterations.iter().rev().find(|i| {
+                i.source_ref_commit
+                    .as_ref()
+                    .is_some_and(|c| c.commit_id.eq_ignore_ascii_case(&req.commit_id))
+            })
+        };
+        let iteration = iteration.map(|i| i.id).ok_or_else(|| {
+            Error::Validation(format!(
+                "commit '{}' is not the head of an iteration (push) of pull request #{}",
+                req.commit_id, req.number
+            ))
+        })?;
+
+        let file_path = format!("/{}", trim_slash(&req.path));
+        let changes_path = self.pull_path(req.number, &format!("/iterations/{iteration}/changes"));
+        let mut skip = 0;
+        let tracking_id = loop {
+            let query = [("$top", "2000".to_string()), ("$skip", skip.to_string())];
+            let page: AzIterationChanges = self.http.get_json(&changes_path, &query).await?;
+            if let Some(change) = page
+                .change_entries
+                .iter()
+                .find(|c| c.item.path.as_deref() == Some(file_path.as_str()))
+            {
+                break change.change_tracking_id;
+            }
+            match page.next_skip {
+                Some(next) if next > skip => skip = next,
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "pull request #{} does not change '{}'",
+                        req.number, req.path
+                    )));
+                }
+            }
+        };
+        let position = json!({ "line": req.line, "offset": 1 });
+        let thread = json!({
+            "filePath": file_path,
+            "rightFileStart": position,
+            "rightFileEnd": position,
+        });
+        // Equal iterations mean: compared with the common commit of source and target.
+        let pull = json!({
+            "changeTrackingId": tracking_id,
+            "iterationContext": {
+                "firstComparingIteration": iteration,
+                "secondComparingIteration": iteration,
+            },
+        });
+        self.create_thread(req.number, &req.body, Some((thread, pull)))
+            .await
+    }
+
+    /// Identity of the token's user, needed to vote.
+    pub(super) async fn viewer(&self) -> Result<AzConnectedUser> {
+        let path = self.org_api("connectionData", "7.1-preview.1");
+        let data: AzConnectionData = self.http.get_json(&path, &[]).await?;
+        data.authenticated_user
+            // The fixed id Azure DevOps reports for anonymous callers.
+            .filter(|u| !u.id.starts_with("aaaaaaaa-aaaa-aaaa-aaaa-"))
+            .ok_or_else(|| Error::Auth("a token is required to review a pull request".into()))
+    }
+
+    // --- Completion ----------------------------------------------------------------------
+
+    /// Completing is asynchronous: the pull request stays `active` (or is `completed` with a
+    /// `queued` merge) until the merge commit has been pushed to the target branch.
+    pub(super) async fn wait_completed(&self, mut raw: AzPullRequest) -> Result<()> {
+        let number = raw.pull_request_id;
+        let deadline = tokio::time::Instant::now() + self.poll.timeout;
+        let mut delay = self.poll.initial;
+        loop {
+            if raw.merge_failed() {
+                return Err(Error::Validation(format!(
+                    "merge of pull request #{number} failed: {}",
+                    raw.merge_failure_message
+                        .or(raw.merge_status)
+                        .unwrap_or_default()
+                )));
+            }
+            match raw.state() {
+                PullRequestState::Merged if raw.merge_status.as_deref() != Some("queued") => {
+                    return Ok(());
+                }
+                PullRequestState::Closed => {
+                    return Err(Error::Validation(format!(
+                        "pull request #{number} was abandoned"
+                    )));
+                }
+                _ => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(Error::Validation(format!(
+                    "pull request #{number} was not completed within {}s; a branch policy may \
+                     block it, or it may still complete on the server",
+                    self.poll.timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(delay.min(deadline - now)).await;
+            delay = (delay * 2).min(self.poll.max);
+            raw = self.raw_pull(number).await?;
+        }
+    }
+
+    // --- Checks --------------------------------------------------------------------------
+
+    /// Checks Azure DevOps keeps on the pull request instead of its head commit: build-validation
+    /// and status policies, and the statuses posted for the latest iteration.
+    pub(super) async fn pull_checks(&self, pull: &AzPullRequest) -> Result<Vec<StatusCheck>> {
+        let number = pull.pull_request_id;
+        let (policies, statuses) =
+            tokio::join!(self.policy_checks(pull), self.pull_status_checks(number));
+        let mut checks = Vec::new();
+        for (what, result) in [("policies", policies), ("statuses", statuses)] {
+            match result {
+                Ok(found) => checks.extend(found),
+                // Not readable without a sign-in, even in a public project. Say so: leaving them
+                // out could show a pull request with a failed build as green.
+                Err(Error::Auth(_)) => checks.push(StatusCheck {
+                    context: format!("pull request #{number} {what}"),
+                    state: CommitStatusState::Unknown,
+                    description: Some("not readable with the current credentials".into()),
+                    target_url: Some(self.pull_url(number)),
+                    created_at: None,
+                    updated_at: None,
+                }),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(checks)
+    }
+
+    async fn policy_checks(&self, pull: &AzPullRequest) -> Result<Vec<StatusCheck>> {
+        let project_id = self.ids().await?.project.clone();
+        let artifact = format!(
+            "vstfs:///CodeReview/CodeReviewId/{project_id}/{}",
+            pull.pull_request_id
+        );
+        let evaluations: Vec<AzPolicyEvaluation> = paginate_skip(
+            &self.http,
+            &self.api_version("policy/evaluations", POLICY_EVALUATIONS_VERSION),
+            &[("artifactId", artifact)],
+            ("$skip", "$top"),
+            None,
+            |_| true,
+        )
+        .await?;
+        let project_url = self.project_url();
+        Ok(evaluations
+            .into_iter()
+            .filter_map(|e| e.into_check(&project_url, pull.is_draft))
+            .collect())
+    }
+
+    async fn pull_status_checks(&self, number: u64) -> Result<Vec<StatusCheck>> {
+        let list: AzList<AzStatus> = self
+            .http
+            .get_json(&self.pull_path(number, "/statuses"), &[])
+            .await?;
+        if list.value.is_empty() {
+            return Ok(Vec::new());
+        }
+        let latest_iteration = if list.value.iter().any(|s| s.iteration_id.is_some()) {
+            self.raw_iterations(number)
+                .await?
+                .iter()
+                .map(|i| i.id)
+                .max()
+        } else {
+            None
+        };
+        // Every post adds a status; the newest one of a context counts.
+        let mut latest: Vec<AzStatus> = Vec::new();
+        for status in list.value {
+            if status.iteration_id.is_some() && status.iteration_id != latest_iteration {
+                continue;
+            }
+            let context = status.context_name();
+            match latest.iter_mut().find(|s| s.context_name() == context) {
+                Some(known) if known.id < status.id => *known = status,
+                Some(_) => {}
+                None => latest.push(status),
+            }
+        }
+        let project_url = self.project_url();
+        Ok(latest
+            .into_iter()
+            .filter_map(|s| s.into_check(&project_url))
+            .collect())
+    }
+}

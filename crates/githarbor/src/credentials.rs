@@ -150,7 +150,7 @@ pub(crate) fn parse_cli_config(forge: ForgeKind, content: &str, host: &str) -> O
         ForgeKind::GitHub => parse_gh_hosts_yml(content, &target),
         ForgeKind::GitLab => parse_glab_config_yml(content, &target),
         ForgeKind::Gitea => parse_tea_config_yml(content, &target),
-        ForgeKind::Gitly | ForgeKind::GitCafe => None,
+        ForgeKind::Gitly | ForgeKind::GitCafe | ForgeKind::AzureDevOps => None,
         ForgeKind::CursorOrigin => None,
     }
 }
@@ -236,7 +236,7 @@ fn candidate_config_paths(forge: ForgeKind) -> Vec<PathBuf> {
                 paths.push(PathBuf::from(appdata).join("tea").join("config.yml"));
             }
         }
-        ForgeKind::Gitly | ForgeKind::GitCafe => {}
+        ForgeKind::Gitly | ForgeKind::GitCafe | ForgeKind::AzureDevOps => {}
         ForgeKind::CursorOrigin => {}
     }
     paths

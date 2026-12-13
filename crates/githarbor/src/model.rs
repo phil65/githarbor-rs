@@ -19,6 +19,8 @@ pub enum ForgeKind {
     Gitea,
     Gitly,
     GitCafe,
+    #[serde(rename = "azure-devops")]
+    AzureDevOps,
     #[serde(rename = "cursor-origin")]
     CursorOrigin,
 }
@@ -31,6 +33,7 @@ impl fmt::Display for ForgeKind {
             Self::Gitea => f.write_str("gitea"),
             Self::Gitly => f.write_str("gitly"),
             Self::GitCafe => f.write_str("gitcafe"),
+            Self::AzureDevOps => f.write_str("azure-devops"),
             Self::CursorOrigin => f.write_str("cursor-origin"),
         }
     }
@@ -46,6 +49,7 @@ impl FromStr for ForgeKind {
             "gitea" | "forgejo" | "codeberg" => Ok(Self::Gitea),
             "gitly" => Ok(Self::Gitly),
             "gitcafe" | "git.cafe" => Ok(Self::GitCafe),
+            "azure-devops" | "azure" | "azuredevops" | "ado" => Ok(Self::AzureDevOps),
             "cursor-origin" | "cursororigin" | "origin" => Ok(Self::CursorOrigin),
             other => Err(Error::InvalidUrl(format!("unknown forge kind: '{other}'"))),
         }

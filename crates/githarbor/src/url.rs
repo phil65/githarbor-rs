@@ -148,6 +148,7 @@ fn detect_forge(host: &str, override_forge: Option<ForgeKind>) -> Result<(ForgeK
         "codeberg.org" | "www.codeberg.org" | "gitea.com" => Some(ForgeKind::Gitea),
         "gitly.org" | "www.gitly.org" => Some(ForgeKind::Gitly),
         "git.cafe" => Some(ForgeKind::GitCafe),
+        h if is_azure_devops_host(h) => Some(ForgeKind::AzureDevOps),
         CURSOR_ORIGIN_GIT_HOST => Some(ForgeKind::CursorOrigin),
         _ => None,
     };
@@ -201,6 +202,8 @@ fn default_api_base(
         ForgeKind::GitLab => format!("{scheme}://{host_with_port}/api/v4"),
         ForgeKind::Gitea | ForgeKind::Gitly => format!("{scheme}://{host_with_port}/api/v1"),
         ForgeKind::GitCafe => format!("{scheme}://{host_with_port}/api"),
+        // REST paths are `/{organization}/{project}/_apis/...`, directly below the origin.
+        ForgeKind::AzureDevOps => format!("{scheme}://{host_with_port}"),
         ForgeKind::CursorOrigin => {
             if is_default {
                 "https://api.cursor.com/v1/origin".into()
@@ -209,6 +212,132 @@ fn default_api_base(
             }
         }
     }
+}
+
+/// Azure DevOps Services hosts: `dev.azure.com`, `ssh.dev.azure.com` and the legacy
+/// `{organization}.visualstudio.com` / `vs-ssh.visualstudio.com`.
+fn is_azure_devops_host(lower_host: &str) -> bool {
+    lower_host == "dev.azure.com"
+        || lower_host == "ssh.dev.azure.com"
+        || lower_host
+            .strip_suffix(".visualstudio.com")
+            .is_some_and(|org| !org.is_empty() && !org.contains('.'))
+}
+
+/// `(host, web_base_url, api_base_url)`: every Azure DevOps Services host is served by
+/// `https://dev.azure.com`; an Azure DevOps Server keeps its own origin.
+fn azure_devops_bases(
+    host: &str,
+    hwp: &str,
+    scheme: &str,
+    opts: &ClientOptions,
+) -> (String, String, String) {
+    let (host, web) = if is_azure_devops_host(&host.to_ascii_lowercase()) {
+        ("dev.azure.com".to_string(), "https://dev.azure.com".into())
+    } else {
+        (host.to_string(), format!("{scheme}://{hwp}"))
+    };
+    let api = opts
+        .base_url
+        .as_deref()
+        .map_or_else(|| web.clone(), |b| b.trim_end_matches('/').to_string());
+    (host, web, api)
+}
+
+/// Percent-decode Azure DevOps path segments (project and repository names may hold spaces).
+fn azure_devops_decode(raw: &str, segments: &[&str]) -> Result<Vec<String>> {
+    segments
+        .iter()
+        .map(|s| {
+            percent_encoding::percent_decode_str(s)
+                .decode_utf8()
+                .ok()
+                .map(|d| d.into_owned())
+                .filter(|d| !d.trim().is_empty() && !d.contains('/'))
+                .ok_or_else(|| Error::InvalidUrl(format!("invalid path segment '{s}' in '{raw}'")))
+        })
+        .collect()
+}
+
+/// The `/{organization}[/{project}]` part in front of the first `_route` segment. A legacy host
+/// names the organization itself and may add `DefaultCollection`.
+fn azure_devops_prefix(raw: &str, host: &str, segments: &[&str]) -> Result<Vec<String>> {
+    let is_collection = |s: &String| s.eq_ignore_ascii_case("DefaultCollection");
+    let before: Vec<&str> = segments
+        .iter()
+        .copied()
+        .take_while(|s| !s.starts_with('_'))
+        .collect();
+    let mut prefix = azure_devops_decode(raw, &before)?;
+    if let Some(org) = host.to_ascii_lowercase().strip_suffix(".visualstudio.com") {
+        if prefix.first().is_some_and(is_collection) {
+            prefix.remove(0);
+        }
+        prefix.insert(0, org.to_string());
+    }
+    Ok(prefix)
+}
+
+/// Split an Azure DevOps repository URL path into `("{organization}/{project}", repository)`.
+///
+/// Accepts `/{org}/{project}/_git/{repo}`, the short `/{org}/_git/{repo}` (the project is named
+/// like the repository), SSH `v3/{org}/{project}/{repo}`, legacy hosts and, for an Azure DevOps
+/// Server, `/[{virtual directory}/]{collection}/{project}/_git/{repo}`. Names are decoded and kept
+/// as written (Azure DevOps treats a `.git` suffix as part of the name).
+fn azure_devops_repo_path(raw: &str, host: &str, segments: &[&str]) -> Result<(String, String)> {
+    let invalid = || {
+        Error::InvalidUrl(format!(
+            "Azure DevOps repository URL must look like \
+             'https://dev.azure.com/{{organization}}/{{project}}/_git/{{repository}}': '{raw}'"
+        ))
+    };
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "ssh.dev.azure.com" | "vs-ssh.visualstudio.com"
+    ) {
+        let parts = azure_devops_decode(raw, segments)?;
+        return match parts.as_slice() {
+            [v3, org, project, repo] if v3 == "v3" => {
+                Ok((format!("{org}/{project}"), repo.clone()))
+            }
+            _ => Err(invalid()),
+        };
+    }
+
+    let git = segments
+        .iter()
+        .position(|s| *s == "_git")
+        .ok_or_else(invalid)?;
+    // `_git/_full/{repo}` and `_git/_optimized/{repo}` are clone variants of the same repository.
+    let name = segments[git + 1..]
+        .iter()
+        .copied()
+        .find(|s| !matches!(*s, "_full" | "_optimized"))
+        .ok_or_else(invalid)?;
+    let name = azure_devops_decode(raw, &[name])?.remove(0);
+    let mut owner = azure_devops_prefix(raw, host, &segments[..git])?;
+    let short = owner.len() == 1
+        || owner
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("DefaultCollection"));
+    if short {
+        owner.push(name.clone());
+    }
+    if owner.len() < 2 {
+        return Err(invalid());
+    }
+    Ok((owner.join("/"), name))
+}
+
+/// Owner of an Azure DevOps URL: `{organization}` or `{organization}/{project}`.
+fn azure_devops_owner_path(raw: &str, host: &str, segments: &[&str]) -> Result<String> {
+    let owner = azure_devops_prefix(raw, host, segments)?;
+    if owner.is_empty() {
+        return Err(Error::InvalidUrl(format!(
+            "owner URL missing the Azure DevOps organization: '{raw}'"
+        )));
+    }
+    Ok(owner.join("/"))
 }
 
 fn host_with_port(url: &Url) -> Result<(String, String)> {
@@ -243,6 +372,20 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
     let raw_path = url.path().trim_matches('/');
     let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
 
+    if forge == ForgeKind::AzureDevOps {
+        let (owner, name) = azure_devops_repo_path(raw, &host, &segments)?;
+        let (host, web_base_url, api_base_url) = azure_devops_bases(&host, &hwp, scheme, opts);
+        return Ok(RepoRef {
+            forge,
+            host,
+            api_base_url,
+            web_base_url,
+            owner,
+            name,
+            is_default_host: is_default_host && opts.base_url.is_none(),
+        });
+    }
+
     if segments.len() < 2 {
         return Err(Error::InvalidUrl(format!(
             "repository URL must contain owner and repo name: '{raw}'"
@@ -264,9 +407,11 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
             let owner = clean[..clean.len() - 1].join("/");
             (owner, name)
         }
-        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
-            (segments[0].to_string(), segments[1])
-        }
+        ForgeKind::GitHub
+        | ForgeKind::Gitea
+        | ForgeKind::Gitly
+        | ForgeKind::GitCafe
+        | ForgeKind::AzureDevOps => (segments[0].to_string(), segments[1]),
         ForgeKind::CursorOrigin => match cursor_origin_segments(&host, &segments)? {
             [owner, name, ..] => ((*owner).to_string(), *name),
             _ => {
@@ -317,6 +462,19 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
 
     let raw_path = url.path().trim_matches('/');
     let segments: Vec<&str> = raw_path.split('/').filter(|s| !s.is_empty()).collect();
+    if forge == ForgeKind::AzureDevOps {
+        let name = azure_devops_owner_path(raw, &host, &segments)?;
+        let (host, web_base_url, api_base_url) = azure_devops_bases(&host, &hwp, scheme, opts);
+        return Ok(OwnerRef {
+            forge,
+            host,
+            api_base_url,
+            web_base_url,
+            name,
+            is_default_host: is_default_host && opts.base_url.is_none(),
+        });
+    }
+
     if segments.is_empty() {
         return Err(Error::InvalidUrl(format!(
             "owner URL missing user/org/group name: '{raw}'"
@@ -325,9 +483,11 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
 
     let name = match forge {
         ForgeKind::GitLab => segments.join("/"),
-        ForgeKind::GitHub | ForgeKind::Gitea | ForgeKind::Gitly | ForgeKind::GitCafe => {
-            segments[0].to_string()
-        }
+        ForgeKind::GitHub
+        | ForgeKind::Gitea
+        | ForgeKind::Gitly
+        | ForgeKind::GitCafe
+        | ForgeKind::AzureDevOps => segments[0].to_string(),
         ForgeKind::CursorOrigin => cursor_origin_segments(&host, &segments)?[0].to_string(),
     };
 
@@ -485,6 +645,139 @@ mod tests {
         assert_eq!("gitcafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
         assert_eq!("git.cafe".parse::<ForgeKind>().unwrap(), ForgeKind::GitCafe);
         assert_eq!(ForgeKind::GitCafe.to_string(), "gitcafe");
+    }
+
+    #[test]
+    fn parses_azure_devops_urls() {
+        let opts = ClientOptions::default();
+        for (url, owner, name) in [
+            (
+                "https://dev.azure.com/contoso/web/_git/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "https://contoso@dev.azure.com/contoso/My%20Project/_git/web%20app",
+                "contoso/My Project",
+                "web app",
+            ),
+            // The project is named like the repository.
+            (
+                "https://dev.azure.com/contoso/_git/app",
+                "contoso/app",
+                "app",
+            ),
+            (
+                "https://dev.azure.com/contoso/web/_git/app/pullrequest/12?_a=files",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "https://dev.azure.com/contoso/web/_git/_optimized/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "git@ssh.dev.azure.com:v3/contoso/My%20Project/app",
+                "contoso/My Project",
+                "app",
+            ),
+            (
+                "ssh://git@ssh.dev.azure.com/v3/contoso/web/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "contoso@vs-ssh.visualstudio.com:v3/contoso/web/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "https://contoso.visualstudio.com/web/_git/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "https://contoso.visualstudio.com/DefaultCollection/web/_git/app",
+                "contoso/web",
+                "app",
+            ),
+            (
+                "https://contoso.visualstudio.com/_git/app",
+                "contoso/app",
+                "app",
+            ),
+            (
+                "https://contoso.visualstudio.com/DefaultCollection/_git/app",
+                "contoso/app",
+                "app",
+            ),
+            // A suffix is part of the name.
+            (
+                "https://dev.azure.com/contoso/web/_git/app.git",
+                "contoso/web",
+                "app.git",
+            ),
+        ] {
+            let r = parse_repo_url(url, &opts).unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert_eq!(r.forge, ForgeKind::AzureDevOps, "{url}");
+            assert_eq!((r.owner.as_str(), r.name.as_str()), (owner, name), "{url}");
+            assert_eq!(r.host, "dev.azure.com");
+            assert_eq!(r.web_base_url, "https://dev.azure.com");
+            assert_eq!(r.api_base_url, "https://dev.azure.com");
+            assert!(r.is_default_host);
+        }
+        for url in [
+            "https://dev.azure.com/contoso/web",
+            "https://dev.azure.com/contoso/web/_build?definitionId=1",
+            "https://dev.azure.com/_git/app",
+            "https://dev.azure.com/contoso/web/_git",
+            "https://dev.azure.com/contoso/a%2Fb/_git/app",
+            "git@ssh.dev.azure.com:v3/contoso/app",
+        ] {
+            assert!(parse_repo_url(url, &opts).is_err(), "{url}");
+        }
+
+        // Never the cloud's environment token for another host or base URL.
+        let mock = opts.clone().with_base_url("http://127.0.0.1:9/");
+        let r = parse_repo_url("https://dev.azure.com/contoso/web/_git/app", &mock).unwrap();
+        assert_eq!(r.api_base_url, "http://127.0.0.1:9");
+        assert!(!r.is_default_host);
+        let on_prem = "https://tfs.corp.internal:8443/tfs/DefaultCollection/web/_git/app";
+        assert!(parse_repo_url(on_prem, &opts).is_err());
+        let forced = opts.clone().with_forge(ForgeKind::AzureDevOps);
+        let r = parse_repo_url(on_prem, &forced).unwrap();
+        assert_eq!(r.owner, "tfs/DefaultCollection/web");
+        assert_eq!(r.api_base_url, "https://tfs.corp.internal:8443");
+        assert!(!r.is_default_host);
+        let evil = parse_repo_url("https://dev.azure.com.evil.org/a/b/_git/c", &forced).unwrap();
+        assert!(!evil.is_default_host);
+
+        for (url, name) in [
+            ("https://dev.azure.com/contoso", "contoso"),
+            (
+                "https://dev.azure.com/contoso/My%20Project",
+                "contoso/My Project",
+            ),
+            ("https://contoso.visualstudio.com/", "contoso"),
+            (
+                "https://contoso.visualstudio.com/DefaultCollection/web/_git/app",
+                "contoso/web",
+            ),
+        ] {
+            let o = parse_owner_url(url, &opts).unwrap();
+            assert_eq!((o.forge, o.name.as_str()), (ForgeKind::AzureDevOps, name));
+            assert!(o.is_default_host);
+        }
+
+        for alias in ["azure-devops", "azure", "azuredevops", "ado"] {
+            assert_eq!(alias.parse::<ForgeKind>().unwrap(), ForgeKind::AzureDevOps);
+        }
+        assert_eq!(ForgeKind::AzureDevOps.to_string(), "azure-devops");
+        assert_eq!(
+            serde_json::to_string(&ForgeKind::AzureDevOps).unwrap(),
+            "\"azure-devops\""
+        );
     }
 
     #[test]

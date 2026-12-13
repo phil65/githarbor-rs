@@ -109,6 +109,7 @@ pub fn resolve_token(
             },
             ForgeKind::Gitly => &["GITLY_TOKEN"],
             ForgeKind::GitCafe => &["GITCAFE_TOKEN", "CAFE_TOKEN"],
+            ForgeKind::AzureDevOps => &["AZURE_DEVOPS_EXT_PAT"],
             // The `origin` CLI's variable for a ready Bearer token. Its `CURSOR_API_KEY` is not
             // one: the CLI exchanges it, Origin rejects it.
             ForgeKind::CursorOrigin => &["CURSOR_AUTH_TOKEN"],

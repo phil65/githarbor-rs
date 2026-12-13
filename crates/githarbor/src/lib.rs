@@ -1,4 +1,5 @@
-//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, and Cursor Origin repositories.
+//! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps, and
+//! Cursor Origin repositories.
 
 #[cfg(any(feature = "gitcafe", feature = "cursor_origin"))]
 mod commit_author;
@@ -25,6 +26,7 @@ use std::path::Path;
     feature = "gitea",
     feature = "gitly",
     feature = "gitcafe",
+    feature = "azure_devops",
     feature = "cursor_origin"
 ))]
 use std::sync::Arc;
@@ -184,6 +186,21 @@ fn build_repository(repo_ref: RepoRef, opts: &ClientOptions) -> Result<Repositor
                 })
             }
         }
+        ForgeKind::AzureDevOps => {
+            #[cfg(feature = "azure_devops")]
+            {
+                let p = providers::azure_devops::AzureDevOpsRepository::new(repo_ref, opts)?;
+                Ok(Repository::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "azure_devops"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "azure-devops provider (enable `azure_devops` feature)",
+                    forge: ForgeKind::AzureDevOps,
+                })
+            }
+        }
         ForgeKind::CursorOrigin => {
             #[cfg(feature = "cursor_origin")]
             {
@@ -276,6 +293,21 @@ fn build_owner(owner_ref: OwnerRef, opts: &ClientOptions) -> Result<Owner> {
                 Err(Error::NotSupported {
                     feature: "gitcafe provider (enable `gitcafe` feature)",
                     forge: ForgeKind::GitCafe,
+                })
+            }
+        }
+        ForgeKind::AzureDevOps => {
+            #[cfg(feature = "azure_devops")]
+            {
+                let p = providers::azure_devops::AzureDevOpsOwner::new(owner_ref, opts)?;
+                Ok(Owner::new(Arc::new(p)))
+            }
+            #[cfg(not(feature = "azure_devops"))]
+            {
+                let _ = opts;
+                Err(Error::NotSupported {
+                    feature: "azure-devops provider (enable `azure_devops` feature)",
+                    forge: ForgeKind::AzureDevOps,
                 })
             }
         }

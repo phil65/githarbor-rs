@@ -1,4 +1,5 @@
-//! Live smoke tests against real public repositories on GitHub, GitLab, and Codeberg (Forgejo).
+//! Live smoke tests against real public repositories on GitHub, GitLab, Codeberg (Forgejo), and the
+//! optional forges that allow anonymous reads.
 //!
 //! Run manually with:
 //! `mbx test -p githarbor --test live_forges -- --ignored --nocapture`
@@ -409,4 +410,196 @@ async fn live_cursor_origin_anonymous_errors() {
             .await,
         Err(Error::NotFound(_))
     ));
+}
+
+/// Anonymous read-only smoke test against public Azure DevOps projects. The explicit `base_url`
+/// marks the host as non-default, so `AZURE_DEVOPS_EXT_PAT` is never sent.
+#[cfg(feature = "azure_devops")]
+#[tokio::test]
+#[ignore = "hits live Azure DevOps API (anonymous)"]
+async fn live_azure_devops_public_project() {
+    use githarbor::{
+        CommitStatusState, FileKind, ListPullRequestsOpts, ListWorkflowRunsOpts, PullRequestState,
+        PullRequestStateFilter, open_owner,
+    };
+
+    let opts = ClientOptions::default()
+        .with_base_url("https://dev.azure.com")
+        .with_cli_credentials(false);
+    let repo = open(
+        "https://dev.azure.com/powershell/PowerShell/_git/PowerShell",
+        opts.clone(),
+    )
+    .unwrap();
+    assert_eq!(repo.forge(), ForgeKind::AzureDevOps);
+    assert_eq!(repo.owner(), "powershell/PowerShell");
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.full_name, "powershell/PowerShell/PowerShell");
+    assert_eq!(info.default_branch, "master");
+    assert!(!info.private);
+    let owner = repo.get_owner_user().await.unwrap();
+    assert_eq!(owner.username, "powershell/PowerShell");
+    let languages = repo.get_languages().await.unwrap();
+    assert!(languages.languages["C#"] > 1_000_000.0, "{languages:?}");
+
+    let branches = repo.list_branches().await.unwrap();
+    assert!(branches.iter().any(|b| b.default && b.name == "master"));
+    let branch = repo.get_branch("master").await.unwrap();
+    assert_eq!(branch.sha.len(), 40);
+    assert!(branch.last_commit_message.is_some());
+    assert!(repo.get_branch("maste").await.is_err());
+    repo.list_tags().await.unwrap();
+
+    // The list cuts this message after its first line.
+    let commits = repo
+        .list_commits(&ListCommitsOpts {
+            branch: Some("251bf0da6f198a4caf71678a5264ea2427d17cf9".into()),
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[0].sha, "251bf0da6f198a4caf71678a5264ea2427d17cf9");
+    assert!(commits[0].message.contains('\n'), "{:?}", commits[0]);
+    let commit = repo
+        .get_commit("4683e7562c7b807034f45b46297b9299b730bb20")
+        .await
+        .unwrap();
+    assert_eq!(commit.parents.len(), 1);
+    assert_eq!(commit.files_changed.len(), 4, "{:?}", commit.files_changed);
+
+    let tree = repo.list_tree("", None, false).await.unwrap();
+    assert!(
+        tree.iter()
+            .any(|e| e.path == "src" && e.kind == FileKind::Dir)
+    );
+    let nested = repo
+        .list_tree("test/tools", Some("master"), true)
+        .await
+        .unwrap();
+    assert!(nested.iter().any(|e| e.path.ends_with(".csproj")));
+    let file = repo.get_file("README.md", Some("master")).await.unwrap();
+    assert!(file.text().unwrap().contains("PowerShell"));
+    assert!(matches!(
+        repo.get_file("nope.txt", None).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // A range with folders, renames and deletions, spread over several pages of changes.
+    let compare = repo
+        .compare_branches(
+            "251bf0da6f198a4caf71678a5264ea2427d17cf9",
+            "85fcb720da968b028da8a065072a4ff4858129ad",
+        )
+        .await
+        .unwrap();
+    assert_eq!(compare.ahead_by, Some(1));
+    assert_eq!(compare.commits.len(), 1);
+    assert!(compare.total_additions > 0);
+
+    let pulls = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::Closed,
+            limit: Some(3),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulls.len(), 3);
+    let pull = repo.get_pull_request(54).await.unwrap();
+    assert_eq!(pull.state, PullRequestState::Merged);
+    assert_eq!(pull.from_fork, Some(false));
+    assert!(pull.body.len() > 400);
+    assert_eq!(pull.labels[0].name, "gardener");
+    assert_eq!(
+        pull.head_sha.as_deref(),
+        Some("4683e7562c7b807034f45b46297b9299b730bb20")
+    );
+    let files = repo.list_pr_files(54).await.unwrap();
+    assert_eq!(files.len(), 4);
+    let diff = repo.get_pr_diff(54).await.unwrap();
+    assert_eq!(diff.matches("diff --git ").count(), 4);
+    assert_eq!(diff.matches("\n+++ b/").count(), 4);
+    // Only system events, no comments by people.
+    assert!(repo.list_pr_comments(54).await.unwrap().is_empty());
+    repo.list_pr_review_threads(54).await.unwrap();
+
+    // Single work items are readable anonymously, queries are not.
+    let boards = open(
+        "https://dev.azure.com/mssonic/build/_git/build",
+        opts.clone(),
+    )
+    .unwrap();
+    let issue = boards.get_issue(1).await.unwrap();
+    assert_eq!(issue.milestone.as_deref(), Some("Sprint 1"));
+    assert!(!issue.body.is_empty() && issue.author.is_some());
+    let comments = boards.list_issue_comments(51).await.unwrap();
+    assert!(comments.len() >= 150, "{}", comments.len());
+    assert!(matches!(
+        boards.get_issue(999_999_999).await,
+        Err(Error::NotFound(_))
+    ));
+    let milestones = boards
+        .list_milestones(githarbor::IssueStateFilter::All)
+        .await
+        .unwrap();
+    assert!(milestones.iter().any(|m| m.title == "Sprint 1"));
+    assert!(matches!(
+        boards.list_issues(&ListIssuesOpts::default()).await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        repo.search_code("Pester", &SearchCodeOpts::default()).await,
+        Err(Error::Auth(_))
+    ));
+    let private = open(
+        "https://dev.azure.com/powershell/nope/_git/nope",
+        opts.clone(),
+    )
+    .unwrap();
+    assert!(matches!(private.get_info().await, Err(Error::Auth(_))));
+
+    // Pipelines of a repository in the same project.
+    let sync = open(
+        "https://dev.azure.com/powershell/PowerShell/_git/PSGallery-Cache-Repo",
+        opts.clone(),
+    )
+    .unwrap();
+    let workflows = sync.list_workflows().await.unwrap();
+    assert!(workflows.iter().any(|w| w.path.ends_with(".yml")));
+    let runs = sync
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            branch: Some("azure-pipelines".into()),
+            status: Some("completed".into()),
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].branch.as_deref(), Some("azure-pipelines"));
+    let jobs = sync.list_workflow_jobs(&runs[0].id).await.unwrap();
+    assert!(!jobs.is_empty() && !jobs[0].steps.is_empty());
+    assert!(!sync.get_job_logs(&jobs[0].id).await.unwrap().is_empty());
+    sync.list_workflow_artifacts(&runs[0].id).await.unwrap();
+    // Thousands of statuses, two contexts; the pull request's own checks are not readable
+    // anonymously, which must not look green.
+    let status = sync.get_commit_status("azure-pipelines").await.unwrap();
+    assert!(
+        status
+            .checks
+            .iter()
+            .any(|c| c.context.contains("PSGallery-Sync"))
+    );
+    assert_ne!(status.state, CommitStatusState::Success);
+
+    let owner = open_owner("https://dev.azure.com/powershell/PowerShell", opts).unwrap();
+    assert_eq!(
+        owner.get_user().await.unwrap().username,
+        "powershell/PowerShell"
+    );
+    let repos = owner.list_repositories(&Default::default()).await.unwrap();
+    assert!(repos.iter().any(|r| r.name == "PSGallery-Cache-Repo"));
 }

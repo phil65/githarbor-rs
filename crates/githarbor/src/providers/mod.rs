@@ -1,3 +1,5 @@
+#[cfg(feature = "azure_devops")]
+pub mod azure_devops;
 #[cfg(feature = "cursor_origin")]
 pub mod cursor_origin;
 #[cfg(feature = "gitcafe")]
