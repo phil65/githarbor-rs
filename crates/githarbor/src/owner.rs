@@ -394,6 +394,7 @@ async fn enrich_repo_summary(
             ci_state: CommitStatusState::Unknown,
             updated_at: p.updated_at.or(p.created_at),
             url: p.url,
+            visibility: p.visibility,
         })
         .collect();
 
@@ -406,6 +407,7 @@ async fn enrich_repo_summary(
             labels: i.labels,
             updated_at: i.updated_at.or(i.created_at),
             url: i.url,
+            visibility: i.visibility,
         })
         .collect();
 

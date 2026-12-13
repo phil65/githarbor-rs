@@ -170,6 +170,7 @@ class Issue:
     updated_at: str | None
     closed_at: str | None
     url: str | None
+    visibility: Literal["public", "private"] | None
     def to_dict(self) -> dict[str, Any]: ...
 
 class PullRequest:
@@ -198,6 +199,7 @@ class PullRequest:
     merged_at: str | None
     closed_at: str | None
     url: str | None
+    visibility: Literal["public", "private"] | None
     def to_dict(self) -> dict[str, Any]: ...
 
 class Asset:
@@ -674,6 +676,7 @@ class PullRequestBrief:
     ci_state: CommitStatusState
     updated_at: str | None
     url: str | None
+    visibility: Literal["public", "private"] | None
     def to_dict(self) -> dict[str, Any]: ...
 
 class IssueBrief:
@@ -683,6 +686,7 @@ class IssueBrief:
     labels: list[Label]
     updated_at: str | None
     url: str | None
+    visibility: Literal["public", "private"] | None
     def to_dict(self) -> dict[str, Any]: ...
 
 class ReleaseBrief:

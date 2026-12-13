@@ -916,6 +916,7 @@ impl OriginPull {
                 non_empty(self.web_url)
                     .unwrap_or_else(|| format!("{web_base_url}/{repo}/pull/{}", self.number)),
             ),
+            visibility: None,
         }
     }
 }

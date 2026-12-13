@@ -483,6 +483,7 @@ impl GhIssue {
             updated_at: self.updated_at,
             closed_at: self.closed_at,
             url: self.html_url,
+            visibility: None,
         }
     }
 }
@@ -589,6 +590,7 @@ impl GhPullRequest {
             merged_at: self.merged_at,
             closed_at: self.closed_at,
             url: self.html_url,
+            visibility: None,
         }
     }
 }

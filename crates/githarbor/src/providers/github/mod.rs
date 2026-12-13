@@ -2801,6 +2801,7 @@ fn parse_github_gql_repo_summary(
                             .map(str::to_string),
                         ci_state: pr_ci,
                         updated_at: parse_rfc3339_opt(pr.get("updatedAt")),
+                        visibility: None,
                         url: pr.get("url").and_then(|v| v.as_str()).map(str::to_string),
                     })
                 })
@@ -2849,6 +2850,7 @@ fn parse_github_gql_repo_summary(
                             .map(str::to_string),
                         labels,
                         updated_at: parse_rfc3339_opt(iss.get("updatedAt")),
+                        visibility: None,
                         url: iss.get("url").and_then(|v| v.as_str()).map(str::to_string),
                     })
                 })

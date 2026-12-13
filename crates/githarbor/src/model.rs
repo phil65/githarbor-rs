@@ -354,6 +354,26 @@ impl FileContent {
     }
 }
 
+/// Who may read a single issue or pull request, compared with the repository it belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// Everyone who can read the repository.
+    Public,
+    /// Only some of them, such as its members. Do not quote it where others can read along.
+    Private,
+}
+
+impl fmt::Display for Visibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        })
+    }
+}
+
 /// State of an issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -404,6 +424,9 @@ pub struct Issue {
     pub updated_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
     pub url: Option<String>,
+    /// Who may read it, for forges where a single one can be hidden. `None` when the forge has no
+    /// such notion or does not say.
+    pub visibility: Option<Visibility>,
 }
 
 /// State of a pull / merge request.
@@ -473,6 +496,9 @@ pub struct PullRequest {
     pub merged_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
     pub url: Option<String>,
+    /// Who may read it, for forges where a single one can be hidden. `None` when the forge has no
+    /// such notion or does not say.
+    pub visibility: Option<Visibility>,
 }
 
 /// Release asset attachment.
@@ -1150,6 +1176,9 @@ pub struct PullRequestBrief {
     pub ci_state: CommitStatusState,
     pub updated_at: Option<DateTime<Utc>>,
     pub url: Option<String>,
+    /// Who may read it, for forges where a single one can be hidden. `None` when the forge has no
+    /// such notion or does not say.
+    pub visibility: Option<Visibility>,
 }
 
 /// Lightweight issue entry embedded in [`RepoSummary`].
@@ -1162,6 +1191,9 @@ pub struct IssueBrief {
     pub labels: Vec<Label>,
     pub updated_at: Option<DateTime<Utc>>,
     pub url: Option<String>,
+    /// Who may read it, for forges where a single one can be hidden. `None` when the forge has no
+    /// such notion or does not say.
+    pub visibility: Option<Visibility>,
 }
 
 /// Lightweight release entry embedded in [`RepoSummary`].

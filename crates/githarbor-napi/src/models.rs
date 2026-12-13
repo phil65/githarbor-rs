@@ -437,6 +437,7 @@ pub struct JsIssue {
     pub updated_at: Option<String>,
     pub closed_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 impl From<Issue> for JsIssue {
@@ -459,6 +460,7 @@ impl From<Issue> for JsIssue {
             updated_at: dt_opt(i.updated_at),
             closed_at: dt_opt(i.closed_at),
             url: i.url,
+            visibility: i.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -490,6 +492,7 @@ pub struct JsPullRequest {
     pub merged_at: Option<String>,
     pub closed_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 impl From<PullRequest> for JsPullRequest {
@@ -525,6 +528,7 @@ impl From<PullRequest> for JsPullRequest {
             merged_at: dt_opt(pr.merged_at),
             closed_at: dt_opt(pr.closed_at),
             url: pr.url,
+            visibility: pr.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -1183,6 +1187,7 @@ pub struct JsPullRequestBrief {
     pub ci_state: String,
     pub updated_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 impl From<PullRequestBrief> for JsPullRequestBrief {
@@ -1196,6 +1201,7 @@ impl From<PullRequestBrief> for JsPullRequestBrief {
             ci_state: status_state_str(p.ci_state),
             updated_at: dt_opt(p.updated_at),
             url: p.url,
+            visibility: p.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -1208,6 +1214,7 @@ pub struct JsIssueBrief {
     pub labels: Vec<JsLabel>,
     pub updated_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 impl From<IssueBrief> for JsIssueBrief {
@@ -1219,6 +1226,7 @@ impl From<IssueBrief> for JsIssueBrief {
             labels: i.labels.into_iter().map(Into::into).collect(),
             updated_at: dt_opt(i.updated_at),
             url: i.url,
+            visibility: i.visibility.map(|v| v.to_string()),
         }
     }
 }

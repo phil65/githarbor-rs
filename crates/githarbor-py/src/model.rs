@@ -493,6 +493,7 @@ pub struct PyIssue {
     pub updated_at: Option<String>,
     pub closed_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 #[pymethods]
@@ -525,6 +526,7 @@ impl From<Issue> for PyIssue {
             updated_at: dt_opt(i.updated_at),
             closed_at: dt_opt(i.closed_at),
             url: i.url,
+            visibility: i.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -557,6 +559,7 @@ pub struct PyPullRequest {
     pub merged_at: Option<String>,
     pub closed_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 #[pymethods]
@@ -605,6 +608,7 @@ impl From<PullRequest> for PyPullRequest {
             merged_at: dt_opt(pr.merged_at),
             closed_at: dt_opt(pr.closed_at),
             url: pr.url,
+            visibility: pr.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -1283,6 +1287,7 @@ pub struct PyPullRequestBrief {
     pub ci_state: String,
     pub updated_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 #[pymethods]
@@ -1303,6 +1308,7 @@ impl From<PullRequestBrief> for PyPullRequestBrief {
             ci_state: status_state_str(p.ci_state),
             updated_at: dt_opt(p.updated_at),
             url: p.url,
+            visibility: p.visibility.map(|v| v.to_string()),
         }
     }
 }
@@ -1316,6 +1322,7 @@ pub struct PyIssueBrief {
     pub labels: Vec<PyLabel>,
     pub updated_at: Option<String>,
     pub url: Option<String>,
+    pub visibility: Option<String>,
 }
 
 #[pymethods]
@@ -1334,6 +1341,7 @@ impl From<IssueBrief> for PyIssueBrief {
             labels: i.labels.into_iter().map(Into::into).collect(),
             updated_at: dt_opt(i.updated_at),
             url: i.url,
+            visibility: i.visibility.map(|v| v.to_string()),
         }
     }
 }

@@ -253,6 +253,7 @@ impl GitlyIssue {
             updated_at: None,
             closed_at: None,
             url: Some(format!("{web_base_url}/{owner}/{repo}/issue/{number}")),
+            visibility: None,
         }
     }
 }
@@ -312,6 +313,7 @@ impl GitlyPull {
             merged_at,
             closed_at: None,
             url: Some(format!("{web_base_url}/{owner}/{repo}/pull/{}", self.id)),
+            visibility: None,
         }
     }
 }

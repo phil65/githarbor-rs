@@ -379,6 +379,7 @@ export interface JsIssue {
   updatedAt?: string
   closedAt?: string
   url?: string
+  visibility?: string
 }
 
 export interface JsIssueBrief {
@@ -388,6 +389,7 @@ export interface JsIssueBrief {
   labels: Array<JsLabel>
   updatedAt?: string
   url?: string
+  visibility?: string
 }
 
 export interface JsLabel {
@@ -512,6 +514,7 @@ export interface JsPullRequest {
   mergedAt?: string
   closedAt?: string
   url?: string
+  visibility?: string
 }
 
 export interface JsPullRequestBrief {
@@ -523,6 +526,7 @@ export interface JsPullRequestBrief {
   ciState: string
   updatedAt?: string
   url?: string
+  visibility?: string
 }
 
 export interface JsRateLimit {

@@ -1955,6 +1955,7 @@ impl GitLabOwner {
                         title
                         updatedAt
                         webUrl
+                        confidential
                         author {{ username }}
                         labels {{ nodes {{ title color description }} }}
                     }}
@@ -2407,6 +2408,7 @@ fn parse_gitlab_gql_project_summary(
                         review_decision: None,
                         ci_state: ci,
                         updated_at: parse_gl_rfc3339_opt(mr.get("updatedAt")),
+                        visibility: None,
                         url: mr
                             .get("webUrl")
                             .and_then(|v| v.as_str())
@@ -2459,6 +2461,9 @@ fn parse_gitlab_gql_project_summary(
                             .map(str::to_string),
                         labels,
                         updated_at: parse_gl_rfc3339_opt(iss.get("updatedAt")),
+                        visibility: issue_visibility(
+                            iss.get("confidential").and_then(|v| v.as_bool()),
+                        ),
                         url: iss
                             .get("webUrl")
                             .and_then(|v| v.as_str())

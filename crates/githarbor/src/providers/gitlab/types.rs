@@ -343,6 +343,18 @@ pub(super) struct GlIssue {
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) closed_at: Option<DateTime<Utc>>,
     pub(super) web_url: Option<String>,
+    pub(super) confidential: Option<bool>,
+}
+
+/// GitLab shows a confidential issue only to its author, assignees, and project members.
+pub(super) fn issue_visibility(confidential: Option<bool>) -> Option<Visibility> {
+    confidential.map(|confidential| {
+        if confidential {
+            Visibility::Private
+        } else {
+            Visibility::Public
+        }
+    })
 }
 
 impl GlIssue {
@@ -381,6 +393,7 @@ impl GlIssue {
             updated_at: self.updated_at,
             closed_at: self.closed_at,
             url: self.web_url,
+            visibility: issue_visibility(self.confidential),
         }
     }
 }
@@ -476,6 +489,7 @@ impl GlMergeRequest {
             merged_at: self.merged_at,
             closed_at: self.closed_at,
             url: self.web_url,
+            visibility: None,
         }
     }
 }
