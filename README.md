@@ -269,8 +269,8 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
   always opens a public one.
 - A commit's status has its check runs, the checks synced from GitHub, and every CI run on it that
   is not green, so a run that waits for an approval counts as pending.
-- `create_issue` returns the issue without its labels or assignees when the token may not set them, as
-  on GitHub: check the result if they matter.
+- `create_issue` returns the issue without those labels or assignees that the forge refused, as on
+  GitHub: check the result if they matter.
 - The id of a CI job is `<run id>/<job key>`.
 - `stars` and `open_issues_count` are always 0, `forks` is 0 in lists: the API does not tell.
 

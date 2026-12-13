@@ -492,9 +492,31 @@ impl TanStackSourceRepository {
             .collect())
     }
 
-    /// What a comment, a review or a line comment became after it was posted, whose answer is only
-    /// its id. It exists at this point, so this never fails: without the timeline it is built from
-    /// what was sent.
+    /// A comment, a review or a line comment as the timeline has it after `body` was written to it.
+    /// `None` when that cannot be read, or when screening holds the comment back.
+    async fn written_comment(
+        &self,
+        number: u64,
+        is_pr: bool,
+        id: &str,
+        body: &str,
+    ) -> Option<Comment> {
+        let issue = self.raw_issue(number).await.ok()?;
+        let entry = issue
+            .timeline
+            .into_iter()
+            .find(|e| e.id.is_some_and(|i| i.to_string() == id))?;
+        // Screening may also show a held comment without its text.
+        let is_withheld = entry.is_withheld();
+        let mut comment = entry.into_comment(self.site(), &self.item_page(number, is_pr))?;
+        if is_withheld {
+            comment.body = body.to_string();
+        }
+        Some(comment)
+    }
+
+    /// What was posted, whose answer is only its id. It exists at this point, so this never fails:
+    /// without the timeline it is built from what was sent.
     async fn posted_comment(
         &self,
         number: u64,
@@ -503,22 +525,9 @@ impl TanStackSourceRepository {
         body: &str,
         reply_to: Option<u64>,
     ) -> Comment {
-        let page = self.item_page(number, is_pr);
-        let entry = self.raw_issue(number).await.ok().and_then(|issue| {
-            issue
-                .timeline
-                .into_iter()
-                .find(|entry| entry.id == Some(id))
-        });
-        if let Some(entry) = entry {
-            // Screening shows a held comment without its text.
-            let is_withheld = entry.is_withheld();
-            if let Some(mut comment) = entry.into_comment(self.site(), &page) {
-                if is_withheld {
-                    comment.body = body.to_string();
-                }
-                return comment;
-            }
+        let id = id.to_string();
+        if let Some(comment) = self.written_comment(number, is_pr, &id, body).await {
+            return comment;
         }
         #[derive(serde::Deserialize)]
         struct Viewer {
@@ -530,13 +539,13 @@ impl TanStackSourceRepository {
             Err(_) => unknown_user(),
         };
         Comment {
-            id: id.to_string(),
+            url: Some(format!("{}#comment-{id}", self.item_page(number, is_pr))),
+            id,
             body: body.to_string(),
             author,
             created_at: Utc::now(),
             updated_at: None,
             reply_to: reply_to.map(|r| r.to_string()),
-            url: Some(format!("{page}#comment-{id}")),
         }
     }
 
@@ -552,7 +561,9 @@ impl TanStackSourceRepository {
         self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)))
     }
 
-    /// The comment is read before the edit, so that nothing can fail after it.
+    /// A comment that the timeline does not show can be edited all the same. Its author and its
+    /// time are then unknown (empty, and 1970 as for other missing times): the caller may edit the
+    /// comments of others.
     async fn edit_comment(
         &self,
         number: u64,
@@ -560,28 +571,25 @@ impl TanStackSourceRepository {
         comment_id: &str,
         body: &str,
     ) -> Result<Comment> {
-        let page = self.item_page(number, is_pr);
-        let mut comment = self
-            .raw_issue(number)
-            .await?
-            .timeline
-            .into_iter()
-            .filter_map(|e| e.into_comment(self.site(), &page))
-            .find(|c| c.id == comment_id)
-            .ok_or_else(|| {
-                Error::NotFound(format!(
-                    "#{number} has no comment with the id '{comment_id}'"
-                ))
-            })?;
         self.write(
             "PATCH",
             &self.comment_path(comment_id),
             &json!({ "body": body }),
         )
         .await?;
-        comment.body = body.to_string();
-        comment.updated_at = Some(Utc::now());
-        Ok(comment)
+        let edited = self.written_comment(number, is_pr, comment_id, body).await;
+        Ok(edited.unwrap_or_else(|| Comment {
+            id: comment_id.to_string(),
+            body: body.to_string(),
+            author: unknown_user(),
+            created_at: Default::default(),
+            updated_at: Some(Utc::now()),
+            reply_to: None,
+            url: Some(format!(
+                "{}#comment-{comment_id}",
+                self.item_page(number, is_pr)
+            )),
+        }))
     }
 
     async fn reactions(&self, subject: &str) -> Result<Vec<Reaction>> {
@@ -661,27 +669,25 @@ impl TanStackSourceRepository {
         Ok(raw.into_iter().map(|i| i.into_model(self.site())).collect())
     }
 
-    async fn set_people_and_labels(
+    /// Replace the labels and the assignees, each on its own route and whether or not the other
+    /// one succeeds. `None` leaves them as they are.
+    async fn set_labels_and_assignees(
         &self,
         number: u64,
         labels: Option<&[String]>,
         assignees: Option<&[String]>,
-    ) -> Result<()> {
-        let path = self.item_path(number);
-        if let Some(labels) = labels {
-            self.http
-                .put_empty(&format!("{path}/labels"), &json!({ "labels": labels }))
-                .await?;
-        }
-        if let Some(assignees) = assignees {
-            self.http
-                .put_empty(
-                    &format!("{path}/assignees"),
-                    &json!({ "assignees": assignees }),
-                )
-                .await?;
-        }
-        Ok(())
+    ) -> (Result<()>, Result<()>) {
+        let set = async |field: &str, names: Option<&[String]>| match names {
+            Some(names) => {
+                let path = format!("{}/{field}", self.item_path(number));
+                self.http.put_empty(&path, &json!({ field: names })).await
+            }
+            None => Ok(()),
+        };
+        (
+            set("labels", labels).await,
+            set("assignees", assignees).await,
+        )
     }
 
     // ---- pull requests ----
@@ -1224,8 +1230,8 @@ impl ForgeRepository for TanStackSourceRepository {
     }
 
     /// Labels and assignees have routes of their own, which need more access than opening an issue.
-    /// When they are refused, the issue comes back without them, as on GitHub: an error would hide
-    /// that it exists.
+    /// Those that are refused are missing in the result, as on GitHub: an error would hide that the
+    /// issue exists.
     async fn create_issue(&self, req: &CreateIssue) -> Result<Issue> {
         let created: SrcCreatedItem = self
             .create(
@@ -1234,52 +1240,75 @@ impl ForgeRepository for TanStackSourceRepository {
             )
             .await?;
         let number = created.number;
-        if let Err(error) = self
-            .set_people_and_labels(
+        let (labeled, assigned) = self
+            .set_labels_and_assignees(
                 number,
                 (!req.labels.is_empty()).then_some(&req.labels),
                 (!req.assignees.is_empty()).then_some(&req.assignees),
             )
-            .await
-        {
-            tracing::warn!(number, %error, "the new issue has not all its labels and assignees");
+            .await;
+        for (what, result) in [("labels", &labeled), ("assignees", &assigned)] {
+            if let Err(error) = result {
+                tracing::warn!(number, %error, "the new issue did not get its {what}");
+            }
         }
         match self.get_issue(number).await {
             Ok(issue) => Ok(issue),
             Err(_) => {
-                let sent: SrcIssue = answer_or_sent(
-                    Value::Null,
-                    json!({
-                        "number": number,
-                        "visibility": created.visibility,
-                        "title": req.title,
-                        "body": req.body,
-                        "state": "open",
-                        "createdAt": Utc::now().timestamp_millis(),
-                    }),
-                )?;
+                let mut sent = json!({
+                    "number": number,
+                    "visibility": created.visibility,
+                    "title": req.title,
+                    "body": req.body,
+                    "state": "open",
+                    "createdAt": Utc::now().timestamp_millis(),
+                });
+                if labeled.is_ok() {
+                    sent["labels"] = json!(req.labels);
+                }
+                if assigned.is_ok() {
+                    sent["assignees"] = json!(req.assignees);
+                }
+                let sent: SrcIssue = answer_or_sent(Value::Null, sent)?;
                 Ok(sent.into_model(self.site()))
             }
         }
     }
 
+    /// An error names each part that failed, and says so when others were changed.
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
-        let path = self.item_path(number);
         // Read first: after the write, a failed read must not look like a failed write.
-        let mut before: SrcIssue = self.http.get_json(&path, &[]).await?;
-        before.count_comments();
+        let mut before = self.raw_issue(number).await?;
         let patch = patch_body(req.title.as_ref(), req.body.as_ref(), req.state);
         if let Some(ref body) = patch {
-            self.write("PATCH", &path, body).await?;
+            self.write("PATCH", &self.item_path(number), body).await?;
         }
-        self.set_people_and_labels(number, req.labels.as_deref(), req.assignees.as_deref())
-            .await
-            .map_err(|e| match patch {
-                Some(_) => Error::Validation(format!(
-                    "#{number} was updated, but not all its labels and assignees: {e}"
-                )),
-                None => e,
-            })?;
+        let (labeled, assigned) = self
+            .set_labels_and_assignees(number, req.labels.as_deref(), req.assignees.as_deref())
+            .await;
+        let is_changed = patch.is_some()
+            || (req.labels.is_some() && labeled.is_ok())
+            || (req.assignees.is_some() && assigned.is_ok());
+        match (labeled, assigned) {
+            (Ok(()), Ok(())) => {}
+            // Nothing else was written, so the error says it all.
+            (Err(e), Ok(())) | (Ok(()), Err(e)) if !is_changed => return Err(e),
+            (labeled, assigned) => {
+                let failed: Vec<String> = [("labels", labeled), ("assignees", assigned)]
+                    .into_iter()
+                    .filter_map(|(what, r)| r.err().map(|e| format!("not its {what}: {e}")))
+                    .collect();
+                let start = if is_changed {
+                    "was updated, but"
+                } else {
+                    "was not updated,"
+                };
+                return Err(Error::Validation(format!(
+                    "#{number} {start} {}",
+                    failed.join("; ")
+                )));
+            }
+        }
         Ok(match self.get_issue(number).await {
             Ok(issue) => issue,
             Err(_) => {
@@ -1420,7 +1449,7 @@ impl ForgeRepository for TanStackSourceRepository {
             return Err(not_supported("update_pull_request base_branch"));
         }
         // Read first: after the write, a failed read must not look like a failed write.
-        let mut before = self.raw_pull(number).await?.into_model(self.site());
+        let mut before = self.get_pull_request(number).await?;
         if let Some(body) = patch_body(req.title.as_ref(), req.body.as_ref(), req.state) {
             let path = self.repo_path(&format!("/pulls/{number}"));
             self.write("PATCH", &path, &body).await?;
@@ -1434,11 +1463,18 @@ impl ForgeRepository for TanStackSourceRepository {
                 if let Some(ref body) = req.body {
                     before.body = body.clone();
                 }
-                if let Some(state) = req.state {
-                    (before.state, before.closed_at) = match state {
-                        IssueState::Closed => (PullRequestState::Closed, Some(Utc::now())),
-                        IssueState::Open => (PullRequestState::Open, None),
-                    };
+                // One that is closed or merged already stays what it is.
+                match (before.state, req.state) {
+                    (PullRequestState::Open, Some(IssueState::Closed)) => {
+                        before.state = PullRequestState::Closed;
+                        before.closed_at = Some(Utc::now());
+                        before.mergeable = None;
+                    }
+                    (PullRequestState::Closed, Some(IssueState::Open)) => {
+                        before.state = PullRequestState::Open;
+                        before.closed_at = None;
+                    }
+                    _ => {}
                 }
                 before.updated_at = Some(Utc::now());
                 before

@@ -1508,7 +1508,12 @@ async fn an_update_that_cannot_be_read_back_is_not_an_error() {
             "/issues/7",
             issue_detail(7, json!([entry(10, json!("old"), json!({}))]), Value::Null),
         ),
-        ("/pulls/3", pull(3, json!({}))),
+        ("/pulls/3", pull(3, json!({ "mergeable": true }))),
+        // The issue route of a pull request has the time of its close.
+        ("/pulls/4", pull(4, json!({ "state": "closed" }))),
+        ("/issues/4", issue_detail(4, json!([]), Value::Null)),
+        ("/pulls/5", pull(5, json!({ "state": "merged" }))),
+        ("/issues/5", issue_detail(5, json!([]), Value::Null)),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("{REPO}{route}")))
@@ -1556,6 +1561,14 @@ async fn an_update_that_cannot_be_read_back_is_not_an_error() {
     assert_eq!(pull.title, "New");
     assert_eq!(pull.state, PullRequestState::Closed);
     assert!(pull.closed_at.is_some());
+    assert_eq!(pull.mergeable, None);
+
+    // What is closed or merged already stays what it was.
+    for (number, state) in [(4, PullRequestState::Closed), (5, PullRequestState::Merged)] {
+        let pull = repo.update_pull_request(number, &change).await.unwrap();
+        assert_eq!((pull.title.as_str(), pull.state), ("New", state));
+        assert_eq!(pull.closed_at.unwrap().timestamp_millis(), 1797077352902);
+    }
 
     // Nothing was written when the first read fails.
     assert!(repo.update_pull_request(3, &change).await.is_err());
@@ -1563,28 +1576,118 @@ async fn an_update_that_cannot_be_read_back_is_not_an_error() {
     assert_eq!(bodies(&server, "PATCH", &route).await.len(), 1);
 }
 
+/// Screening can hide a comment from the timeline, and the timeline can be unreadable.
 #[tokio::test]
-async fn an_edited_comment_is_read_before_the_edit() {
+async fn a_comment_that_the_timeline_does_not_show_can_be_edited() {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .respond_with(ok(issue_detail(
-            7,
-            json!([entry(10, json!("old"), json!({}))]),
-            Value::Null,
-        )))
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
+    mount_timeline(&server, 7).await;
     Mock::given(method("PATCH"))
         .respond_with(ResponseTemplate::new(204))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     let repo = repo(&server);
-    let edited = repo.update_issue_comment(7, "10", "new").await.unwrap();
-    assert_eq!((edited.id.as_str(), edited.body.as_str()), ("10", "new"));
-    assert!(edited.updated_at.is_some());
-    assert!(repo.update_issue_comment(7, "10", "new").await.is_err());
+    for number in [7, 8] {
+        let edited = repo
+            .update_issue_comment(number, "99", "new")
+            .await
+            .unwrap();
+        assert_eq!((edited.id.as_str(), edited.body.as_str()), ("99", "new"));
+        // The caller may edit the comments of others, so it is not named as the author.
+        assert_eq!(edited.author.username, "");
+        assert!(edited.updated_at.is_some());
+    }
+}
+
+/// The comments of all pages are counted, also when the issue cannot be read back.
+#[tokio::test]
+async fn an_update_that_cannot_be_read_back_counts_all_comments() {
+    let server = MockServer::start().await;
+    let route = format!("{REPO}/issues/7");
+    for (cursor, next) in [(None, json!("c2")), (Some("c2"), Value::Null)] {
+        let page = issue_detail(7, json!([entry(10, json!("x"), json!({}))]), next);
+        let mock = Mock::given(method("GET")).and(path(route.clone()));
+        match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(query_param_is_missing("cursor")),
+        }
+        .respond_with(ok(page))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    }
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let change = UpdateIssue {
+        title: Some("New".into()),
+        ..Default::default()
+    };
+    let issue = repo(&server).update_issue(7, &change).await.unwrap();
+    assert_eq!((issue.title.as_str(), issue.comments_count), ("New", 2));
+}
+
+/// Answer the labels and the assignees of issue 7 with these statuses.
+async fn mount_labels_and_assignees(server: &MockServer, labels: u16, assignees: u16) {
+    for (route, status) in [("labels", labels), ("assignees", assignees)] {
+        Mock::given(method("PUT"))
+            .and(path(format!("{REPO}/issues/7/{route}")))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({ "error": format!("bad {route}") })),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn labels_and_assignees_are_set_independently() {
+    // (labels, assignees, parts of the error)
+    for (labels, assignees, expected) in [
+        (200, 422, vec!["was updated, but", "bad assignees"]),
+        (422, 200, vec!["was updated, but", "bad labels"]),
+        (
+            422,
+            422,
+            vec!["was not updated", "bad labels", "bad assignees"],
+        ),
+    ] {
+        let server = MockServer::start().await;
+        mount_timeline(&server, 7).await;
+        mount_labels_and_assignees(&server, labels, assignees).await;
+        let change = UpdateIssue {
+            labels: Some(vec!["bug".into()]),
+            assignees: Some(vec!["ana".into()]),
+            ..Default::default()
+        };
+        let error = repo(&server).update_issue(7, &change).await.unwrap_err();
+        let error = error.to_string();
+        for part in expected {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+}
+
+/// The new issue has what was applied, also when it cannot be read back.
+#[tokio::test]
+async fn a_new_issue_shows_the_labels_and_assignees_that_were_set() {
+    for (labels, assignees) in [(200, 200), (404, 200), (200, 404)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "number": 7 })))
+            .mount(&server)
+            .await;
+        mount_labels_and_assignees(&server, labels, assignees).await;
+        let mut req = CreateIssue::new("T", "B");
+        req.labels = vec!["bug".into()];
+        req.assignees = vec!["ana".into()];
+        let issue = repo(&server).create_issue(&req).await.unwrap();
+        assert_eq!(issue.labels.len(), usize::from(labels == 200));
+        assert_eq!(issue.assignees.len(), usize::from(assignees == 200));
+    }
 }
 
 #[tokio::test]
