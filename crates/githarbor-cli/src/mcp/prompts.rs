@@ -92,6 +92,7 @@ pub(crate) async fn render_prompt(
                 .pr_context(number, &PrContextOpts::default())
                 .await
                 .map_err(map_err)?;
+            mcp.seen_heads.saw_pull(&repo, &ctx.pr);
             let json = to_json_text(&ctx)?;
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,
@@ -134,6 +135,7 @@ pub(crate) async fn render_prompt(
                 .pr_context(number, &PrContextOpts::default())
                 .await
                 .map_err(map_err)?;
+            mcp.seen_heads.saw_pull(&repo, &ctx.pr);
             let json = to_json_text(&ctx)?;
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,
@@ -153,6 +155,9 @@ pub(crate) async fn render_prompt(
                 .brief(&WorkspaceBriefOpts::default())
                 .await
                 .map_err(map_err)?;
+            if let Some(ref pr) = brief.pr {
+                mcp.seen_heads.saw_pull(ws.remote(), pr);
+            }
             let json = to_json_text(&brief)?;
             Ok(GetPromptResult::new(vec![PromptMessage::new_text(
                 Role::User,

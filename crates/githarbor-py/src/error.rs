@@ -52,9 +52,10 @@ create_exception!(
     githarbor_rs,
     PartialReviewError,
     GitHarborError,
-    "A review was written only in part. `posted` has the ids of the line comments that exist, \
-     `total` is the number of them in the request, `summary` and `verdict` say whether the text and \
-     the verdict are there, `unpublished` whether the comments are still drafts."
+    "A review was written only in part, or it is not known which parts were. `posted` and `drafts` \
+     have the ids of the line comments that are there, `unknown` counts those that may be, `total` \
+     those of the request. `summary` and `verdict` say whether the text and the verdict are there \
+     (None: unknown), `draft_review` names an unfinished review that stays."
 );
 
 /// Set attributes on an exception.
@@ -76,19 +77,23 @@ pub fn err_to_py(err: Error) -> PyErr {
         }
         Error::PartialReview {
             posted,
+            drafts,
+            unknown,
             total,
             summary,
             verdict,
-            unpublished,
+            draft_review,
             source,
         } => {
             let cause = err_to_py(*source);
             with_attrs(PartialReviewError::new_err(message), |e| {
                 e.setattr("posted", posted)?;
+                e.setattr("drafts", drafts)?;
+                e.setattr("unknown", unknown)?;
                 e.setattr("total", total)?;
                 e.setattr("summary", summary)?;
                 e.setattr("verdict", verdict)?;
-                e.setattr("unpublished", unpublished)?;
+                e.setattr("draft_review", draft_review)?;
                 e.setattr("__cause__", cause.into_value(e.py()))
             })
         }

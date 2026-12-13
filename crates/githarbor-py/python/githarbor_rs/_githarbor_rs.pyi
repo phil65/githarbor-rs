@@ -22,18 +22,22 @@ class HeadMovedError(GitHarborError):
     actual: str | None
 
 class PartialReviewError(GitHarborError):
-    """A review was written only in part: do not send all of it again."""
+    """A review was written only in part, or it is not known which parts were."""
 
     posted: list[str]
-    """Ids of the line comments that are on the forge now."""
+    """Ids of the published line comments."""
+    drafts: list[str]
+    """Ids of line comments that stay as drafts, which only their author sees."""
+    unknown: int
+    """Number of line comments that may or may not be there: look before sending them again."""
     total: int
     """Number of line comments in the request."""
-    summary: bool
-    """Whether the text of the review was posted."""
-    verdict: bool
-    """Whether the approval or the request for changes was recorded."""
-    unpublished: bool
-    """Whether the line comments are still drafts that only their author sees."""
+    summary: bool | None
+    """Whether the text of the review was posted, None when that is not known."""
+    verdict: bool | None
+    """Whether the approval or the request for changes was recorded, None when not known."""
+    draft_review: str | None
+    """Id of an unfinished review that stays on the forge."""
 
 class Capabilities:
     workflows: bool

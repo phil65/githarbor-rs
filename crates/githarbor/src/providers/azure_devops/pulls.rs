@@ -10,14 +10,19 @@ use super::client::{map_concurrent, paginate_skip, paginate_token};
 use super::patch::{FileDiff, file_diff};
 use super::types::*;
 use crate::error::{Error, Result};
+use crate::head::explain_refusal;
 use crate::model::{
     Comment, CommitStatusState, CreatePullRequestReviewComment, PullRequest, PullRequestState,
     ReviewLineComment, ReviewThread, StatusCheck, SubmitReview,
 };
 use crate::review::Written;
+use crate::traits::ForgeRepository;
 
 /// Lists cut descriptions at this many UTF-16 units; only a single pull request has all of it.
 const LIST_DESCRIPTION_LIMIT: usize = 400;
+
+/// Code of "the source branch has been modified since the last merge attempt" (HTTP 409).
+pub(super) const SOURCE_MODIFIED: &str = "TF401192";
 
 /// Artifact-scoped policy evaluations are still a preview resource in 7.1.
 const POLICY_EVALUATIONS_VERSION: &str = "7.1-preview.1";
@@ -289,18 +294,18 @@ impl AzureDevOpsRepository {
         Ok(diffs)
     }
 
+    /// Diff of the head that `get_pull_request` reports, by its commit: `lastMergeSourceCommit` is
+    /// still the previous head right after a push. Every comparison starts at the common commit, so
+    /// the target does not have to be of the same trial merge.
     pub(super) async fn pull_diff(&self, number: u64) -> Result<Arc<Vec<FileDiff>>> {
         let raw = self.raw_pull(number).await?;
-        // Both commits belong to the same trial merge, so they describe one state.
-        let (Some(head), Some(base)) = (
-            raw.last_merge_source_commit.as_ref(),
-            raw.last_merge_target_commit.as_ref(),
-        ) else {
+        let head = self.current_head(&raw).await?;
+        let (Some(head), Some(base)) = (head, raw.last_merge_target_commit.as_ref()) else {
             return Err(Error::Validation(format!(
                 "Azure DevOps has not computed the changes of pull request #{number} yet"
             )));
         };
-        let (base, head) = (&base.commit_id, &head.commit_id);
+        let (base, head) = (&base.commit_id, &head);
         let (files, _, _) = self.changed_files(base, head).await?;
         self.diff_files(base, head, files).await
     }
@@ -498,15 +503,15 @@ impl AzureDevOpsRepository {
                     written.posted.push(posted.id.clone());
                     main.get_or_insert(posted);
                 }
-                Err(e) => return Err(written.fail(e)),
+                Err(e) => return Err(written.comment_failed(e)),
             }
         }
         if !req.body.trim().is_empty() {
             match self.create_thread(number, &req.body, None).await {
                 Ok(posted) => main = Some(posted),
-                Err(e) => return Err(written.fail(e)),
+                Err(e) => return Err(written.summary_failed(e)),
             }
-            written.summary = true;
+            written.summary = Some(true);
         }
         let main = main.ok_or_else(|| Error::Validation("an empty review".into()))?;
         Ok((main, written))
@@ -526,21 +531,39 @@ impl AzureDevOpsRepository {
 
     /// Completing is asynchronous: the pull request stays `active` (or is `completed` with a
     /// `notSet` or `queued` merge) until the merge commit has been pushed to the target branch.
-    pub(super) async fn wait_completed(&self, mut raw: AzPullRequest) -> Result<()> {
+    ///
+    /// `pinned` is the head that was expected: a push in the meantime cancels the completion.
+    pub(super) async fn wait_completed(
+        &self,
+        mut raw: AzPullRequest,
+        pinned: Option<&str>,
+    ) -> Result<()> {
         let number = raw.pull_request_id;
         let deadline = tokio::time::Instant::now() + self.poll.timeout;
         let mut delay = self.poll.initial;
         loop {
+            if raw.is_merged() {
+                return Ok(());
+            }
+            if let (Some(expected), Some(head)) = (pinned, raw.head_sha())
+                && raw.state() == PullRequestState::Open
+                && !raw.head_is_stale()
+                && !head.eq_ignore_ascii_case(expected)
+            {
+                return Err(Error::HeadMoved {
+                    expected: expected.to_string(),
+                    actual: Some(head.to_string()),
+                });
+            }
             if raw.merge_failed() {
-                return Err(Error::Validation(format!(
+                let failed = Err(Error::Validation(format!(
                     "merge of pull request #{number} failed: {}",
                     raw.merge_failure_message
                         .or(raw.merge_status)
                         .unwrap_or_default()
                 )));
-            }
-            if raw.is_merged() {
-                return Ok(());
+                let head = self.get_pr_head_sha(number);
+                return explain_refusal(failed, pinned, Some(SOURCE_MODIFIED), head).await;
             }
             if raw.state() == PullRequestState::Closed {
                 return Err(Error::Validation(format!(

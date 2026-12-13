@@ -8,7 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
+use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -18,10 +18,10 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
-    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
-    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
-    WorkflowJob, WorkflowRun, normalize_reaction_content,
+    PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent,
+    ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::review::Written;
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -149,8 +149,49 @@ impl GiteaRepository {
         })
     }
 
+    async fn raw_pull(&self, number: u64) -> Result<GtPullRequest> {
+        let path = self.repo_path(&format!("/pulls/{number}"));
+        self.http.get_json(&path, &[]).await
+    }
+
+    /// The commit that the diff of a pull request ends at.
+    async fn pull_ref(&self, number: u64) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Ref {
+            #[serde(rename = "ref")]
+            name: String,
+            object: Object,
+        }
+        #[derive(Deserialize)]
+        struct Object {
+            sha: String,
+        }
+        /// Every ref that starts with the name, or only the ref when there is no other.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Refs {
+            All(Vec<Ref>),
+            One(Ref),
+        }
+        let path = self.repo_path(&format!("/git/refs/pull/{number}/head"));
+        let refs = match self.http.get_json(&path, &[]).await {
+            Ok(Refs::All(refs)) => refs,
+            Ok(Refs::One(one)) => vec![one],
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let name = format!("refs/pull/{number}/head");
+        Ok(refs
+            .into_iter()
+            .find(|r| r.name == name)
+            .map(|r| r.object.sha))
+    }
+
     /// The forge saves the comments of a review one by one as pending ones and then publishes them
     /// together. After a failure, say which of `comments` it has kept.
+    ///
+    /// A pending comment with the same place and text counts as one of them, whichever call made
+    /// it: sending it again would double it.
     async fn explain_pending(
         &self,
         number: u64,
@@ -167,32 +208,60 @@ impl GiteaRepository {
             id: u64,
             path: Option<String>,
             body: Option<String>,
+            /// Line in the new file, or 0.
+            position: Option<u64>,
+            /// Line in the old file, or 0.
+            original_position: Option<u64>,
+            extra_lines_count: Option<u64>,
         }
-        let mut written = Written::of(comments);
-        if comments.is_empty() {
+        // Refused before the first comment.
+        if comments.is_empty() || matches!(error, Error::Auth(_) | Error::RateLimited { .. }) {
             return error;
         }
+        let mut written = Written::of(comments);
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        // Newest last; a pending one is only listed for its author.
-        let reviews: Result<Vec<Review>> = self.http.paginate_link(&path, &[], None).await;
-        let pending = reviews
-            .unwrap_or_default()
-            .into_iter()
-            .rfind(|r| r.state.as_deref() == Some("PENDING"));
-        if let Some(review) = pending {
+        let pending = async {
+            // A pending one is only listed for its author.
+            let reviews: Vec<Review> = self.http.paginate_link(&path, &[], None).await?;
+            let review = reviews
+                .into_iter()
+                .rfind(|r| r.state.as_deref() == Some("PENDING"));
+            let Some(review) = review else {
+                return Ok(None);
+            };
             let path = format!("{path}/{}/comments", review.id);
-            let mut found: Vec<Pending> = self.http.get_json(&path, &[]).await.unwrap_or_default();
-            for comment in comments {
-                let same = |p: &Pending| {
-                    p.path.as_deref() == Some(comment.path.as_str())
-                        && p.body.as_deref() == Some(comment.body.as_str())
-                };
-                if let Some(i) = found.iter().position(same) {
-                    written.posted.push(found.remove(i).id.to_string());
+            let found: Vec<Pending> = self.http.get_json(&path, &[]).await?;
+            Ok::<_, Error>(Some((review.id, found)))
+        }
+        .await;
+        match pending {
+            Ok(None) => {}
+            Ok(Some((review, mut found))) => {
+                for comment in comments {
+                    let first = comment.range_start().unwrap_or(comment.line);
+                    let (new, old) = if comment.is_old_side() {
+                        (0, first)
+                    } else {
+                        (first, 0)
+                    };
+                    let same = |p: &Pending| {
+                        p.path.as_deref() == Some(comment.path.as_str())
+                            && p.body.as_deref() == Some(comment.body.as_str())
+                            && p.position.unwrap_or(0) == new
+                            && p.original_position.unwrap_or(0) == old
+                            && p.extra_lines_count.unwrap_or(0) == comment.line - first
+                    };
+                    if let Some(i) = found.iter().position(same) {
+                        written.drafts.push(found.remove(i).id.to_string());
+                    }
+                }
+                if !written.drafts.is_empty() {
+                    written.draft_review = Some(review.to_string());
                 }
             }
+            // It may have kept all of them.
+            Err(_) => written.unknown = comments.len(),
         }
-        written.unpublished = true;
         written.fail(error)
     }
 }
@@ -841,9 +910,27 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
-        let path = self.repo_path(&format!("/pulls/{number}"));
-        let raw: GtPullRequest = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        let mut pull = self.raw_pull(number).await?.into_model();
+        self.settle_head(&mut pull).await?;
+        Ok(pull)
+    }
+
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        Ok(self.raw_pull(number).await?.into_model().head_sha)
+    }
+
+    async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
+        self.pull_ref(number).await
+    }
+
+    /// The server takes `head.sha` from the branch, but the diff and the files from
+    /// `refs/pull/{n}/head`, which it moves in the background after a push (`GetBranchCommit` in
+    /// `services/convert/pull.go`, `DownloadDiffOrPatch` in `services/pull/patch.go`).
+    async fn settle_head(&self, pull: &mut PullRequest) -> Result<()> {
+        if pull.state == PullRequestState::Open && pull.head_sha.is_some() {
+            pull.head_sha = self.pull_ref(pull.number).await?;
+        }
+        Ok(())
     }
 
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>> {
@@ -1001,7 +1088,7 @@ impl ForgeRepository for GiteaRepository {
             event: &'static str,
             body: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
-            commit_id: Option<String>,
+            commit_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             comments: Vec<serde_json::Value>,
         }
@@ -1035,11 +1122,15 @@ impl ForgeRepository for GiteaRepository {
                 &Body {
                     event,
                     body: &req.body,
-                    commit_id,
+                    commit_id: commit_id.as_deref(),
                     comments: req.comments.iter().map(line_comment).collect(),
                 },
             )
             .await;
+        let pinned = commit_id
+            .as_deref()
+            .filter(|_| req.expected_head_sha.is_some());
+        let sent = explain_refusal(sent, pinned, None, self.get_pr_head_sha(number)).await;
         let resp = match sent {
             Ok(resp) => resp,
             Err(e) => return Err(self.explain_pending(number, &req.comments, e).await),
@@ -1068,7 +1159,7 @@ impl ForgeRepository for GiteaRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             head_commit_id: Option<&'a str>,
         }
-        let sha = sha_to_send(
+        let sha = confirm_if_expected(
             req.expected_head_sha.as_deref(),
             number,
             self.get_pr_head_sha(number),

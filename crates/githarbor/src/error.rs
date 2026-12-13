@@ -32,21 +32,28 @@ pub enum Error {
         actual: Option<String>,
     },
 
-    /// A review that takes several requests was written only in part. Sending all of it again would
-    /// repeat what is there.
-    #[error("{}", partial_review(.posted, *.total, [*.summary, *.verdict], *.unpublished, .source))]
+    /// A review was written only in part, or it is not known which parts were. Sending all of it
+    /// again would repeat what is there.
+    #[error("{}", partial_review(self))]
     PartialReview {
-        /// Ids of the line comments that are on the forge now, in the order of the request.
+        /// Ids of the published line comments, in the order of the request. On GitLab those of the
+        /// drafts they were made of.
         posted: Vec<String>,
+        /// Ids of line comments that stay on the forge as drafts. Only their author sees them, and
+        /// the author's next review may publish them.
+        drafts: Vec<String>,
+        /// Number of line comments that may or may not be there. Look before sending them again.
+        unknown: usize,
         /// Number of line comments in the request.
         total: usize,
-        /// Whether the text of the review was posted.
-        summary: bool,
-        /// Whether the approval or the request for changes was recorded.
-        verdict: bool,
-        /// The line comments are still drafts that only their author sees. The forge publishes them
-        /// with the author's next review.
-        unpublished: bool,
+        /// Whether the text of the review was posted, `None` when that is not known.
+        summary: Option<bool>,
+        /// Whether the approval or the request for changes was recorded, `None` when that is not
+        /// known.
+        verdict: Option<bool>,
+        /// Id of an unfinished review that stays on the forge (Gitea, Forgejo, GitCafe). GitCafe
+        /// takes no other review before it is submitted or discarded.
+        draft_review: Option<String>,
         /// What failed.
         source: Box<Error>,
     },
@@ -87,23 +94,51 @@ fn head_moved(expected: &str, actual: Option<&str>) -> String {
     )
 }
 
-fn partial_review(
-    posted: &[String],
-    total: usize,
-    [summary, verdict]: [bool; 2],
-    unpublished: bool,
-    source: &Error,
-) -> String {
-    let mut there = format!("{} of {total} line comments", posted.len());
-    if !posted.is_empty() {
-        let state = if unpublished { "unpublished, " } else { "" };
-        there.push_str(&format!(" ({state}ids {})", posted.join(", ")));
+fn partial_review(error: &Error) -> String {
+    let Error::PartialReview {
+        posted,
+        drafts,
+        unknown,
+        total,
+        summary,
+        verdict,
+        draft_review,
+        source,
+    } = error
+    else {
+        return String::new();
+    };
+    let ids = |ids: &[String]| match ids {
+        [] => String::new(),
+        ids => format!(" (ids {})", ids.join(", ")),
+    };
+    let mut there = format!(
+        "{} of {total} line comments posted{}",
+        posted.len(),
+        ids(posted)
+    );
+    if !drafts.is_empty() {
+        there.push_str(&format!(
+            ", {} left as unpublished drafts{}",
+            drafts.len(),
+            ids(drafts)
+        ));
     }
-    let has = |yes: bool| if yes { "" } else { "not " };
+    if *unknown > 0 {
+        there.push_str(&format!(", {unknown} unknown"));
+    }
+    for (what, state) in [("text", summary), ("verdict", verdict)] {
+        there.push_str(&match state {
+            Some(true) => format!(", the {what} posted"),
+            Some(false) => format!(", the {what} not posted"),
+            None => format!(", the {what} unknown"),
+        });
+    }
+    if let Some(id) = draft_review {
+        there.push_str(&format!(", an unfinished review left (id {id})"));
+    }
     format!(
-        "the review was written only in part: {there}, {}the text, {}the verdict. Do not send \
-         these parts again. What failed: {source}",
-        has(summary),
-        has(verdict)
+        "the review is incomplete: {there}. Do not send what is posted again, and look at the pull \
+         request for what is unknown. What failed: {source}"
     )
 }

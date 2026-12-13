@@ -486,7 +486,9 @@ pub struct PullRequest {
     pub draft: bool,
     pub source_branch: String,
     pub target_branch: String,
-    /// Commit SHA at the head of the source branch, when the forge reports it.
+    /// Commit SHA at the head of the source branch, when the forge reports it. It is the head that
+    /// the files and the diff are of: right after a push, Gitea and Forgejo still show the previous
+    /// one.
     pub head_sha: Option<String>,
     /// Full name (`owner/name`) of the repository holding the source branch. `None` when the
     /// forge does not name it or that repository was deleted.

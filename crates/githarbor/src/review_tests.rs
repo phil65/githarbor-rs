@@ -99,6 +99,48 @@ fn review(event: ReviewEvent, body: &str) -> SubmitReview {
     SubmitReview::new(event, body).with_comments(comments())
 }
 
+/// The parts of a [`Error::PartialReview`]: posted, drafts, unknown, text, verdict, review left.
+type Parts = (
+    Vec<String>,
+    Vec<String>,
+    usize,
+    Option<bool>,
+    Option<bool>,
+    Option<String>,
+);
+
+#[track_caller]
+fn parts(error: &Error) -> Parts {
+    let Error::PartialReview {
+        posted,
+        drafts,
+        unknown,
+        total: 3,
+        summary,
+        verdict,
+        draft_review,
+        ..
+    } = error
+    else {
+        panic!("not a partial review of 3 comments: {error:?}");
+    };
+    (
+        posted.clone(),
+        drafts.clone(),
+        *unknown,
+        *summary,
+        *verdict,
+        draft_review.clone(),
+    )
+}
+
+fn ids(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+const NO: Option<bool> = Some(false);
+const YES: Option<bool> = Some(true);
+
 fn github_pull() -> Value {
     json!({
         "number": 7, "title": "T", "state": "open", "user": { "login": "a" },
@@ -270,23 +312,36 @@ async fn forgejo_has_ranges_and_gitea_has_not() {
 
 #[tokio::test]
 async fn gitea_names_the_pending_comments_that_a_failure_leaves() {
+    const FORGEJO: &str = "16.0.0+gitea-1.22.0";
     let failure = (500, json!({ "message": "boom" }));
-    // One of them is the user's own from before.
     let kept = json!([
-        { "id": 50, "path": "b.rs", "body": "mine" },
-        { "id": 51, "path": "a.rs", "body": "one" }
+        // The user's own, with the text of one of the new ones, elsewhere or on the other side.
+        { "id": 50, "path": "a.rs", "body": "one", "position": 5, "original_position": 0 },
+        { "id": 51, "path": "a.rs", "body": "one", "position": 0, "original_position": 2 },
+        { "id": 52, "path": "a.rs", "body": "range", "position": 1, "extra_lines_count": 0 },
+        { "id": 53, "path": "a.rs", "body": "one", "position": 2, "original_position": 0 },
+        { "id": 54, "path": "a.rs", "body": "range", "position": 1, "extra_lines_count": 2 }
     ]);
-    let fake = gitea("16.0.0+gitea-1.22.0", failure.clone(), kept).await;
+    let fake = gitea(FORGEJO, failure.clone(), kept.clone()).await;
     let req = review(ReviewEvent::Approve, "");
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::PartialReview { posted, total: 3, verdict: false, unpublished: true, .. }
-            if posted == &["51"]),
-        "{error:?}"
+    assert_eq!(
+        parts(&error),
+        (vec![], ids(&["53", "54"]), 0, NO, NO, Some("5".into()))
     );
-    let fake = gitea("16.0.0+gitea-1.22.0", failure, json!([])).await;
+
+    // Only the user's own: nothing of this review is there.
+    let own = json!(kept.as_array().unwrap()[..3]);
+    for kept in [own, json!([])] {
+        let fake = gitea(FORGEJO, failure.clone(), kept).await;
+        let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+        assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+    }
+
+    // It cannot be read what is left.
+    let fake = gitea(FORGEJO, failure, json!("not a list")).await;
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+    assert_eq!(parts(&error), (vec![], vec![], 3, NO, NO, None));
 }
 
 // --- GitLab --------------------------------------------------------------------------------
@@ -295,15 +350,24 @@ async fn gitea_names_the_pending_comments_that_a_failure_leaves() {
 #[derive(Clone)]
 struct GitLab {
     head: &'static str,
-    /// Drafts that exist, the user's own one included.
-    drafts: Vec<u64>,
+    /// Drafts that exist with their texts, the user's own one included.
+    drafts: Vec<(u64, String)>,
     version: &'static str,
     /// Fails from this draft on.
     fail_draft: Option<u64>,
     /// Pushed while the drafts are made.
     push: bool,
-    fail_publish: bool,
+    /// The draft that fails exists nevertheless.
+    lose_answer: bool,
+    /// The first draft is deleted elsewhere before another one fails.
+    delete_elsewhere: bool,
+    /// Publishing fails after this many drafts.
+    fail_publish: Option<usize>,
+    /// And it goes on after that: the drafts are published right after they were listed.
+    publish_late: bool,
     fail_delete: bool,
+    /// The drafts cannot be listed after publishing.
+    fail_list: bool,
     /// Publishing reports a success and keeps this draft.
     keep: Option<u64>,
     /// The diff is still the one of the previous head.
@@ -318,8 +382,12 @@ impl Default for GitLab {
             version: "19.7.0-pre",
             fail_draft: None,
             push: false,
-            fail_publish: false,
+            lose_answer: false,
+            delete_elsewhere: false,
+            fail_publish: None,
+            publish_late: false,
             fail_delete: false,
+            fail_list: false,
             keep: None,
             old_diff: false,
         }
@@ -331,6 +399,7 @@ const MR: &str = "/projects/acme%2Fapp/merge_requests/7";
 impl GitLab {
     async fn start(mut self) -> Fake {
         let mut next = 11;
+        let mut tried = false;
         Fake::start("https://gitlab.com/acme/app", move |verb, path, body| {
             if path == "/version" {
                 return Some((200, json!({ "version": self.version })));
@@ -352,23 +421,33 @@ impl GitLab {
                     json!([
                         { "old_path": "old.rs", "new_path": "a.rs", "renamed_file": true,
                           "diff": "@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n" },
-                        { "old_path": "big.rs", "new_path": "big.rs", "diff": "", "too_large": true },
+                        { "old_path": "small.rs", "new_path": "big.rs", "diff": "",
+                          "renamed_file": true, "too_large": true },
                         { "old_path": "n.rs", "new_path": "n.rs", "new_file": true,
-                          "diff": "@@ -0,0 +1,1 @@\n+a\n" }
+                          "diff": "@@ -0,0 +1,3 @@\n+a\n+b\n+c\n" }
                     ]),
                 )),
+                ("GET", "/draft_notes") if tried && self.fail_list => refused(),
                 ("GET", "/draft_notes") => {
-                    let drafts: Vec<_> = self.drafts.iter().map(|id| json!({ "id": id })).collect();
+                    let draft = |(id, note): &(u64, String)| json!({ "id": id, "note": note });
+                    let drafts: Vec<_> = self.drafts.iter().map(draft).collect();
                     Some((200, json!(drafts)))
                 }
                 ("POST", "/draft_notes") => {
+                    let note = body["note"].as_str().unwrap().to_string();
                     if self.fail_draft == Some(next) {
+                        if self.delete_elsewhere {
+                            self.drafts.remove(0);
+                        }
+                        if self.lose_answer {
+                            self.drafts.push((next, note));
+                        }
                         return refused();
                     }
                     if self.push {
                         self.head = NEXT;
                     }
-                    self.drafts.push(next);
+                    self.drafts.push((next, note));
                     next += 1;
                     Some((201, json!({ "id": next - 1 })))
                 }
@@ -380,19 +459,22 @@ impl GitLab {
                     Some((201, json!({})))
                 }
                 ("POST", "/draft_notes/bulk_publish") => {
-                    if self.fail_publish {
-                        return refused();
-                    }
-                    let ids = body["ids"].as_array().unwrap().clone();
+                    tried = true;
+                    let mut ids = body["ids"].as_array().unwrap().clone();
+                    ids.truncate(self.fail_publish.unwrap_or(usize::MAX));
                     let keep = self.keep;
                     self.drafts
-                        .retain(|id| keep == Some(*id) || !ids.contains(&json!(id)));
+                        .retain(|(id, _)| keep == Some(*id) || !ids.contains(&json!(id)));
+                    if self.fail_publish.is_some() {
+                        return refused();
+                    }
                     Some((204, Value::Null))
                 }
                 ("DELETE", _) if self.fail_delete => refused(),
+                ("DELETE", _) if tried && self.publish_late => None,
                 ("DELETE", route) => {
                     let id: u64 = route.rsplit('/').next()?.parse().ok()?;
-                    let i = self.drafts.iter().position(|d| *d == id)?;
+                    let i = self.drafts.iter().position(|d| d.0 == id)?;
                     self.drafts.remove(i);
                     Some((204, Value::Null))
                 }
@@ -503,11 +585,34 @@ async fn gitlab_discards_drafts_after_a_failure_or_names_them() {
         fail_draft: Some(12),
         ..Default::default()
     };
-    let fake = failing.clone().start().await;
     let req = review(ReviewEvent::Approve, "text");
+    let fake = failing.clone().start().await;
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
     assert!(matches!(error, Error::Decode { .. }), "{error:?}");
     assert_eq!(fake.steps().await[2], "DELETE /draft_notes/11");
+
+    // Gone already: nothing was published, so nothing is there.
+    let elsewhere = GitLab {
+        delete_elsewhere: true,
+        ..failing.clone()
+    };
+    let fake = elsewhere.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+
+    // The answer got lost, but not the draft. The user's own one has the same text as another.
+    let lost = GitLab {
+        lose_answer: true,
+        drafts: vec![(3, "range".into())],
+        ..failing.clone()
+    };
+    let fake = lost.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+    assert_eq!(
+        fake.steps().await[2..],
+        ["DELETE /draft_notes/11", "DELETE /draft_notes/12"]
+    );
 
     let stuck = GitLab {
         fail_delete: true,
@@ -515,42 +620,115 @@ async fn gitlab_discards_drafts_after_a_failure_or_names_them() {
     };
     let fake = stuck.start().await;
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::PartialReview { posted, total: 3, verdict: false, unpublished: true, .. }
-            if posted == &["11"]),
-        "{error:?}"
-    );
+    assert_eq!(parts(&error), (vec![], ids(&["11"]), 0, NO, NO, None));
+}
 
-    // Approved, but without the comments: say so.
-    let unpublished = GitLab {
-        fail_publish: true,
+#[tokio::test]
+async fn gitlab_says_what_a_failed_publish_has_done() {
+    let failing = |done| GitLab {
+        fail_publish: Some(done),
         ..Default::default()
     };
-    let fake = unpublished.start().await;
+    let approval = review(ReviewEvent::Approve, "text");
+    let changes = review(ReviewEvent::RequestChanges, "text");
+    for (req, done, expected) in [
+        // Approved, but without the comments.
+        (&approval, 0, (vec![], vec![], 0, NO, YES, None)),
+        // The text and the state come after the comments: they may be there.
+        (
+            &approval,
+            2,
+            (ids(&["11", "12"]), vec![], 0, None, YES, None),
+        ),
+        (
+            &changes,
+            3,
+            (ids(&["11", "12", "13"]), vec![], 0, None, None, None),
+        ),
+    ] {
+        let fake = failing(done).start().await;
+        let error = fake.repo.submit_pr_review(7, req).await.unwrap_err();
+        assert_eq!(parts(&error), expected);
+    }
+    let fake = failing(0).start().await;
+    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    assert!(matches!(error, Error::Decode { .. }), "{error:?}");
+
+    let late = GitLab {
+        publish_late: true,
+        ..failing(1)
+    };
+    let fake = late.start().await;
+    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    assert_eq!(parts(&error), (ids(&["11"]), vec![], 2, None, None, None));
+
+    // What is left cannot be read.
+    let blind = GitLab {
+        fail_list: true,
+        ..failing(1)
+    };
+    let fake = blind.start().await;
+    let error = fake.repo.submit_pr_review(7, &changes).await.unwrap_err();
+    assert_eq!(parts(&error), (vec![], vec![], 3, None, None, None));
+}
+
+#[tokio::test]
+async fn gitlab_does_not_report_an_unverified_review_as_a_success() {
+    let blind = GitLab {
+        fail_list: true,
+        ..Default::default()
+    };
+    let fake = blind.start().await;
+    let req = review(ReviewEvent::Approve, "text");
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert_eq!(parts(&error), (vec![], vec![], 3, YES, YES, None));
     assert!(
-        matches!(&error, Error::PartialReview { posted, verdict: true, summary: false, .. }
-            if posted.is_empty()),
-        "{error:?}"
+        error.to_string().contains("could not be verified"),
+        "{error}"
     );
 }
 
 #[tokio::test]
 async fn gitlab_notices_a_draft_that_was_not_published() {
-    let fake = GitLab {
+    let keeping = GitLab {
         keep: Some(12),
         ..Default::default()
-    }
-    .start()
-    .await;
+    };
+    let fake = keeping.clone().start().await;
     let req = review(ReviewEvent::Comment, "text");
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::PartialReview { posted, summary: true, unpublished: false, .. }
-            if posted == &["11", "13"]),
-        "{error:?}"
+    assert_eq!(
+        parts(&error),
+        (ids(&["11", "13"]), vec![], 0, YES, NO, None)
     );
     assert!(error.to_string().contains("a.rs:1-3"), "{error}");
+
+    let stuck = GitLab {
+        fail_delete: true,
+        ..keeping
+    };
+    let fake = stuck.start().await;
+    let mut req = review(ReviewEvent::Comment, "");
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert_eq!(
+        parts(&error),
+        (ids(&["11", "13"]), ids(&["12"]), 0, NO, NO, None)
+    );
+
+    // Nothing but the draft that stays.
+    let only = GitLab {
+        keep: Some(11),
+        fail_delete: true,
+        ..Default::default()
+    };
+    let fake = only.start().await;
+    req.comments.truncate(1);
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::PartialReview { posted, drafts, .. }
+            if posted.is_empty() && drafts == &["11"]),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]
@@ -570,7 +748,7 @@ async fn gitlab_waits_for_the_diff_of_the_head() {
 #[tokio::test]
 async fn gitlab_never_publishes_the_users_own_drafts() {
     let own = |version| GitLab {
-        drafts: vec![3],
+        drafts: vec![(3, "one".into())],
         version,
         ..Default::default()
     };
@@ -595,7 +773,7 @@ async fn gitlab_refuses_lines_it_cannot_place() {
         (ReviewLineComment::new("c.rs", 1, "x"), "does not change"),
         // The old name only counts on the old side.
         (ReviewLineComment::new("old.rs", 1, "x"), "does not change"),
-        (ReviewLineComment::new("n.rs", 2, "x"), "no line"),
+        (ReviewLineComment::new("n.rs", 4, "x"), "no line"),
         (
             ReviewLineComment::new("n.rs", 1, "x").on_old_side(),
             "no line",
@@ -648,13 +826,28 @@ async fn gitlab_single_comments_have_the_same_positions() {
         positions,
         [
             json!([HEAD, "old.rs", 3, 3]),
-            json!([HEAD, "big.rs", null, 3]),
+            json!([HEAD, "small.rs", null, 3]),
             json!([NEXT, "a.rs", null, 3])
         ]
     );
     req.side = DiffSide::Old;
     let error = fake.repo.add_pr_review_comment(&req).await.unwrap_err();
     assert!(matches!(error, Error::Validation(_)), "{error:?}");
+}
+
+/// GitLab counts the old lines of an added file from 0.
+#[tokio::test]
+async fn gitlab_places_a_range_in_an_added_file() {
+    let fake = GitLab::default().start().await;
+    let mut req = review(ReviewEvent::Comment, "");
+    req.comments = vec![ReviewLineComment::new("n.rs", 3, "x").from_line(1)];
+    fake.repo.submit_pr_review(7, &req).await.unwrap();
+    let range = &fake.writes().await[0].2["position"]["line_range"];
+    let code = |end: &str| {
+        let code = range[end]["line_code"].as_str().unwrap();
+        code.split_once('_').unwrap().1.to_string()
+    };
+    assert_eq!((code("start"), code("end")), ("0_1".into(), "0_3".into()));
 }
 
 // --- GitCafe -------------------------------------------------------------------------------
@@ -664,17 +857,33 @@ struct GitCafe {
     /// The user has a draft already.
     own_draft: bool,
     moved: bool,
+    /// The draft is made, but its answer gets lost.
+    lose_draft: bool,
+    /// Fails when the draft has this version.
     fail_comment: Option<u64>,
+    /// The comment that fails is in the draft nevertheless.
+    lose_comment: bool,
+    /// The user discards the draft before the comment that fails.
+    discard_elsewhere: bool,
+    /// Submitting fails, after it was done (`true`) or not.
+    fail_submit: Option<bool>,
+    /// And the second time too.
+    fail_replay: bool,
     fail_discard: bool,
 }
 
 impl GitCafe {
     async fn start(self) -> Fake {
-        let (mut version, mut draft, mut reads) = (0, self.own_draft, 0);
+        // Id and version of the draft.
+        let mut draft = self.own_draft.then_some(("d0", 4));
+        let (mut reads, mut receipt, mut sends) = (0, None, 0);
         Fake::start("https://git.cafe/acme/app", move |verb, path, body| {
             let route = path.strip_prefix("/repos/acme/app/pulls/7")?;
-            let conflict = || Some((409, json!({ "title": "Conflict", "detail": "changed" })));
-            let boom = || Some((503, json!({ "title": "boom" })));
+            let refuse = |status, title: &str| Some((status, json!({ "title": title })));
+            let boom = || refuse(503, "boom");
+            let named = |named: &Value, draft: Option<(&str, u64)>| {
+                draft.is_some_and(|(id, version)| *named == json!({ "id": id, "version": version }))
+            };
             match (verb, route) {
                 ("GET", "") => {
                     reads += 1;
@@ -692,36 +901,67 @@ impl GitCafe {
                     json!({ "headOid": HEAD, "baseOid": BASE, "items": [], "next": null }),
                 )),
                 ("PUT", "/review-draft/") => {
-                    if draft || self.moved {
-                        return conflict();
+                    if draft.is_some() || self.moved {
+                        return refuse(409, "changed");
                     }
-                    draft = true;
-                    version = 1;
+                    draft = Some(("d1", 1));
+                    if self.lose_draft {
+                        return boom();
+                    }
                     Some((200, json!({ "id": "d1", "version": 1 })))
                 }
                 ("GET", "/review-draft/") => {
-                    let found = draft.then(|| json!({ "id": "d0", "version": 4 }));
+                    let found = draft.map(|(id, version)| json!({ "id": id, "version": version }));
                     Some((200, json!({ "draft": found })))
                 }
                 ("POST", "/review-draft/comments") => {
-                    if self.fail_comment == Some(version) {
+                    if !named(&body["expected"], draft) {
+                        return refuse(409, "changed");
+                    }
+                    let version = draft?.1;
+                    let fails = self.fail_comment == Some(version);
+                    if fails && self.discard_elsewhere {
+                        draft = None;
+                        return refuse(404, "no draft");
+                    }
+                    if !fails || self.lose_comment {
+                        draft = Some(("d1", version + 1));
+                    }
+                    if fails {
                         return boom();
                     }
-                    if body["expected"] != json!({ "id": "d1", "version": version }) {
-                        return conflict();
-                    }
-                    version += 1;
                     Some((
                         201,
                         json!({
-                            "draft": { "id": "d1", "version": version },
-                            "comment": { "id": format!("c{version}") }
+                            "draft": { "id": "d1", "version": version + 1 },
+                            "comment": { "id": format!("c{}", version + 1) }
                         }),
                     ))
                 }
-                ("POST", "/reviews") => Some((201, json!({ "id": "review_1" }))),
+                ("POST", "/reviews") => {
+                    sends += 1;
+                    // A request that was carried out once gets its receipt again.
+                    if receipt.is_some() && receipt != Some(body["requestId"].clone()) {
+                        return refuse(409, "another request");
+                    }
+                    if self.fail_submit != Some(false) {
+                        receipt = Some(body["requestId"].clone());
+                        draft = None;
+                    }
+                    if self.fail_submit.is_some() && (sends == 1 || self.fail_replay) {
+                        return boom();
+                    }
+                    Some((201, json!({ "id": "review_1" })))
+                }
                 ("DELETE", "/review-draft/") if self.fail_discard => boom(),
-                ("DELETE", "/review-draft/") => Some((200, json!({ "discarded": true }))),
+                ("DELETE", "/review-draft/") if draft.is_none() => refuse(404, "no draft"),
+                ("DELETE", "/review-draft/") => {
+                    if !named(&body["expected"], draft) {
+                        return refuse(409, "changed");
+                    }
+                    draft = None;
+                    Some((200, json!({ "discarded": true })))
+                }
                 _ => None,
             }
         })
@@ -794,9 +1034,54 @@ async fn gitcafe_discards_its_own_draft_only() {
     };
     let fake = stuck.start().await;
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::PartialReview { posted, unpublished: true, .. } if posted == &["c2"]),
-        "{error:?}"
+    assert_eq!(
+        parts(&error),
+        (vec![], ids(&["c2"]), 0, NO, NO, Some("d1".into()))
+    );
+    // Also without a comment in it, as it blocks the next review.
+    let empty = GitCafe {
+        fail_comment: Some(1),
+        ..stuck
+    };
+    let fake = empty.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert_eq!(
+        parts(&error),
+        (vec![], vec![], 0, NO, NO, Some("d1".into()))
+    );
+
+    // A comment without an answer made a newer version, which is discarded as well.
+    let lost = GitCafe {
+        lose_comment: true,
+        ..failing
+    };
+    let fake = lost.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(!matches!(error, Error::PartialReview { .. }), "{error:?}");
+    assert_eq!(
+        fake.writes().await.last().unwrap().2,
+        json!({ "expected": { "id": "d1", "version": 3 } })
+    );
+
+    // Without its draft, no comment is there.
+    let elsewhere = GitCafe {
+        discard_elsewhere: true,
+        ..failing
+    };
+    let fake = elsewhere.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound(_)), "{error:?}");
+
+    // Whose draft it is cannot be told.
+    let unsure = GitCafe {
+        lose_draft: true,
+        ..Default::default()
+    };
+    let fake = unsure.start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert_eq!(
+        parts(&error),
+        (vec![], vec![], 0, NO, NO, Some("d1".into()))
     );
 
     let own = GitCafe {
@@ -816,6 +1101,50 @@ async fn gitcafe_discards_its_own_draft_only() {
     let req = req.with_expected_head(HEAD);
     let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
     assert!(matches!(error, Error::HeadMoved { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn gitcafe_finds_out_whether_a_review_was_submitted() {
+    let req = review(ReviewEvent::Approve, "text");
+    // Done both times: the same request gets its receipt again.
+    for done in [true, false] {
+        let fake = GitCafe {
+            fail_submit: Some(done),
+            ..Default::default()
+        }
+        .start()
+        .await;
+        let posted = fake.repo.submit_pr_review(7, &req).await.unwrap();
+        assert_eq!(posted.id, "review_1");
+        let writes = fake.writes().await;
+        assert_eq!(writes[4], writes[5]);
+        assert_eq!(writes.len(), 6);
+    }
+    // No answer at all. Without its draft, it may be there.
+    let silent = |done| GitCafe {
+        fail_submit: Some(done),
+        fail_replay: true,
+        ..Default::default()
+    };
+    let fake = silent(true).start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert_eq!(parts(&error), (vec![], vec![], 3, None, None, None));
+    // With it, it is not, and the draft is discarded.
+    let fake = silent(false).start().await;
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(!matches!(error, Error::PartialReview { .. }), "{error:?}");
+    assert_eq!(fake.steps().await.last().unwrap(), "DELETE /review-draft/");
+}
+
+/// The draft route wants a text, and takes null for none.
+#[tokio::test]
+async fn gitcafe_drafts_without_a_text_say_so() {
+    let fake = GitCafe::default().start().await;
+    let req = review(ReviewEvent::Approve, "");
+    fake.repo.submit_pr_review(7, &req).await.unwrap();
+    let writes = fake.writes().await;
+    assert_eq!(writes[0].2.get("body"), Some(&Value::Null));
+    assert_eq!(writes[4].2.get("body"), None);
 }
 
 // --- Cursor Origin -------------------------------------------------------------------------
@@ -1091,14 +1420,11 @@ async fn a_failure_in_between_says_what_is_there() {
             (101..101 + n).map(|id| format!("{id}{suffix}")).collect()
         };
         let req = review(ReviewEvent::Approve, "text").with_expected_head(HEAD);
-        let check = |error: &Error, count: u64, text: bool| {
-            assert!(
-                matches!(error, Error::PartialReview {
-                        posted, total: 3, summary, verdict: false, unpublished: false, ..
-                    } if *posted == ids(count) && *summary == text),
-                "{forge}: {error:?}"
-            );
-        };
+        #[track_caller]
+        fn check(error: &Error, posted: Vec<String>, text: bool) {
+            let expected = (posted, vec![], 0, Some(text), NO, None);
+            assert_eq!(parts(error), expected);
+        }
 
         // Nothing is there yet: a plain error.
         let fake = start(Trouble {
@@ -1116,7 +1442,7 @@ async fn a_failure_in_between_says_what_is_there() {
             })
             .await;
             let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-            check(&error, taken, false);
+            check(&error, ids(taken), false);
             assert!(
                 !fake
                     .steps()
@@ -1132,7 +1458,7 @@ async fn a_failure_in_between_says_what_is_there() {
         })
         .await;
         let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-        check(&error, 3, true);
+        check(&error, ids(3), true);
 
         // A push while the comments are written: no vote for code that nobody read.
         let fake = start(Trouble {
@@ -1141,7 +1467,7 @@ async fn a_failure_in_between_says_what_is_there() {
         })
         .await;
         let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
-        check(&error, 3, true);
+        check(&error, ids(3), true);
         assert!(
             matches!(&error, Error::PartialReview { source, .. }
                 if matches!(**source, Error::HeadMoved { .. })),
@@ -1155,6 +1481,51 @@ async fn a_failure_in_between_says_what_is_there() {
                 .any(|s| s.contains("approve") || s.contains("reviewers"))
         );
     }
+}
+
+/// Without an answer, the write may have been carried out.
+#[tokio::test]
+async fn a_lost_answer_is_not_a_no() {
+    let lost = |what: &'static str| {
+        Fake::start("https://bitbucket.org/acme/app", move |verb, path, body| {
+            let route = path.strip_prefix("/repositories/acme/app/pullrequests/7")?;
+            let text = body["content"]["raw"].as_str().unwrap_or(route);
+            if verb == "POST" && text == what {
+                return Some((502, json!({ "error": { "message": "bad gateway" } })));
+            }
+            match (verb, route) {
+                ("GET", "/diffstat") => {
+                    Some((200, json!({ "values": [{ "new": { "path": "a.rs" } }] })))
+                }
+                ("POST", "/comments") => Some((
+                    201,
+                    json!({ "id": 1, "created_on": "2026-01-03T00:00:00+00:00" }),
+                )),
+                _ => None,
+            }
+        })
+    };
+    let req = review(ReviewEvent::Approve, "text");
+    for (what, expected) in [
+        ("one", (vec![], vec![], 1, NO, NO, None)),
+        ("text", (ids(&["1"; 3]), vec![], 0, None, NO, None)),
+        ("/approve", (ids(&["1"; 3]), vec![], 0, YES, None, None)),
+    ] {
+        let fake = lost(what).await;
+        let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+        assert_eq!(parts(&error), expected, "{what}");
+    }
+}
+
+/// A push can take the file out of the diff: that is not the caller's mistake.
+#[tokio::test]
+async fn bitbucket_names_the_moved_head_before_a_wrong_path() {
+    let fake = bitbucket(Trouble::default()).await;
+    let mut req = review(ReviewEvent::Approve, "text").with_expected_head(NEXT);
+    req.comments[0].path = "b.rs".into();
+    let error = fake.repo.submit_pr_review(7, &req).await.unwrap_err();
+    assert!(matches!(error, Error::HeadMoved { .. }), "{error:?}");
+    assert!(fake.writes().await.is_empty());
 }
 
 #[tokio::test]

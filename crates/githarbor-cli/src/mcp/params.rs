@@ -139,7 +139,7 @@ pub struct SubmitReviewParam {
     pub comments: Option<Vec<ReviewLineComment>>,
     /// Head SHA you reviewed (default: the one last shown here); refused if the PR moved on.
     pub expected_head_sha: Option<String>,
-    /// false: skip the head check.
+    /// false: skip the head check; true: also check a plain comment.
     pub check_head: Option<bool>,
 }
 

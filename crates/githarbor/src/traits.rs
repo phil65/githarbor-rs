@@ -128,9 +128,20 @@ pub trait ForgeRepository: Send + Sync {
     ) -> Result<()>;
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment>;
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment>;
-    /// Head commit of a pull / merge request, `None` when the forge reports none.
+    /// Commit that a merge or review would be about now: the tip of the source branch. `None` when
+    /// the forge reports none.
     async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
         Ok(self.get_pull_request(number).await?.head_sha)
+    }
+    /// Commit that `list_pr_files` and `get_pr_diff` are of. Right after a push, a forge that
+    /// computes them in the background may still have the previous head here.
+    async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
+        self.get_pr_head_sha(number).await
+    }
+    /// Make `head_sha` of a pull request from a list the one of its diff, where a forge's lists can
+    /// be ahead of that.
+    async fn settle_head(&self, _pull: &mut PullRequest) -> Result<()> {
+        Ok(())
     }
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()>;
 

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
+use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
     graphql_errors, header_map, resolve_token, retry_at_from_headers,
@@ -1009,7 +1009,7 @@ impl ForgeRepository for GitHubRepository {
             event: &'static str,
             body: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
-            commit_id: Option<String>,
+            commit_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             comments: Vec<serde_json::Value>,
         }
@@ -1035,18 +1035,22 @@ impl ForgeRepository for GitHubRepository {
             }
         };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        let resp: ReviewResp = self
+        let sent: Result<ReviewResp> = self
             .http
             .post_json(
                 &path,
                 &Body {
                     event,
                     body: &req.body,
-                    commit_id,
+                    commit_id: commit_id.as_deref(),
                     comments: req.comments.iter().map(line_comment).collect(),
                 },
             )
-            .await?;
+            .await;
+        let pinned = commit_id
+            .as_deref()
+            .filter(|_| req.expected_head_sha.is_some());
+        let resp = explain_refusal(sent, pinned, None, self.get_pr_head_sha(number)).await?;
         Ok(Comment {
             id: resp.id.to_string(),
             body: resp.body.unwrap_or_else(|| req.body.clone()),
@@ -1078,7 +1082,7 @@ impl ForgeRepository for GitHubRepository {
             base: GhPrBranch,
         }
 
-        let sha = sha_to_send(
+        let sha = confirm_if_expected(
             req.expected_head_sha.as_deref(),
             number,
             self.get_pr_head_sha(number),

@@ -33,7 +33,7 @@ use crate::model::{
     SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
     Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
-use crate::review::{Written, check_count};
+use crate::review::{Written, check_count, is_ambiguous, unless_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -451,16 +451,23 @@ impl GitCafeRepository {
         }
     }
 
-    async fn wait_merge(&self, number: u64, mut outcome: CafeMergeOutcome) -> Result<()> {
+    async fn wait_merge(
+        &self,
+        number: u64,
+        mut outcome: CafeMergeOutcome,
+        pinned: Option<&str>,
+    ) -> Result<()> {
         let mut poller = Poller::new(self.poll);
         loop {
             match outcome.state.as_str() {
                 "completed" => return Ok(()),
                 "failed" | "cancelled" | "canceled" | "refused" => {
-                    return Err(Error::Validation(format!(
+                    let failed = Err(Error::Validation(format!(
                         "merge of pull request #{number} failed: {}",
                         outcome.failure_message()
                     )));
+                    let head = self.get_pr_head_sha(number);
+                    return explain_refusal(failed, pinned, None, head).await;
                 }
                 _ => {}
             }
@@ -766,6 +773,7 @@ impl GitCafeRepository {
             .http
             .get_json(&format!("{pull}/changes"), &[("limit", "1".to_string())])
             .await?;
+        let mut written = Written::of(comments);
         // `expected: null`: only when there is no draft yet.
         let created: Result<CafeDraftVersion> = self
             .http
@@ -774,6 +782,7 @@ impl GitCafeRepository {
                 &json!({
                     "expected": null,
                     "verdict": review["verdict"],
+                    // Required, and null without a text.
                     "body": review["body"],
                     "commitOid": review["commitOid"],
                     "baseOid": changes.base_oid,
@@ -783,47 +792,112 @@ impl GitCafeRepository {
             .await;
         let mut draft = match created {
             Ok(draft) => draft,
-            Err(e @ Error::Validation(_)) => {
+            Err(e) => {
+                let refused = matches!(e, Error::Validation(_));
+                if !refused && !is_ambiguous(&e) {
+                    return Err(e);
+                }
                 let existing: Result<CafeDraft> = self.http.get_json(&at, &[]).await;
                 return Err(match existing {
-                    Ok(CafeDraft { draft: Some(_) }) => Error::Validation(format!(
+                    Ok(CafeDraft { draft: Some(_) }) if refused => Error::Validation(format!(
                         "you have an unfinished review of pull request #{number}, and GitCafe \
                          keeps only one; submit or discard it first"
                     )),
+                    // Whether this call made it is not known, so it stays.
+                    Ok(CafeDraft { draft: Some(draft) }) => {
+                        written.draft_review = Some(draft.id);
+                        written.fail(e)
+                    }
                     _ => e,
                 });
             }
-            Err(e) => return Err(e),
         };
-        let mut written = Written::of(comments);
         let commit = review["commitOid"].as_str().unwrap_or_default().to_string();
-        let sent = async {
-            for comment in comments {
-                let mut body = line_comment(comment, &commit);
-                body["expected"] = json!(draft);
-                let added: CafeDraftComment =
-                    self.http.post_json(&format!("{at}comments"), &body).await?;
-                draft = added.draft;
-                written.posted.push(added.comment.id);
-            }
-            review["draft"] = json!(draft);
-            self.http
-                .post_json(&format!("{pull}/reviews"), &review)
-                .await
-        }
-        .await;
-        match sent {
-            Ok(receipt) => Ok(receipt),
-            Err(e) => {
-                let discard = json!({ "expected": draft });
-                match self.http.delete_with_body(&at, Some(&discard)).await {
-                    Ok(()) => return Err(e),
-                    // Without the draft, the review was submitted after all.
-                    Err(Error::NotFound(_)) => {}
-                    Err(_) => written.unpublished = true,
+        let mut added_ids = Vec::new();
+        let mut result = Ok(());
+        for comment in comments {
+            let mut body = line_comment(comment, &commit);
+            body["expected"] = json!(draft);
+            let added: Result<CafeDraftComment> =
+                self.http.post_json(&format!("{at}comments"), &body).await;
+            match added {
+                Ok(added) => {
+                    draft = added.draft;
+                    added_ids.push(added.comment.id);
                 }
-                Err(written.fail(e))
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
+        }
+        let mut submitted = Some(false);
+        let error = match result {
+            Err(e) => e,
+            Ok(()) => {
+                review["draft"] = json!(draft);
+                let path = format!("{pull}/reviews");
+                let mut sent = self.http.post_json(&path, &review).await;
+                // The same `requestId` again returns the receipt of a review that was submitted
+                // although its answer got lost.
+                if sent.as_ref().is_err_and(is_ambiguous) {
+                    sent = self.http.post_json(&path, &review).await;
+                }
+                match sent {
+                    Ok(receipt) => return Ok(receipt),
+                    Err(e) => {
+                        submitted = unless_ambiguous(&e);
+                        e
+                    }
+                }
+            }
+        };
+        match self.discard_draft(&at, draft).await {
+            // Nobody has seen anything.
+            Ok(true) => {}
+            // Somebody discarded it, or it was submitted after all.
+            Ok(false) if submitted == Some(false) => {}
+            Ok(false) => {
+                written.unknown = comments.len();
+                (written.summary, written.verdict) = (None, None);
+            }
+            Err(id) => {
+                if submitted.is_none() {
+                    (written.summary, written.verdict) = (None, None);
+                    written.unknown = comments.len();
+                } else {
+                    written.drafts = added_ids;
+                }
+                written.draft_review = Some(id);
+            }
+        }
+        Err(written.fail(error))
+    }
+
+    /// Discard the caller's review draft. `false` when it is gone already, its id when it stays.
+    async fn discard_draft(
+        &self,
+        at: &str,
+        draft: CafeDraftVersion,
+    ) -> std::result::Result<bool, String> {
+        let discard = async |draft: &CafeDraftVersion| {
+            let body = json!({ "expected": draft });
+            self.http.delete_with_body(at, Some(&body)).await
+        };
+        let mut result = discard(&draft).await;
+        // A comment whose answer got lost made a newer version.
+        if matches!(result, Err(Error::Validation(_))) {
+            let now: Result<CafeDraft> = self.http.get_json(at, &[]).await;
+            result = match now {
+                Ok(CafeDraft { draft: Some(now) }) if now.id == draft.id => discard(&now).await,
+                Ok(_) => return Ok(false),
+                Err(e) => Err(e),
+            };
+        }
+        match result {
+            Ok(()) => Ok(true),
+            Err(Error::NotFound(_)) => Ok(false),
+            Err(_) => Err(draft.id),
         }
     }
 }
@@ -1970,7 +2044,7 @@ impl ForgeRepository for GitCafeRepository {
             self.get_pr_head_sha(number),
         )
         .await?;
-        self.wait_merge(number, outcome).await?;
+        self.wait_merge(number, outcome, pinned.as_deref()).await?;
         if req.delete_branch
             && !pull.is_cross_fork
             && pull.source_repo.as_ref().is_none_or(Value::is_null)

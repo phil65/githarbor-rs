@@ -582,7 +582,12 @@ impl BitbucketRepository {
     }
 
     /// Wait for a merge that Bitbucket continues in the background.
-    async fn wait_merge(&self, number: u64, headers: &HeaderMap) -> Result<()> {
+    async fn wait_merge(
+        &self,
+        number: u64,
+        headers: &HeaderMap,
+        pinned: Option<&str>,
+    ) -> Result<()> {
         let location = headers
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
@@ -594,7 +599,8 @@ impl BitbucketRepository {
         let deadline = tokio::time::Instant::now() + self.poll.timeout;
         loop {
             // A failed merge is an error response with the reason.
-            let task: BbMergeTask = self.http.get_json(&task_url, &[]).await?;
+            let task: Result<BbMergeTask> = self.http.get_json(&task_url, &[]).await;
+            let task = explain_refusal(task, pinned, None, self.get_pr_head_sha(number)).await?;
             if task.task_status.as_deref() == Some("SUCCESS") {
                 return Ok(());
             }
@@ -1528,8 +1534,10 @@ impl ForgeRepository for BitbucketRepository {
         if vote.is_none() && req.comments.is_empty() && req.body.trim().is_empty() {
             return Err(Error::Validation("a comment review needs a body".into()));
         }
-        self.check_changed(number, &req.comments).await?;
+        let changed = self.check_changed(number, &req.comments).await;
+        // The head is the better reason: after a push, a file may not be changed any more.
         confirm().await?;
+        changed?;
         let mut written = Written::of(&req.comments);
         let mut comment = None;
         for line in &req.comments {
@@ -1538,15 +1546,16 @@ impl ForgeRepository for BitbucketRepository {
                     written.posted.push(posted.id.clone());
                     comment.get_or_insert(posted);
                 }
-                Err(e) => return Err(written.fail(e)),
+                Err(e) => return Err(written.comment_failed(e)),
             }
         }
         if !req.body.trim().is_empty() {
             match self.add_pr_comment(number, &req.body).await {
                 Ok(posted) => comment = Some(posted),
-                Err(e) => return Err(written.fail(e)),
+                Err(e) if req.comments.is_empty() => return Err(e),
+                Err(e) => return Err(written.summary_failed(e)),
             }
-            written.summary = true;
+            written.summary = Some(true);
         }
         let Some(vote) = vote else {
             return comment
@@ -1564,7 +1573,7 @@ impl ForgeRepository for BitbucketRepository {
         let participant = match voted {
             Ok(participant) => participant,
             Err(e) if req.comments.is_empty() => return Err(e),
-            Err(e) => return Err(written.fail(e)),
+            Err(e) => return Err(written.verdict_failed(e)),
         };
         Ok(comment.unwrap_or_else(|| Comment {
             id: format!("{vote}-{number}"),
@@ -1621,7 +1630,7 @@ impl ForgeRepository for BitbucketRepository {
         let (status, headers, text) =
             explain_refusal(merged, head.as_deref(), None, self.get_pr_head_sha(number)).await?;
         if status == StatusCode::ACCEPTED {
-            return self.wait_merge(number, &headers).await;
+            return self.wait_merge(number, &headers, head.as_deref()).await;
         }
         let merged: BbPullRequest = serde_json::from_str(&text).map_err(|e| Error::Decode {
             context: format!("merge of pull request #{number}"),

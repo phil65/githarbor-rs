@@ -7,10 +7,6 @@ use crate::error::{Error, Result};
 /// Shortest abbreviation of a commit SHA that is accepted.
 const MIN_PREFIX: usize = 7;
 
-fn is_full(sha: &str) -> bool {
-    matches!(sha.len(), 40 | 64)
-}
-
 /// `expected_head_sha` in lower case. Anything but a SHA or a prefix of one is an error, the empty
 /// string included: it must never read as "no check".
 pub(crate) fn parse_expected(expected: &str) -> Result<String> {
@@ -42,6 +38,9 @@ pub(crate) fn confirm_head(expected: &str, head: Option<&str>, number: u64) -> R
 }
 
 /// [`confirm_head`] for an optional expectation: `head` is only read when there is one.
+///
+/// Also the first step where the forge compares the SHA itself, as it takes only a full one, and how
+/// long that is depends on the repository (40 characters, or 64 with SHA-256).
 pub(crate) async fn confirm_if_expected(
     expected: Option<&str>,
     number: u64,
@@ -52,19 +51,6 @@ pub(crate) async fn confirm_if_expected(
     };
     parse_expected(expected)?;
     confirm_head(expected, head.await?.as_deref(), number).map(Some)
-}
-
-/// The full SHA to send to a forge that compares it with the head in the write itself. `head` is
-/// only read to complete an abbreviation.
-pub(crate) async fn sha_to_send(
-    expected: Option<&str>,
-    number: u64,
-    head: impl Future<Output = Result<Option<String>>>,
-) -> Result<Option<String>> {
-    match expected.map(parse_expected).transpose()? {
-        Some(sha) if !is_full(&sha) => confirm_head(&sha, head.await?.as_deref(), number).map(Some),
-        sha => Ok(sha),
-    }
 }
 
 /// Turn a forge's refusal of a pinned write into [`Error::HeadMoved`] when that is the reason: the
@@ -90,7 +76,7 @@ pub(crate) async fn explain_refusal<T>(
         .await
         .ok()
         .flatten()
-        .filter(|head| !head.eq_ignore_ascii_case(pinned));
+        .filter(|head| !head.trim().is_empty() && !head.eq_ignore_ascii_case(pinned));
     if actual.is_some() || says_so {
         return Err(Error::HeadMoved {
             expected: pinned.to_string(),
@@ -139,26 +125,13 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn only_an_abbreviation_needs_the_head_before_an_atomic_write() {
-        let unread = async { panic!("the head must not be read") };
-        assert_eq!(
-            sha_to_send(Some(&HEAD.to_uppercase()), 1, unread)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(HEAD)
-        );
-        let read = async { Ok(Some(HEAD.to_string())) };
-        assert_eq!(
-            sha_to_send(Some("01234567"), 1, read)
-                .await
-                .unwrap()
-                .as_deref(),
-            Some(HEAD)
-        );
-        let unread = async { panic!("the head must not be read") };
-        assert!(sha_to_send(Some("nope"), 1, unread).await.is_err());
+    /// 40 characters are a full SHA-1, but only a part of a SHA-256.
+    #[test]
+    fn a_part_of_a_sha256_is_completed() {
+        let head = "0123456789abcdef".repeat(4);
+        for length in [7, 39, 40, 41, 64] {
+            assert_eq!(confirm_head(&head[..length], Some(&head), 1).unwrap(), head);
+        }
     }
 
     #[tokio::test]
@@ -169,6 +142,17 @@ mod tests {
             explain_refusal(refused(), Some(HEAD), Some("head moved"), same()).await,
             Err(Error::Validation(_))
         ));
+        // An empty head is an unknown one, not another one.
+        for unknown in [
+            Ok(None),
+            Ok(Some(String::new())),
+            Err(Error::Auth("no".into())),
+        ] {
+            assert!(matches!(
+                explain_refusal(refused(), Some(HEAD), None, async { unknown }).await,
+                Err(Error::Validation(_))
+            ));
+        }
         // Not pinned: the head is nobody's business.
         assert!(matches!(
             explain_refusal(refused(), None, None, async { panic!("not read") }).await,

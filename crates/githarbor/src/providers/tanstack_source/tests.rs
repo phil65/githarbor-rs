@@ -2213,6 +2213,7 @@ async fn pull_request_files_and_diff() {
             details(json!({ "patch": null, "available": false, "tooLarge": "too many files" })),
         ),
     ] {
+        get(&server, &format!("{REPO}/pulls/{n}"), pull(n, json!({}))).await;
         get(&server, &format!("{REPO}/pulls/{n}/files"), files).await;
         get(&server, &format!("{REPO}/pulls/{n}/diff"), diff).await;
     }

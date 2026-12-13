@@ -103,7 +103,7 @@ beforeAll(() => {
           body: "Details",
           state: "open",
           draft: false,
-          head: { ref: "main" },
+          head: { ref: "main", sha: "a".repeat(40) },
           base: { ref: "main" },
         });
       }
@@ -295,7 +295,7 @@ beforeAll(() => {
       }
       if (req.method === "PUT" && url.pathname === "/repos/phil65/githarbor/pulls/7/merge") {
         return req.json().then((body) =>
-          body.sha === "b".repeat(40)
+          body.sha !== undefined && body.sha !== "a".repeat(40)
             ? Response.json({ message: "Head branch was modified." }, { status: 409 })
             : Response.json({ merged: true, sha: "deadbeef" }),
         );
@@ -686,7 +686,7 @@ describe("githarbor-napi", () => {
     expect(review.body).toBe("LGTM");
 
     await gh.mergePullRequest(7, { method: "squash", commitTitle: "Ship #7" });
-    await gh.mergePullRequest(7, { expectedHeadSha: "a".repeat(40) });
+    await gh.mergePullRequest(7, { expectedHeadSha: "a".repeat(12) });
     await expect(gh.mergePullRequest(7, { expectedHeadSha: "b".repeat(40) })).rejects.toMatchObject({
       code: "Cancelled",
       message: expect.stringContaining("Read the pull request again"),

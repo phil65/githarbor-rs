@@ -301,10 +301,23 @@ impl Repository {
         self.inner.submit_pr_review(number, req).await
     }
 
-    /// Head commit of a pull / merge request, with no more requests than that takes. `None` when
+    /// Commit that a merge or review would be about now: the tip of the source branch. `None` when
     /// the forge reports none (Gitly).
     pub async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
         self.inner.get_pr_head_sha(number).await
+    }
+
+    /// Commit that [`list_pr_files`](Self::list_pr_files) and [`get_pr_diff`](Self::get_pr_diff) are
+    /// of, like [`PullRequest::head_sha`]. Right after a push, Gitea and Forgejo still show the
+    /// previous head there. Read it before the diff: then a push in between makes it too old, never
+    /// too new.
+    pub async fn get_pr_diff_head_sha(&self, number: u64) -> Result<Option<String>> {
+        self.inner.get_pr_diff_head_sha(number).await
+    }
+
+    #[cfg(feature = "local")]
+    pub(crate) async fn settle_head(&self, pull: &mut PullRequest) -> Result<()> {
+        self.inner.settle_head(pull).await
     }
 
     pub async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {

@@ -22,7 +22,7 @@ pub(super) struct SeenHeads(Arc<Mutex<HashMap<Key, String>>>);
 pub(super) struct HeadCheck {
     pub expected: Option<String>,
     pub check: Option<bool>,
-    /// Whether it needs a head to compare with. If not, only a passed SHA is checked.
+    /// Whether it needs a head to compare with. If not, it is only checked on request.
     pub required: bool,
 }
 
@@ -49,6 +49,7 @@ impl SeenHeads {
         heads.insert(key, head);
     }
 
+    /// `head_sha` of a pull request is the head that its diff shows.
     pub fn saw_pull(&self, repo: &Repository, pull: &PullRequest) {
         self.saw(repo, pull.number, pull.head_sha.clone());
     }
@@ -66,7 +67,7 @@ impl SeenHeads {
             )),
             (Some(sha), _) => Ok(Some(sha)),
             (None, Some(false)) => Ok(None),
-            (None, _) if !args.required => Ok(None),
+            (None, None) if !args.required => Ok(None),
             (None, _) => {
                 let heads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
                 heads

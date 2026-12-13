@@ -77,38 +77,84 @@ pub(crate) fn check_count(
     Ok(())
 }
 
+/// Whether a failed write may still have been carried out: there was no answer, or the server broke
+/// off.
+pub(crate) fn is_ambiguous(error: &Error) -> bool {
+    match error {
+        Error::Http(e) => !e.is_connect() && !e.is_builder(),
+        // Also an answer to a successful write that could not be read.
+        Error::Decode { context, .. } => !context.starts_with("HTTP 4"),
+        _ => false,
+    }
+}
+
+/// `false`, or `None` when the failed write may have been carried out.
+pub(crate) fn unless_ambiguous(error: &Error) -> Option<bool> {
+    (!is_ambiguous(error)).then_some(false)
+}
+
 /// What is already written of a review that takes several requests.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Written {
     pub posted: Vec<String>,
+    pub drafts: Vec<String>,
+    pub unknown: usize,
     pub total: usize,
-    pub summary: bool,
-    pub verdict: bool,
-    /// The comments exist, but only as drafts.
-    pub unpublished: bool,
+    pub summary: Option<bool>,
+    pub verdict: Option<bool>,
+    pub draft_review: Option<String>,
 }
 
 impl Written {
+    /// Nothing yet.
     pub fn of(comments: &[ReviewLineComment]) -> Self {
         Self {
+            posted: Vec::new(),
+            drafts: Vec::new(),
+            unknown: 0,
             total: comments.len(),
-            ..Default::default()
+            summary: Some(false),
+            verdict: Some(false),
+            draft_review: None,
         }
     }
 
     /// The error for a failure now: a plain one as long as nothing is written.
     pub fn fail(self, source: Error) -> Error {
-        if self.posted.is_empty() && !self.summary && !self.verdict {
+        let nothing = self.posted.is_empty()
+            && self.drafts.is_empty()
+            && self.unknown == 0
+            && self.draft_review.is_none()
+            && [self.summary, self.verdict] == [Some(false); 2];
+        if nothing {
             return source;
         }
         Error::PartialReview {
             posted: self.posted,
+            drafts: self.drafts,
+            unknown: self.unknown,
             total: self.total,
             summary: self.summary,
             verdict: self.verdict,
-            unpublished: self.unpublished,
+            draft_review: self.draft_review,
             source: Box::new(source),
         }
+    }
+
+    /// The request for the next line comment failed.
+    pub fn comment_failed(mut self, source: Error) -> Error {
+        self.unknown = usize::from(is_ambiguous(&source));
+        self.fail(source)
+    }
+
+    pub fn summary_failed(mut self, source: Error) -> Error {
+        self.summary = unless_ambiguous(&source);
+        self.fail(source)
+    }
+
+    pub fn verdict_failed(mut self, source: Error) -> Error {
+        self.verdict = unless_ambiguous(&source);
+        self.fail(source)
     }
 }
 
@@ -146,15 +192,31 @@ mod tests {
         let written = Written::of(&[]);
         let plain = written.fail(Error::NotFound("x".into()));
         assert!(matches!(plain, Error::NotFound(_)));
-        let written = Written {
-            posted: vec!["11".into(), "12".into()],
-            total: 3,
-            ..Default::default()
+        let mut written = Written::of(&[]);
+        written.posted = vec!["11".into(), "12".into()];
+        written.total = 4;
+        written.drafts = vec!["13".into()];
+        written.draft_review = Some("d1".into());
+        let lost = Error::Decode {
+            context: "HTTP 502 Bad Gateway".into(),
+            message: "gone".into(),
         };
-        let text = written.fail(Error::NotFound("x".into())).to_string();
-        for part in ["2 of 3", "11, 12", "not the verdict", "x"] {
+        let text = written.comment_failed(lost).to_string();
+        for part in [
+            "2 of 4 line comments posted (ids 11, 12)",
+            "1 left as unpublished drafts (ids 13)",
+            "1 unknown",
+            "the verdict not posted",
+            "(id d1)",
+            "gone",
+        ] {
             assert!(text.contains(part), "{text}");
         }
+        // An unfinished review alone is something as well.
+        let mut written = Written::of(&[]);
+        written.draft_review = Some("d1".into());
+        let error = written.fail(Error::NotFound("x".into()));
+        assert!(matches!(error, Error::PartialReview { .. }), "{error:?}");
     }
 
     /// A misspelled field must not turn a range into a comment on one line.

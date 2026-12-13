@@ -701,11 +701,30 @@ impl TanStackSourceRepository {
             .await
     }
 
-    /// `files` or `diff` of a pull request.
+    /// `files` or `diff` of a pull request, of the head that its detail reports. The answers name
+    /// their commits themselves, so those of another head are noticed.
     async fn pull_details(&self, number: u64, kind: &str) -> Result<SrcPullDetails> {
-        self.http
-            .get_json(&self.repo_path(&format!("/pulls/{number}/{kind}")), &[])
-            .await
+        let path = self.repo_path(&format!("/pulls/{number}/{kind}"));
+        let mut tries = 0;
+        loop {
+            let details: SrcPullDetails = self.http.get_json(&path, &[]).await?;
+            let Some(shown) = details.head_sha.as_deref().filter(|s| !s.is_empty()) else {
+                return Ok(details);
+            };
+            let pull = self.raw_pull(number).await?;
+            // Nothing can be merged unseen any more once it is closed.
+            let head = pull.head_sha.filter(|_| pull.state == "open");
+            let Some(head) = head.filter(|head| !head.is_empty() && head != shown) else {
+                return Ok(details);
+            };
+            tries += 1;
+            if tries == 2 {
+                return Err(Error::Validation(format!(
+                    "TanStack Source still shows the {kind} of {shown}, but the head of pull \
+                     request #{number} is {head}; try again in a moment"
+                )));
+            }
+        }
     }
 
     async fn review_comment(
@@ -1511,6 +1530,11 @@ impl ForgeRepository for TanStackSourceRepository {
             self.pull_details(number, "files"),
             self.pull_details(number, "diff")
         )?;
+        if files.head_sha != diff.head_sha {
+            return Err(Error::Validation(format!(
+                "pull request #{number} changed while its files were read; try again"
+            )));
+        }
         let Some(files) = files.files else {
             return Err(Error::Validation(format!(
                 "the files of pull request #{number} are unavailable: {}",
@@ -1738,7 +1762,8 @@ impl ForgeRepository for TanStackSourceRepository {
     }
 
     async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
-        Ok(self.raw_pull(number).await?.head_sha)
+        let head = self.raw_pull(number).await?.head_sha;
+        Ok(head.filter(|sha| !sha.is_empty()))
     }
 
     /// Merges exactly the head commit that the pull request has now. In a stack, the linked pull

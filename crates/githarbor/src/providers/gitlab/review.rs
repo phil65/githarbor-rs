@@ -9,13 +9,20 @@ use sha1::{Digest, Sha1};
 use super::types::{GlDiff, GlMergeRequest};
 use super::{GitLabRepository, SHA_MISMATCH, review_record, review_text};
 use crate::error::{Error, Result};
-use crate::head::{confirm_head, confirm_if_expected, explain_refusal, sha_to_send};
+use crate::head::{confirm_head, confirm_if_expected, explain_refusal};
 use crate::model::{Comment, DiffSide, ReviewEvent, ReviewLineComment, SubmitReview};
-use crate::review::Written;
+use crate::review::{Written, is_ambiguous};
 use crate::traits::ForgeRepository;
 
 /// `ids` of `bulk_publish` came with 19.7. Before, it publishes every draft of the user.
 const PUBLISH_IDS_SINCE: (u32, u32) = (19, 7);
+
+/// A draft note.
+#[derive(Deserialize)]
+struct Draft {
+    id: u64,
+    note: Option<String>,
+}
 
 /// A line of a diff as GitLab names it.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,16 +31,21 @@ struct DiffLine {
     old: Option<u64>,
     /// Line in the new file, `None` for a removed one.
     new: Option<u64>,
-    /// Both counters at this line, for its line code.
+    /// Both of GitLab's counters at this line, for its line code.
     at: (u64, u64),
 }
 
-/// `start` or `start,count` of a hunk header, as the number of the first line that follows.
-fn hunk_start(range: &str) -> Option<u64> {
+/// `start` or `start,count` of a hunk header: the number of the first line that follows, and what
+/// GitLab's counter is behind that. Without lines (`-0,0` of an added file), the header names the
+/// line before, and GitLab counts from there (`Gitlab::Diff::Parser`).
+fn hunk_start(range: &str) -> Option<(u64, u64)> {
     let (start, count) = range.split_once(',').unwrap_or((range, "1"));
     let start: u64 = start.parse().ok()?;
-    // Without lines, it names the line before.
-    Some(if count == "0" { start + 1 } else { start })
+    Some(if count == "0" {
+        (start + 1, 1)
+    } else {
+        (start, 0)
+    })
 }
 
 /// Find a line in the hunks of one file. A line outside of them is unchanged, so its other number
@@ -54,25 +66,28 @@ fn find_line(diff: &str, side: DiffSide, line: u64) -> Option<DiffLine> {
     };
     // Next line of the old and of the new file.
     let mut next = (1, 1);
+    let mut behind = (0, 0);
     for text in diff.lines() {
         if let Some(header) = text.strip_prefix("@@ -") {
             let mut ranges = header.split(' ');
-            let old = hunk_start(ranges.next()?)?;
-            let new = hunk_start(ranges.next()?.strip_prefix('+')?)?;
+            let (old, old_behind) = hunk_start(ranges.next()?)?;
+            let (new, new_behind) = hunk_start(ranges.next()?.strip_prefix('+')?)?;
             if reached((old, new)) {
                 return outside(next);
             }
             next = (old, new);
+            behind = (old_behind, new_behind);
             continue;
         }
         let (old, new) = next;
+        let at = (old - behind.0, new - behind.1);
         match text.as_bytes().first() {
             Some(b'+') => {
                 if side == DiffSide::New && new == line {
                     return Some(DiffLine {
                         old: None,
                         new: Some(new),
-                        at: next,
+                        at,
                     });
                 }
                 next = (old, new + 1);
@@ -82,7 +97,7 @@ fn find_line(diff: &str, side: DiffSide, line: u64) -> Option<DiffLine> {
                     return Some(DiffLine {
                         old: Some(old),
                         new: None,
-                        at: next,
+                        at,
                     });
                 }
                 next = (old + 1, new);
@@ -175,11 +190,18 @@ impl GitLabRepository {
                     "head_sha": head,
                 });
                 let place = if readable {
-                    self.place(mr.iid, &diffs, comment)?
+                    Some(self.place(mr.iid, &diffs, comment)?)
                 } else {
                     None
                 };
-                let Some((file, line, start)) = place else {
+                let file = place.as_ref().map(|(file, _)| *file);
+                let old_path = file.and_then(|f| f.old_path.as_deref());
+                position["new_path"] = json!(file.map_or(&comment.path, |f| &f.new_path));
+                position["old_path"] = match old_path {
+                    Some(path) => json!(path),
+                    None => position["new_path"].clone(),
+                };
+                let Some((file, Some((line, start)))) = place else {
                     // GitLab refuses this when the line is not an added one.
                     if comment.is_old_side() || comment.range_start().is_some() {
                         return Err(Error::Validation(format!(
@@ -188,13 +210,9 @@ impl GitLabRepository {
                             comment.place()
                         )));
                     }
-                    position["old_path"] = json!(comment.path);
-                    position["new_path"] = json!(comment.path);
                     position["new_line"] = json!(comment.line);
                     return Ok(position);
                 };
-                position["old_path"] = json!(file.old_path.as_deref().unwrap_or(&file.new_path));
-                position["new_path"] = json!(file.new_path);
                 set_lines(&mut position, &line);
                 if let Some(start) = start {
                     position["line_range"] = json!({
@@ -207,14 +225,15 @@ impl GitLabRepository {
             .collect()
     }
 
-    /// File, line and first line of a comment. `None` when GitLab leaves the diff out.
+    /// File of a comment, with its line and the first line of its range unless GitLab leaves the
+    /// diff out.
     #[allow(clippy::type_complexity)]
     fn place<'a>(
         &self,
         number: u64,
         diffs: &'a [GlDiff],
         comment: &ReviewLineComment,
-    ) -> Result<Option<(&'a GlDiff, DiffLine, Option<DiffLine>)>> {
+    ) -> Result<(&'a GlDiff, Option<(DiffLine, Option<DiffLine>)>)> {
         let path = comment.path.as_str();
         let file = diffs
             .iter()
@@ -230,7 +249,7 @@ impl GitLabRepository {
         let left_out = file.collapsed == Some(true) || file.too_large == Some(true);
         // Before 18.4 nothing but the missing diff says so.
         if left_out || (diff.is_empty() && file.renamed_file != Some(true)) {
-            return Ok(None);
+            return Ok((file, None));
         }
         let find = |line: u64| {
             find_line(diff, comment.side, line)
@@ -248,12 +267,12 @@ impl GitLabRepository {
                 })
         };
         let start = comment.range_start().map(find).transpose()?;
-        Ok(Some((file, find(comment.line)?, start)))
+        Ok((file, Some((find(comment.line)?, start))))
     }
 
     /// Approve, only with the expected head when there is one.
     pub(super) async fn approve(&self, number: u64, expected: Option<&str>) -> Result<()> {
-        let sha = sha_to_send(expected, number, self.get_pr_head_sha(number)).await?;
+        let sha = confirm_if_expected(expected, number, self.get_pr_head_sha(number)).await?;
         let body = sha.as_ref().map(|sha| json!({ "sha": sha }));
         let path = self.project_path(&format!("/merge_requests/{number}/approve"));
         explain_refusal(
@@ -269,22 +288,15 @@ impl GitLabRepository {
         self.project_path(&format!("/merge_requests/{number}/draft_notes{suffix}"))
     }
 
-    /// Ids of the user's drafts on this merge request.
-    async fn draft_ids(&self, number: u64) -> Result<Vec<u64>> {
-        #[derive(Deserialize)]
-        struct Draft {
-            id: u64,
-        }
-        let drafts: Vec<Draft> = self
-            .http
-            .get_json(&self.drafts_path(number, ""), &[])
-            .await?;
-        Ok(drafts.into_iter().map(|d| d.id).collect())
+    /// The user's drafts on this merge request.
+    async fn drafts(&self, number: u64) -> Result<Vec<Draft>> {
+        let path = self.drafts_path(number, "");
+        self.http.paginate_next_page(&path, &[], None).await
     }
 
     /// Refuse when publishing would also publish what the user has not finished yet.
-    async fn check_other_drafts(&self, number: u64) -> Result<()> {
-        if self.draft_ids(number).await?.is_empty() {
+    async fn check_other_drafts(&self, number: u64, others: &[Draft]) -> Result<()> {
+        if others.is_empty() {
             return Ok(());
         }
         #[derive(Deserialize)]
@@ -305,34 +317,70 @@ impl GitLabRepository {
         )))
     }
 
-    /// Delete drafts. Returns those that are still there or were published in the meantime, and
-    /// whether any is still there.
-    async fn discard(&self, number: u64, drafts: &[u64]) -> (Vec<String>, bool) {
+    /// Delete drafts. Returns those that stay, and how many were gone already: deleted by somebody
+    /// else, or published if that was tried.
+    async fn discard(&self, number: u64, drafts: &[u64]) -> (Vec<String>, usize) {
         let mut kept = Vec::new();
-        let mut unpublished = false;
+        let mut gone = 0;
         for id in drafts {
-            match self
-                .http
-                .delete(&self.drafts_path(number, &format!("/{id}")))
-                .await
-            {
+            let path = self.drafts_path(number, &format!("/{id}"));
+            match self.http.delete(&path).await {
                 Ok(()) => {}
-                Err(e) => {
-                    unpublished |= !matches!(e, Error::NotFound(_));
-                    kept.push(id.to_string());
-                }
+                Err(Error::NotFound(_)) => gone += 1,
+                Err(_) => kept.push(id.to_string()),
             }
         }
-        (kept, unpublished)
+        (kept, gone)
+    }
+
+    /// Make one draft per comment, or none at all.
+    async fn create_drafts(
+        &self,
+        number: u64,
+        comments: &[ReviewLineComment],
+        positions: Vec<Value>,
+        others: &[Draft],
+        written: &mut Written,
+    ) -> Result<Vec<u64>> {
+        let path = self.drafts_path(number, "");
+        let mut drafts = Vec::new();
+        for (comment, position) in comments.iter().zip(positions) {
+            let body = json!({ "note": comment.body, "position": position });
+            let draft: Result<Draft> = self.http.post_json(&path, &body).await;
+            let error = match draft {
+                Ok(draft) => {
+                    drafts.push(draft.id);
+                    continue;
+                }
+                Err(e) => e,
+            };
+            // Without an answer, this one may be there as well.
+            if is_ambiguous(&error) {
+                let known = |id: &u64| drafts.contains(id) || others.iter().any(|o| o.id == *id);
+                match self.drafts(number).await {
+                    Ok(now) => {
+                        let lost = now.iter().find(|d| {
+                            !known(&d.id) && d.note.as_deref() == Some(comment.body.as_str())
+                        });
+                        drafts.extend(lost.map(|d| d.id));
+                    }
+                    Err(_) => written.unknown = 1,
+                }
+            }
+            (written.drafts, _) = self.discard(number, &drafts).await;
+            return Err(error);
+        }
+        Ok(drafts)
     }
 
     pub(super) async fn submit_drafts(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
-        #[derive(Deserialize)]
-        struct Draft {
-            id: u64,
-        }
         let expected = req.expected_head_sha.as_deref();
         let approve = req.event == ReviewEvent::Approve;
+        let confirm = || async {
+            confirm_if_expected(expected, number, self.get_pr_head_sha(number))
+                .await
+                .map(|_| ())
+        };
         let mr = self.raw_merge_request(number).await?;
         if let Some(expected) = expected {
             confirm_head(expected, mr.sha.as_deref(), number)?;
@@ -344,42 +392,40 @@ impl GitLabRepository {
                 "GitLab has not prepared the diff of !{number} for its head commit yet"
             )));
         }
-        let positions = self.positions(&mr, "", &req.comments).await?;
-        self.check_other_drafts(number).await?;
+        let positions = match self.positions(&mr, "", &req.comments).await {
+            Ok(positions) => positions,
+            Err(e) => {
+                // After a push in the meantime, the diff is another one.
+                confirm().await?;
+                return Err(e);
+            }
+        };
+        let others = self.drafts(number).await?;
+        self.check_other_drafts(number, &others).await?;
 
         // Only the user sees these.
-        let mut drafts = Vec::new();
-        let mut result = Ok(());
-        for (comment, position) in req.comments.iter().zip(positions) {
-            let body = json!({ "note": comment.body, "position": position });
-            let draft: Result<Draft> = self
-                .http
-                .post_json(&self.drafts_path(number, ""), &body)
-                .await;
-            match draft {
-                Ok(draft) => drafts.push(draft.id),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
-        }
-        if result.is_ok() {
-            result = if approve {
-                self.approve(number, expected).await
-            } else {
-                confirm_if_expected(expected, number, self.get_pr_head_sha(number))
-                    .await
-                    .map(|_| ())
-            };
-        }
         let mut written = Written::of(&req.comments);
-        if let Err(e) = result {
-            (written.posted, written.unpublished) = self.discard(number, &drafts).await;
-            return Err(written.fail(e));
+        let drafts = match self
+            .create_drafts(number, &req.comments, positions, &others, &mut written)
+            .await
+        {
+            Ok(drafts) => drafts,
+            Err(e) => return Err(written.fail(e)),
+        };
+        let allowed = if approve {
+            self.approve(number, expected).await
+        } else {
+            confirm().await
+        };
+        if let Err(e) = allowed {
+            (written.drafts, _) = self.discard(number, &drafts).await;
+            return Err(if approve {
+                written.verdict_failed(e)
+            } else {
+                written.fail(e)
+            });
         }
 
-        written.verdict = approve;
         let mut body = json!({ "ids": drafts });
         let text = review_text(req);
         let has_text = !text.trim().is_empty();
@@ -393,17 +439,51 @@ impl GitLabRepository {
             ReviewEvent::Comment => body["reviewer_state"] = json!("reviewed"),
         }
         let path = self.drafts_path(number, "/bulk_publish");
-        if let Err(e) = self.http.post_empty(&path, Some(&body)).await {
-            (written.posted, written.unpublished) = self.discard(number, &drafts).await;
+        let published = self.http.post_empty(&path, Some(&body)).await;
+        // GitLab keeps a draft that it could not publish and still reports a success, so look.
+        let left = self.drafts(number).await;
+        written.verdict = Some(match req.event {
+            ReviewEvent::Approve => true,
+            ReviewEvent::RequestChanges => published.is_ok(),
+            ReviewEvent::Comment => false,
+        });
+        written.summary = Some(has_text && published.is_ok());
+        let left = match left {
+            Ok(left) => left,
+            Err(e) => {
+                written.unknown = drafts.len();
+                if published.is_err() {
+                    written.summary = (!has_text).then_some(false);
+                    if req.event == ReviewEvent::RequestChanges {
+                        written.verdict = None;
+                    }
+                }
+                let error = published.err().unwrap_or_else(|| {
+                    Error::Validation(format!(
+                        "GitLab accepted the review, but it could not be verified that it \
+                         published every line comment: {e}"
+                    ))
+                });
+                return Err(written.fail(error));
+            }
+        };
+        let is_left = |id: &u64| left.iter().any(|d| d.id == *id);
+        let (failed, done): (Vec<u64>, Vec<u64>) = drafts.iter().partition(|id| is_left(id));
+        written.posted = done.iter().map(u64::to_string).collect();
+        if !failed.is_empty() {
+            // GitLab may still be at it after a timeout.
+            (written.drafts, written.unknown) = self.discard(number, &failed).await;
+        }
+        if let Err(e) = published {
+            // The text and the state come after the comments.
+            if !done.is_empty() || written.unknown > 0 {
+                written.summary = (!has_text).then_some(false);
+                if req.event == ReviewEvent::RequestChanges {
+                    written.verdict = None;
+                }
+            }
             return Err(written.fail(e));
         }
-        written.summary = has_text;
-        written.verdict = req.event != ReviewEvent::Comment;
-
-        // GitLab keeps a draft that it could not publish and still reports a success.
-        let left = self.draft_ids(number).await.unwrap_or_default();
-        let (failed, published): (Vec<u64>, Vec<u64>) =
-            drafts.iter().partition(|id| left.contains(id));
         if !failed.is_empty() {
             let places: Vec<String> = drafts
                 .iter()
@@ -411,8 +491,6 @@ impl GitLabRepository {
                 .filter(|(id, _)| failed.contains(id))
                 .map(|(_, comment)| comment.place())
                 .collect();
-            self.discard(number, &failed).await;
-            written.posted = published.iter().map(u64::to_string).collect();
             return Err(written.fail(Error::Validation(format!(
                 "GitLab did not publish the comments on {}",
                 places.join(", ")
@@ -471,7 +549,16 @@ mod tests {
             DiffLine {
                 old: None,
                 new: Some(2),
-                at: (1, 2)
+                at: (0, 2)
+            }
+        );
+        let deleted = "@@ -1,2 +0,0 @@\n-a\n-b\n";
+        assert_eq!(
+            find_line(deleted, DiffSide::Old, 2).unwrap(),
+            DiffLine {
+                old: Some(2),
+                new: None,
+                at: (2, 0)
             }
         );
         // Two lines inserted behind line 4.

@@ -888,7 +888,7 @@ impl GitHarborMcp {
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         // Before the diff: a push in between must not count as seen.
-        let head = repo.get_pr_head_sha(p.number).await.ok().flatten();
+        let head = repo.get_pr_diff_head_sha(p.number).await.ok().flatten();
         let diff = repo.get_pr_diff(p.number).await.map_err(map_err)?;
         self.seen_heads.saw(&repo, p.number, head);
         Ok(truncate_utf8_with_notice(
@@ -910,7 +910,7 @@ impl GitHarborMcp {
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         // Before the files: a push in between must not count as seen.
-        let head = repo.get_pr_head_sha(p.number).await.ok().flatten();
+        let head = repo.get_pr_diff_head_sha(p.number).await.ok().flatten();
         let files = repo.list_pr_files(p.number).await.map_err(map_err)?;
         self.seen_heads.saw(&repo, p.number, head);
         to_tool_json(&files)

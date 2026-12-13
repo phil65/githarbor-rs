@@ -565,3 +565,336 @@ async fn bitbucket_names_the_new_head_when_the_refs_changed_during_the_merge() {
         "{error:?}"
     );
 }
+
+/// A forge that answers with a function of the method, the path with its query, and the body.
+async fn forge(
+    url: &str,
+    mut answer: impl FnMut(&str, &str, &Value) -> (u16, Value) + Send + 'static,
+) -> (MockServer, Repository) {
+    let server = MockServer::start().await;
+    let answer = Arc::new(Mutex::new(move |r: &Request| {
+        let target = match r.url.query() {
+            Some(query) => format!("{}?{query}", r.url.path()),
+            None => r.url.path().to_string(),
+        };
+        let body = serde_json::from_slice(&r.body).unwrap_or_default();
+        let (status, body) = answer(r.method.as_str(), &target, &body);
+        ResponseTemplate::new(status).set_body_json(body)
+    }));
+    Mock::given(any())
+        .respond_with(move |r: &Request| (answer.lock().unwrap())(r))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_token("t")
+        .with_cli_credentials(false)
+        .with_max_retries(0);
+    let repo = if url.is_empty() {
+        let url = format!("{}/@acme/app", server.uri());
+        open_url(&url, opts.with_forge(ForgeKind::TanStackSource))
+    } else {
+        open_url(url, opts.with_base_url(server.uri()))
+    };
+    (server, repo.unwrap())
+}
+
+fn pinned(sha: &str) -> MergePullRequest {
+    MergePullRequest {
+        expected_head_sha: Some(sha.into()),
+        ..Default::default()
+    }
+}
+
+// --- The head that is reported is the one that is shown ----------------------------------------
+
+/// Right after a push, `lastMergeSourceCommit` is the previous head: the diff is made of the new one.
+#[tokio::test]
+async fn azure_devops_diffs_the_head_that_it_reports() {
+    const PULL: &str = "/acme/web/_apis/git/repositories/app/pullRequests/7";
+    let diffed = Arc::new(Mutex::new(Vec::new()));
+    let seen = diffed.clone();
+    let (_server, repo) = forge(
+        "https://dev.azure.com/acme/web/_git/app",
+        move |_, target, _| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            if path == PULL {
+                let mut pull = azure_pull("active", OLD);
+                pull["mergeStatus"] = json!("queued");
+                pull["closedDate"] = Value::Null;
+                pull["labels"] = json!([]);
+                pull["lastMergeTargetCommit"] = json!({ "commitId": "ab".repeat(20) });
+                return (200, pull);
+            }
+            if path == format!("{PULL}/iterations") {
+                let iterations = json!([
+                    { "id": 1, "sourceRefCommit": { "commitId": OLD } },
+                    { "id": 2, "sourceRefCommit": { "commitId": NEW } }
+                ]);
+                return (200, json!({ "value": iterations }));
+            }
+            if path.ends_with("/diffs/commits") {
+                let head = query
+                    .split('&')
+                    .find_map(|q| q.strip_prefix("targetVersion="));
+                seen.lock().unwrap().push(head.unwrap().to_string());
+                return (200, json!({ "allChangesIncluded": true, "changes": [] }));
+            }
+            (404, json!({ "message": "no route" }))
+        },
+    )
+    .await;
+    assert_eq!(
+        repo.get_pr_diff_head_sha(7).await.unwrap().as_deref(),
+        Some(NEW)
+    );
+    repo.get_pr_diff(7).await.unwrap();
+    repo.list_pr_files(7).await.unwrap();
+    let context = repo.pr_context(7, &Default::default()).await.unwrap();
+    assert_eq!(context.pr.head_sha.as_deref(), Some(NEW));
+    let diffed = diffed.lock().unwrap();
+    assert_eq!(diffed.len(), 4);
+    assert!(diffed.iter().all(|head| head == NEW), "{diffed:?}");
+}
+
+/// The server moves `refs/pull/7/head`, which the diff is made of, after the branch.
+#[tokio::test]
+async fn gitea_reports_the_head_of_its_diff() {
+    let (_server, repo) = forge("https://codeberg.org/acme/app", |verb, target, _| {
+        match (verb, target) {
+            ("GET", "/repos/acme/app/pulls/7") => (200, github_pull(NEW)),
+            ("GET", "/repos/acme/app/pulls/8") => {
+                let mut merged = github_pull(NEW);
+                merged["number"] = json!(8);
+                merged["merged"] = json!(true);
+                (200, merged)
+            }
+            ("GET", "/repos/acme/app/pulls/9") => {
+                let mut pull = github_pull(NEW);
+                pull["number"] = json!(9);
+                (200, pull)
+            }
+            ("GET", "/repos/acme/app/git/refs/pull/7/head") => (
+                200,
+                // Everything that starts like it.
+                json!([
+                    { "ref": "refs/pull/7/headless", "object": { "sha": NEW } },
+                    { "ref": "refs/pull/7/head", "object": { "sha": OLD } }
+                ]),
+            ),
+            ("GET", "/repos/acme/app/git/refs/pull/10/head") => (
+                200,
+                json!({ "ref": "refs/pull/10/head", "object": { "sha": OLD } }),
+            ),
+            _ => (404, json!({ "message": "no route" })),
+        }
+    })
+    .await;
+    let alone = repo.get_pr_diff_head_sha(10).await.unwrap();
+    assert_eq!(alone.as_deref(), Some(OLD));
+    let shown = repo.get_pull_request(7).await.unwrap().head_sha;
+    assert_eq!(shown.as_deref(), Some(OLD));
+    assert_eq!(repo.get_pr_diff_head_sha(7).await.unwrap(), shown);
+    let context = repo.pr_context(7, &Default::default()).await.unwrap();
+    assert_eq!(context.pr.head_sha, shown);
+    // What would be merged is the branch.
+    assert_eq!(repo.get_pr_head_sha(7).await.unwrap().as_deref(), Some(NEW));
+    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+    assert!(matches!(error, Error::HeadMoved { .. }), "{error:?}");
+    // Nothing moves behind a merged one, and an unknown head is none.
+    let merged = repo.get_pull_request(8).await.unwrap();
+    assert_eq!(merged.head_sha.as_deref(), Some(NEW));
+    assert_eq!(repo.get_pull_request(9).await.unwrap().head_sha, None);
+}
+
+#[tokio::test]
+async fn tanstack_source_shows_no_diff_of_another_head() {
+    for lag in [1, 2] {
+        let mut left = lag;
+        let (_server, repo) = forge("", move |_, target, _| match target {
+            "/api/v1/repos/acme/app/pulls/7" => (
+                200,
+                json!({ "number": 7, "title": "T", "state": "open", "headSha": NEW }),
+            ),
+            "/api/v1/repos/acme/app/pulls/7/diff" => {
+                let head = if left > 0 { OLD } else { NEW };
+                left -= i32::from(left > 0);
+                (200, json!({ "headSha": head, "patch": "diff" }))
+            }
+            _ => (404, json!({ "error": "no route" })),
+        })
+        .await;
+        let diff = repo.get_pr_diff(7).await;
+        if lag == 1 {
+            assert_eq!(diff.unwrap(), "diff");
+        } else {
+            let error = diff.unwrap_err().to_string();
+            assert!(error.contains(OLD) && error.contains(NEW), "{error}");
+        }
+    }
+}
+
+// --- What is and is not a moved head -----------------------------------------------------------
+
+#[tokio::test]
+async fn forty_characters_of_a_sha256_are_completed() {
+    let head = "0123456789abcdef".repeat(4);
+    for at in [1, 2] {
+        let fake = FAKES[at];
+        let state = Arc::new(Mutex::new(State {
+            head: head.clone(),
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        let url = fake.url.unwrap();
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |r: &Request| fake.answer(r, &mut shared.lock().unwrap()))
+            .mount(&server)
+            .await;
+        let opts = ClientOptions::default()
+            .with_token("t")
+            .with_cli_credentials(false)
+            .with_base_url(server.uri());
+        let repo = open_url(url, opts).unwrap();
+        for length in [39, 40, 41, 64] {
+            let merged = repo.merge_pull_request(7, &pinned(&head[..length])).await;
+            assert!(merged.is_ok(), "{} {length}: {merged:?}", fake.forge);
+        }
+        assert_eq!(state.lock().unwrap().written.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_head_does_not_hide_the_refusal() {
+    let mut reads = 0;
+    let (_server, repo) = forge("", move |verb, _, _| {
+        if verb == "PUT" {
+            return (405, json!({ "error": "checks are missing" }));
+        }
+        reads += 1;
+        let head = if reads == 1 { OLD } else { "" };
+        (
+            200,
+            json!({ "number": 7, "title": "T", "state": "open", "headSha": head }),
+        )
+    })
+    .await;
+    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+    assert!(
+        error.to_string().contains("checks are missing"),
+        "{error:?}"
+    );
+}
+
+/// The read behind a refusal can fail or be too early; the forge's own code is enough.
+#[tokio::test]
+async fn azure_devops_refusals_are_known_by_their_code() {
+    let (_server, repo) = forge(
+        "https://dev.azure.com/acme/web/_git/app",
+        |verb, _, _| match verb {
+            "GET" => (200, azure_pull("active", OLD)),
+            _ => (
+                409,
+                json!({ "message": "TF401192: The source branch has been modified." }),
+            ),
+        },
+    )
+    .await;
+    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::HeadMoved { actual: None, .. }),
+        "{error:?}"
+    );
+}
+
+/// The merge was accepted, and failed in the background because of a push.
+#[tokio::test]
+async fn bitbucket_merges_that_fail_in_the_background_name_the_new_head() {
+    let server = MockServer::start().await;
+    let head = Mutex::new(OLD);
+    let task = format!("{}/task", server.uri());
+    Mock::given(any())
+        .respond_with(move |r: &Request| {
+            let mut head = head.lock().unwrap();
+            match r.url.path() {
+                "/task" => {
+                    *head = NEW;
+                    ResponseTemplate::new(409)
+                        .set_body_json(json!({ "error": { "message": "refs changed" } }))
+                }
+                path if path.ends_with("/merge") => ResponseTemplate::new(202)
+                    .insert_header("Location", task.as_str())
+                    .set_body_json(json!({})),
+                _ => ResponseTemplate::new(200).set_body_json(bitbucket_pull("OPEN", *head)),
+            }
+        })
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_token("t")
+        .with_cli_credentials(false)
+        .with_base_url(server.uri());
+    let repo = open_url("https://bitbucket.org/acme/app", opts).unwrap();
+    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::HeadMoved { actual: Some(a), .. } if a == NEW),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn gitcafe_merges_that_fail_in_the_background_name_the_new_head() {
+    for (pushed, reason) in [
+        (true, "merge-precondition-changed"),
+        (false, "native-conflict"),
+    ] {
+        let mut head = OLD;
+        let (_server, repo) = forge("https://git.cafe/acme/app", move |verb, target, _| {
+            if target.ends_with("/merge/m1") {
+                if pushed {
+                    head = NEW;
+                }
+                return (
+                    200,
+                    json!({ "id": "m1", "state": "failed", "reason": reason }),
+                );
+            }
+            if verb == "POST" {
+                return (202, json!({ "id": "m1", "state": "accepted" }));
+            }
+            (200, (FAKES[3].pull_body)(head))
+        })
+        .await;
+        let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+        if pushed {
+            assert!(
+                matches!(&error, Error::HeadMoved { actual: Some(a), .. } if a == NEW),
+                "{error:?}"
+            );
+        } else {
+            assert!(error.to_string().contains(reason), "{error:?}");
+        }
+    }
+}
+
+/// A push cancels the completion: the pull request stays active with another head.
+#[tokio::test]
+async fn azure_devops_completions_that_a_push_cancels_name_the_new_head() {
+    let mut head = OLD;
+    let (_server, repo) = forge(
+        "https://dev.azure.com/acme/web/_git/app",
+        move |verb, _, _| {
+            let answer = azure_pull("active", head);
+            if verb == "PATCH" {
+                head = NEW;
+            }
+            (200, answer)
+        },
+    )
+    .await;
+    let error = repo.merge_pull_request(7, &pinned(OLD)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::HeadMoved { actual: Some(a), .. } if a == NEW),
+        "{error:?}"
+    );
+}

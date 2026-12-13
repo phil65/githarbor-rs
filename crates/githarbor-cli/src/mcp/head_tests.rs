@@ -185,8 +185,8 @@ async fn every_tool_that_shows_a_pull_request_counts() {
     }
 }
 
-#[tokio::test]
-async fn the_workspace_tools_count_for_the_remote_repository() {
+/// A checkout of the branch `feat` of acme/app.
+fn workspace() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let status = std::process::Command::new("git")
@@ -208,6 +208,12 @@ async fn the_workspace_tools_count_for_the_remote_repository() {
         "-m",
         "init",
     ]);
+    dir
+}
+
+#[tokio::test]
+async fn the_workspace_tools_count_for_the_remote_repository() {
+    let dir = workspace();
     for tool in ["workspace_current_pr", "get_workspace_brief"] {
         let session = Session::start(dir.path().to_str().unwrap()).await;
         a_read_allows_exactly_what_it_showed(&session, tool).await;
@@ -373,4 +379,112 @@ async fn line_comments_are_limited_and_strict() {
         "comments": [{ "path": "a.rs", "line": 3, "startLine": 2, "body": "x" }]
     });
     assert!(serde_json::from_value::<SubmitReviewParam>(misspelled).is_err());
+}
+
+#[tokio::test]
+async fn an_explicit_check_is_never_skipped() {
+    let session = Session::start(REPO).await;
+    for event in ["comment", "request_changes"] {
+        let check = json!({ "check_head": true });
+        let error = session.review(event, check).await.unwrap_err();
+        assert!(error.0.contains("was not shown"), "{event}: {error}");
+    }
+    session.read_with("get_pull_request").await;
+    session.set(|f| f.head = NEW);
+    let check = json!({ "check_head": true });
+    let error = session.review("comment", check.clone()).await.unwrap_err();
+    assert!(error.0.contains(NEW), "{error}");
+    session.read_with("get_pull_request").await;
+    session.review("comment", check).await.unwrap();
+    assert_eq!(session.writes(), (0, 1));
+}
+
+#[tokio::test]
+async fn resources_and_prompts_count_as_shown() {
+    let prompt = |name: &str, args: Value| {
+        let Value::Object(args) = args else {
+            unreachable!("an object")
+        };
+        rmcp::model::GetPromptRequestParams::new(name.to_string()).with_arguments(args)
+    };
+    let number = || json!({ "number": "7" });
+
+    let session = Session::start(REPO).await;
+    resources::read_uri(&session.mcp, "githarbor://pr/7")
+        .await
+        .unwrap();
+    session.merge(json!({})).await.unwrap();
+    for name in ["review-pr", "address-pr-feedback"] {
+        let session = Session::start(REPO).await;
+        prompts::render_prompt(&session.mcp, prompt(name, number()))
+            .await
+            .unwrap();
+        session.review("approve", json!({})).await.unwrap();
+        session.set(|f| f.head = NEW);
+        let error = session.merge(json!({})).await.unwrap_err();
+        assert!(error.0.contains(NEW), "{name}: {error}");
+    }
+
+    let dir = workspace();
+    let path = dir.path().to_str().unwrap();
+    let session = Session::start(path).await;
+    resources::read_uri(&session.mcp, "githarbor://workspace/brief")
+        .await
+        .unwrap();
+    session.merge(json!({})).await.unwrap();
+    let session = Session::start(path).await;
+    prompts::render_prompt(&session.mcp, prompt("workspace-brief", json!({})))
+        .await
+        .unwrap();
+    session.merge(json!({})).await.unwrap();
+}
+
+/// Forgejo moves the branch first and the diff a moment later. In between, an agent that reads the
+/// pull request and its diff in any order has seen the old code only.
+#[tokio::test]
+async fn a_diff_that_lags_behind_a_push_is_not_taken_for_the_new_head() {
+    let server = MockServer::start().await;
+    // The head of the diff; the branch is at NEW.
+    let shown = Arc::new(Mutex::new(OLD));
+    let merged = Arc::new(Mutex::new(0));
+    let (diff, count) = (shown.clone(), merged.clone());
+    Mock::given(any())
+        .respond_with(move |r: &Request| {
+            let ok = |body: Value| ResponseTemplate::new(200).set_body_json(body);
+            match (r.method.as_str(), r.url.path()) {
+                ("GET", "/repos/acme/app/pulls/7") => ok(pull(NEW)),
+                ("GET", "/repos/acme/app/git/refs/pull/7/head") => ok(json!([{
+                    "ref": "refs/pull/7/head", "object": { "sha": *diff.lock().unwrap() }
+                }])),
+                ("GET", "/repos/acme/app/pulls/7.diff") => {
+                    ResponseTemplate::new(200).set_body_string("+code\n")
+                }
+                ("POST", "/repos/acme/app/pulls/7/merge") => {
+                    *count.lock().unwrap() += 1;
+                    ok(json!({}))
+                }
+                _ => ResponseTemplate::new(404),
+            }
+        })
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_cli_credentials(false);
+    let mcp = GitHarborMcp::new(Some("https://codeberg.org/acme/app".into()), opts);
+    let number = || json!({ "number": 7 });
+    for _ in 0..2 {
+        mcp.get_pr_diff(args(number())).await.unwrap();
+        mcp.get_pull_request(args(number())).await.unwrap();
+        mcp.get_pr_context(args(number())).await.unwrap();
+        let result = mcp.merge_pull_request(args(number())).await;
+        if *shown.lock().unwrap() == OLD {
+            assert!(result.unwrap_err().0.contains(NEW));
+            assert_eq!(*merged.lock().unwrap(), 0);
+        } else {
+            result.unwrap();
+        }
+        *shown.lock().unwrap() = NEW;
+    }
+    assert_eq!(*merged.lock().unwrap(), 1);
 }

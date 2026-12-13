@@ -1021,6 +1021,8 @@ pub(super) struct SrcPullFile {
 /// `GET /pulls/{n}/files` and `/diff`. The data is `null`, not empty, when it is unavailable.
 #[derive(Deserialize)]
 pub(super) struct SrcPullDetails {
+    #[serde(default, rename = "headSha")]
+    pub(super) head_sha: Option<String>,
     #[serde(default)]
     unavailable: Option<Value>,
     #[serde(default, rename = "tooLarge")]

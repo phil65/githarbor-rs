@@ -186,9 +186,14 @@ githarbor merge-pr 42 --expected-head-sha 9a41f0c3
 
 Over **MCP** the check is on by default: the server remembers the head it last showed for each pull
 request (`get_pull_request`, `get_pr_context`, `get_pr_diff`, `list_pr_files`, `workspace_current_pr`,
-`get_workspace_brief`) and merges or approves only that one. An agent that never looked at the pull
-request is refused until it reads it, passes `expected_head_sha`, or passes `check_head: false`. Comments
-and change requests are checked when they have line comments or a SHA is passed.
+`get_workspace_brief`, and the resources and prompts with a pull request) and merges or approves only that
+one. An agent that never looked at the pull request is refused until it reads it, passes
+`expected_head_sha`, or passes `check_head: false`. Comments and change requests are checked when they have
+line comments, a SHA is passed, or with `check_head: true`.
+
+`PullRequest.head_sha` is always the head that the files and the diff show. Right after a push, Gitea and
+Forgejo have a new branch but still the old diff: there it is the old head, which does not merge, until the
+forge has caught up. `get_pr_head_sha` is the tip of the branch, `get_pr_diff_head_sha` the head of the diff.
 
 Where the forge compares the head itself, a push cannot slip in. Elsewhere githarbor reads the head right
 before the write, and a push within that moment (one or two requests) goes unnoticed:
@@ -234,11 +239,12 @@ most 50 line comments.
 | Bitbucket Cloud | one by one, the vote last | yes | yes | |
 | Gitly | no line comments | | | |
 
-When a review fails after a part of it was written, the error is `Error::PartialReview` (Python
-`PartialReviewError`) with the ids of the comments that are there: send only the rest again. That includes
-a push between the comments and the vote on Azure DevOps and Bitbucket, where no vote is cast then. Drafts
-are deleted after a failure. On GitLab the approval comes before the drafts are published, so a refused
-approval leaves nothing behind.
+When a review is there only in part, the error is `Error::PartialReview` (Python `PartialReviewError`): the
+ids of the comments that were posted and of those that stay as drafts, how many it does not know about
+(after a timeout, for example), and whether the text and the verdict are there. Send only the rest again.
+That includes a push between the comments and the vote on Azure DevOps and Bitbucket, where no vote is cast
+then. Drafts are deleted after a failure. On GitLab the approval comes before the drafts are published, so a
+refused approval leaves nothing behind, and after publishing githarbor checks that no draft was left.
 
 Comments that you have pending on the same pull request are published along on Gitea, Forgejo and TanStack
 Source. With an unfinished review of yours, Cursor Origin and GitCafe refuse another one, and on GitLab

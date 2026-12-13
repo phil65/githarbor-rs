@@ -144,7 +144,7 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "body": "Body",
                     "state": "open",
                     "draft": False,
-                    "head": {"ref": "main"},
+                    "head": {"ref": "main", "sha": "a" * 40},
                     "base": {"ref": "main"},
                 },
             )
@@ -456,7 +456,8 @@ class _MockHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         data = json.loads(self.rfile.read(length) or b"{}")
-        if self.path == "/repos/phil65/githarbor/pulls/5/merge" and data.get("sha") == "b" * 40:
+        moved = data.get("sha", "a" * 40) != "a" * 40
+        if self.path == "/repos/phil65/githarbor/pulls/5/merge" and moved:
             self._send_json(409, {"message": "Head branch was modified. Review and try again."})
         elif self.path == "/repos/phil65/githarbor/pulls/5/merge":
             self._send_json(200, {"merged": True})
@@ -661,11 +662,11 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     review = await gh.submit_pr_review(5, "approve", "Ship it")
     assert review.body == "Ship it"
     await gh.merge_pull_request(5, method="squash")
-    await gh.merge_pull_request(5, expected_head_sha="a" * 40)
+    await gh.merge_pull_request(5, expected_head_sha="a" * 12)
     with pytest.raises(githarbor_rs.HeadMovedError, match="Read the pull request") as moved:
         await gh.merge_pull_request(5, expected_head_sha="b" * 40)
     assert moved.value.expected == "b" * 40
-    assert moved.value.actual is None
+    assert moved.value.actual == "a" * 40
     with pytest.raises(githarbor_rs.ValidationError):
         await gh.submit_pr_review(5, "approve", expected_head_sha="main")
 
@@ -695,7 +696,8 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
         await bb.submit_pr_review(5, "approve", comments=comments)
     assert partial.value.posted == ["101"]
     assert (partial.value.total, partial.value.verdict) == (2, False)
-    assert (partial.value.summary, partial.value.unpublished) == (False, False)
+    assert (partial.value.summary, partial.value.draft_review) == (False, None)
+    assert (partial.value.drafts, partial.value.unknown) == ([], 0)
     assert isinstance(partial.value.__cause__, githarbor_rs.AuthError)
 
     owner = githarbor_rs.open_owner(

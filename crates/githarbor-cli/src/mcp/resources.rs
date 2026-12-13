@@ -86,6 +86,9 @@ pub(crate) async fn read_uri(
             .brief(&WorkspaceBriefOpts::default())
             .await
             .map_err(map_resource_err)?;
+        if let Some(ref pr) = brief.pr {
+            mcp.seen_heads.saw_pull(ws.remote(), pr);
+        }
         return Ok(json_resource(uri, to_json_text(&brief)?));
     }
 
@@ -113,6 +116,7 @@ pub(crate) async fn read_uri(
             .pr_context(number, &PrContextOpts::default())
             .await
             .map_err(map_resource_err)?;
+        mcp.seen_heads.saw_pull(&repo, &ctx.pr);
         return Ok(json_resource(uri, to_json_text(&ctx)?));
     }
 

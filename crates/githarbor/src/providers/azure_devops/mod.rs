@@ -1237,13 +1237,12 @@ impl ForgeRepository for AzureDevOpsRepository {
         let cast = async || -> Result<Value> { self.http.put_json(&path, &ballot).await };
         if !req.comments.is_empty() {
             let (first, written) = self.post_review(number, req, head.as_deref()).await?;
-            let voted = match confirm().await {
-                Ok(_) => cast().await,
-                Err(e) => Err(e),
-            };
-            return match voted {
+            if let Err(e) = confirm().await {
+                return Err(written.fail(e));
+            }
+            return match cast().await {
                 Ok(_) => Ok(first),
-                Err(e) => Err(written.fail(e)),
+                Err(e) => Err(written.verdict_failed(e)),
             };
         }
         cast().await?;
@@ -1319,11 +1318,11 @@ impl ForgeRepository for AzureDevOpsRepository {
         let updated = explain_refusal(
             updated,
             pinned.as_deref(),
-            None,
+            Some(pulls::SOURCE_MODIFIED),
             self.get_pr_head_sha(number),
         )
         .await?;
-        self.wait_completed(updated).await
+        self.wait_completed(updated, pinned.as_deref()).await
     }
 
     async fn get_release(&self, _tag: &str) -> Result<Release> {

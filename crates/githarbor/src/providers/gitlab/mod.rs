@@ -8,7 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
+use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
     encode_segment as encode_id, graphql_errors, resolve_token,
@@ -1004,7 +1004,7 @@ impl ForgeRepository for GitLabRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             sha: Option<String>,
         }
-        let sha = sha_to_send(
+        let sha = confirm_if_expected(
             req.expected_head_sha.as_deref(),
             number,
             self.get_pr_head_sha(number),
