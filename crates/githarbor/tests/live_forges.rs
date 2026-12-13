@@ -828,6 +828,11 @@ async fn live_bitbucket_public_repo() {
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].state, PullRequestState::Merged);
     assert!(merged[0].merged_at.is_some());
+    // Full, not the 12 characters of a plain listing.
+    assert_eq!(
+        merged[0].head_sha.as_deref(),
+        Some("1974f6b3d8336cb91123467673485e553eca1fc9")
+    );
 
     let runs = repo
         .list_workflow_runs(&ListWorkflowRunsOpts {

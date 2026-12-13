@@ -2275,6 +2275,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detect_forge_does_not_probe_past_a_bitbucket_refusal() {
+        // This host would be detected as Gitea.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"version": "1.27"})),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/team/app", server.uri());
+        let forced = ClientOptions::default().with_forge(ForgeKind::Bitbucket);
+        let rest = ClientOptions::default().with_base_url(format!("{}/rest/api/1.0", server.uri()));
+        for (url, opts) in [
+            (url.as_str(), &forced),
+            ("https://bitbucket.org/team/app", &rest),
+        ] {
+            let err = crate::detect_forge(url, opts).await.unwrap_err();
+            assert!(err.to_string().contains("Data Center"), "{url}: {err}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let found = crate::detect_forge(&url, &ClientOptions::default()).await;
+        assert_eq!(found.unwrap(), ForgeKind::Gitea);
+    }
+
+    #[tokio::test]
     async fn probe_refuses_bitbucket_data_center() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))

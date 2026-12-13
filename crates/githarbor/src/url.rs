@@ -144,12 +144,16 @@ fn cursor_origin_web_base(is_default_host: bool, fallback: String) -> String {
     }
 }
 
+const BITBUCKET_DATA_CENTER: &str = "looks like a self-hosted Bitbucket Data Center / Server \
+     instance, which is not supported; only Bitbucket Cloud (bitbucket.org) is";
+
 /// Bitbucket Data Center / Server has another API (`/rest/api/1.0`) than Bitbucket Cloud.
 pub(crate) fn bitbucket_data_center_error(host: &str) -> Error {
-    Error::InvalidUrl(format!(
-        "'{host}' looks like a self-hosted Bitbucket Data Center / Server instance, which is not \
-         supported; only Bitbucket Cloud (bitbucket.org) is"
-    ))
+    Error::InvalidUrl(format!("'{host}' {BITBUCKET_DATA_CENTER}"))
+}
+
+pub(crate) fn is_bitbucket_data_center_error(err: &Error) -> bool {
+    matches!(err, Error::InvalidUrl(msg) if msg.ends_with(BITBUCKET_DATA_CENTER))
 }
 
 fn ensure_bitbucket_cloud(forge: ForgeKind, host: &str, opts: &ClientOptions) -> Result<()> {

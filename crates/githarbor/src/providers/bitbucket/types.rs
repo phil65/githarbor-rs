@@ -11,6 +11,10 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.trim().is_empty())
 }
 
+pub(super) fn is_full_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Paginated collection. Only `values` and `next` are guaranteed by the API. `values` is required
 /// here too: listing the path of a JSON file returns its content, which must not read as empty.
 #[derive(Deserialize)]
@@ -502,7 +506,8 @@ pub(super) struct BbRepoRef {
 #[derive(Deserialize)]
 pub(super) struct BbEndpoint {
     pub(super) branch: Option<BbRefName>,
-    /// `null` for a deleted source repository; otherwise a 12-character hash.
+    /// `null` for a deleted source repository. The hash has 12 characters unless `fields` asks for
+    /// the other commit fields.
     pub(super) commit: Option<BbCommitRef>,
     /// `null` for a deleted (or inaccessible) fork.
     pub(super) repository: Option<BbRepoRef>,
@@ -570,7 +575,8 @@ impl BbPullRequest {
         let from_fork = !self.same_repository();
         let closed_at = self.closed_on.filter(|_| state != PullRequestState::Open);
         let merged = state == PullRequestState::Merged;
-        let head_sha = self.head_hash();
+        // `head_sha` is compared with full hashes: an abbreviated one would never match.
+        let head_sha = self.head_hash().filter(|h| is_full_sha(h));
         let branch = |e: Option<BbRefName>| e.and_then(|b| b.name).unwrap_or_default();
         PullRequest {
             number: self.id,

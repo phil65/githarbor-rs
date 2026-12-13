@@ -175,10 +175,6 @@ fn filter_literal(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn is_full_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Bitbucket answers `555` when generating a diff or a deep tree listing takes too long.
 fn is_server_timeout(err: &Error) -> bool {
     matches!(err, Error::Decode { context, .. } if context.starts_with("HTTP 555"))
@@ -407,6 +403,17 @@ impl BitbucketRepository {
         self.http.get_json(&path, &[]).await
     }
 
+    /// Commit hash a branch or tag points to. A tag can also name an object that is not a commit.
+    async fn ref_commit(&self, kind: &str, name: &str) -> Result<String> {
+        let sha = self.raw_ref(kind, name).await?.sha();
+        if sha.is_empty() {
+            return Err(Error::Validation(format!(
+                "'{name}' does not point to a commit"
+            )));
+        }
+        Ok(sha)
+    }
+
     /// Resolve a branch, tag, or (abbreviated) commit hash to the full commit hash.
     async fn resolve_commit(&self, git_ref: &str) -> Result<String> {
         let git_ref = git_ref.trim();
@@ -414,10 +421,10 @@ impl BitbucketRepository {
             return Ok(git_ref.to_ascii_lowercase());
         }
         if let Some(branch) = git_ref.strip_prefix("refs/heads/") {
-            return Ok(self.raw_ref("branches", branch).await?.sha());
+            return self.ref_commit("branches", branch).await;
         }
         if let Some(tag) = git_ref.strip_prefix("refs/tags/") {
-            return Ok(self.raw_ref("tags", tag).await?.sha());
+            return self.ref_commit("tags", tag).await;
         }
         // `/commit/{x}` takes any revision, but a ref name with a slash does not route there, not
         // even percent-encoded.
@@ -426,12 +433,12 @@ impl BitbucketRepository {
             let raw: BbCommitRef = self.http.get_json(&path, &[]).await?;
             return raw
                 .hash
+                .filter(|h| !h.is_empty())
                 .ok_or_else(|| Error::NotFound(format!("commit '{git_ref}'")));
         }
-        match self.raw_ref("branches", git_ref).await {
-            Ok(branch) => Ok(branch.sha()),
-            Err(Error::NotFound(_)) => Ok(self.raw_ref("tags", git_ref).await?.sha()),
-            Err(e) => Err(e),
+        match self.ref_commit("branches", git_ref).await {
+            Err(Error::NotFound(_)) => self.ref_commit("tags", git_ref).await,
+            found => found,
         }
     }
 
@@ -462,12 +469,13 @@ impl BitbucketRepository {
         self.http
             .get_json(
                 &self.pr_path(number, ""),
-                &[("fields", "+closed_on".to_string())],
+                &[("fields", "+closed_on,+source.commit.*".to_string())],
             )
             .await
     }
 
-    /// Detail model: full head hash (pull requests only carry 12 characters) and conflict state.
+    /// Detail model: conflict state, and the full head hash also for responses to writes, which
+    /// abbreviate it.
     async fn pull_detail(&self, raw: BbPullRequest) -> PullRequest {
         let open = raw.state() == PullRequestState::Open;
         let number = raw.id;
@@ -476,8 +484,8 @@ impl BitbucketRepository {
         let head = async {
             match short {
                 // Also resolves commits of a fork through the destination repository.
-                Some(ref hash) => self.resolve_commit(hash).await.ok(),
-                None => None,
+                Some(ref hash) if !is_full_sha(hash) => self.resolve_commit(hash).await.ok(),
+                _ => None,
             }
         };
         let conflicts = async {
@@ -928,7 +936,9 @@ impl ForgeRepository for BitbucketRepository {
     ) -> Result<Vec<FileEntry>> {
         let mut rev = self.path_rev(git_ref).await?;
         let depth = if recursive { TREE_DEPTH } else { 1 };
-        let mut pending = vec![(path.trim_matches('/').to_string(), depth)];
+        // Without empty segments, as the API reports paths: depths are counted in segments.
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut pending = vec![(segments.join("/"), depth)];
         let mut out = Vec::new();
         while let Some((dir, depth)) = pending.pop() {
             let mut encoded = encode_file_path(&dir);
@@ -962,7 +972,7 @@ impl ForgeRepository for BitbucketRepository {
                     rev = hash;
                 }
                 // Directories at the depth limit are listed but not expanded.
-                if recursive && entry.is_dir() && entry.path.split('/').count() - base >= depth {
+                if recursive && entry.is_dir() && entry.path.split('/').count() >= base + depth {
                     pending.push((entry.path.clone(), depth));
                 }
                 out.push(entry.into_model());
@@ -1138,8 +1148,6 @@ impl ForgeRepository for BitbucketRepository {
         Ok(self.pull_detail(raw).await)
     }
 
-    /// `head_sha` of listed pull requests is abbreviated to 12 characters; `get_pull_request`
-    /// returns the full hash.
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>> {
         // "Closed" includes merged pull requests, as on GitHub and Gitea.
         let state = match opts.state {
@@ -1160,7 +1168,11 @@ impl ForgeRepository for BitbucketRepository {
         let query = [
             ("q", filter),
             ("sort", "-created_on".to_string()),
-            ("fields", "+values.closed_on".to_string()),
+            // Asking for the commit fields also turns the 12-character hash into the full one.
+            (
+                "fields",
+                "+values.closed_on,+values.source.commit.*".to_string(),
+            ),
             pagelen(opts.limit, PR_PAGE),
         ];
         let raw: Vec<BbPullRequest> = paginate(
@@ -1197,15 +1209,27 @@ impl ForgeRepository for BitbucketRepository {
         number: u64,
         req: &UpdatePullRequest,
     ) -> Result<PullRequest> {
+        let edits_text = req.title.is_some() || req.body.is_some() || req.base_branch.is_some();
+        let needs_title = edits_text && req.title.is_none();
+        let current = if needs_title || req.state == Some(IssueState::Open) {
+            Some(self.raw_pull(number).await?)
+        } else {
+            None
+        };
         // Checked first, so that an impossible reopen changes nothing.
-        if req.state == Some(IssueState::Open) {
-            let current = self.raw_pull(number).await?;
-            if current.state() != PullRequestState::Open {
-                return Err(not_supported("reopening a declined or merged pull request"));
-            }
+        if req.state == Some(IssueState::Open)
+            && current
+                .as_ref()
+                .is_some_and(|c| c.state() != PullRequestState::Open)
+        {
+            return Err(not_supported("reopening a declined or merged pull request"));
         }
-        // Only the fields to change: the others keep their current value.
+        // Fields left out keep their value. The exception may be `title`: the API document does not
+        // say whether it is required, so the current one goes along, which is right either way.
         let mut body = json!({});
+        if needs_title && let Some(title) = current.and_then(|c| c.title) {
+            body["title"] = json!(title);
+        }
         if let Some(ref title) = req.title {
             body["title"] = json!(title);
         }
@@ -1216,7 +1240,7 @@ impl ForgeRepository for BitbucketRepository {
             body["destination"] = json!({ "branch": { "name": base } });
         }
         let mut latest: Option<BbPullRequest> = None;
-        if body.as_object().is_some_and(|b| !b.is_empty()) {
+        if edits_text {
             latest = Some(self.http.put_json(&self.pr_path(number, ""), &body).await?);
         }
         if req.state == Some(IssueState::Closed) {
@@ -1832,6 +1856,16 @@ fn repo_slug(name: &str) -> String {
     mapped.trim_matches('-').to_string()
 }
 
+/// Refuse what would address the workspace (`.`, `..`) or something below a repository.
+fn check_slug(slug: &str, name: &str) -> Result<()> {
+    if matches!(slug, "" | "." | "..") || slug.contains('/') {
+        return Err(Error::Validation(format!(
+            "invalid repository name: '{name}'"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ForgeOwner for BitbucketOwner {
     fn forge(&self) -> ForgeKind {
@@ -1873,12 +1907,7 @@ impl ForgeOwner for BitbucketOwner {
     /// The repository goes into the oldest project of the workspace (Bitbucket's default).
     async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepoInfo> {
         let slug = repo_slug(&req.name);
-        if slug.is_empty() {
-            return Err(Error::Validation(format!(
-                "invalid repository name: '{}'",
-                req.name
-            )));
-        }
+        check_slug(&slug, &req.name)?;
         let raw: BbRepo = self
             .http
             .post_json(
@@ -1896,12 +1925,7 @@ impl ForgeOwner for BitbucketOwner {
 
     async fn delete_repository(&self, name: &str) -> Result<()> {
         let slug = name.trim();
-        // `.` and `..` would address the workspace instead of a repository.
-        if matches!(slug, "" | "." | "..") || slug.contains('/') {
-            return Err(Error::Validation(format!(
-                "invalid repository name: '{name}'"
-            )));
-        }
+        check_slug(slug, name)?;
         self.http
             .delete(&self.repos_path(&format!("/{}", encode_segment(slug))))
             .await

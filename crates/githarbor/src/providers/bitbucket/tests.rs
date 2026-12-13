@@ -518,6 +518,36 @@ async fn refs_with_a_slash_are_resolved_before_use_in_paths() {
 }
 
 #[tokio::test]
+async fn refs_to_other_objects_are_not_commits() {
+    let server = MockServer::start().await;
+    for tag in ["1.0", "blobs%2Fkey"] {
+        get(
+            &server,
+            &format!("{R}/refs/tags/{tag}"),
+            json!({ "name": tag, "type": "tag", "target": null }),
+        )
+        .await;
+    }
+    let repo = repo(&server);
+    let results = [
+        repo.get_commit_status("refs/tags/1.0").await.map(|_| ()),
+        repo.get_file("README.md", Some("blobs/key"))
+            .await
+            .map(|_| ()),
+        repo.create_branch("topic", "refs/tags/1.0")
+            .await
+            .map(|_| ()),
+    ];
+    for result in results {
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("does not point to a commit"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn directories_are_not_files() {
     let server = MockServer::start().await;
     get(
@@ -637,6 +667,41 @@ async fn tree_listing_reduces_the_depth_after_a_server_timeout() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn tree_paths_are_normalized_before_counting_depths() {
+    let server = MockServer::start().await;
+    let at = format!("{R}/src/HEAD/src/lib/");
+    for depth in ["10", "5", "2"] {
+        Mock::given(method("GET"))
+            .and(path(&at))
+            .and(query_param("max_depth", depth))
+            .respond_with(ResponseTemplate::new(555).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+    }
+    get(
+        &server,
+        &at,
+        page(json!([entry(
+            "src/lib/sub",
+            "commit_directory",
+            Value::Null
+        )])),
+    )
+    .await;
+    get(
+        &server,
+        &format!("{R}/src/{SHA_A}/src/lib/sub/"),
+        page(json!([entry("src/lib/sub/x.rs", "commit_file", json!([]))])),
+    )
+    .await;
+    for dir in ["src/lib", "src//lib", "//src///lib/"] {
+        let all = repo(&server).list_tree(dir, None, true).await.unwrap();
+        let paths: Vec<_> = all.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["src/lib/sub", "src/lib/sub/x.rs"], "{dir}");
+    }
 }
 
 #[tokio::test]
@@ -913,7 +978,7 @@ async fn pull_request_detail_expands_the_head_and_checks_conflicts() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!("{R}/pullrequests/88")))
-        .and(query_param("fields", "+closed_on"))
+        .and(query_param("fields", "+closed_on,+source.commit.*"))
         .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(88, "OPEN")))
         .mount(&server)
         .await;
@@ -957,6 +1022,7 @@ async fn pull_requests_with_missing_parts_decode() {
     let mut fork = pr_json(16, "OPEN");
     fork["source"]["repository"] = repo_ref_json("someone/demo", "{9999}");
     fork["draft"] = json!(true);
+    fork["source"]["commit"]["hash"] = json!(SHA_B);
     fork["author"] = json!({ "display_name": "dc-core-bot", "type": "app_user" });
     let mut merged = pr_json(17, "MERGED");
     merged["closed_on"] = json!("2026-02-26T08:28:25.244488+00:00");
@@ -970,7 +1036,10 @@ async fn pull_requests_with_missing_parts_decode() {
         ))
         .and(query_param("pagelen", "50"))
         .and(query_param("sort", "-created_on"))
-        .and(query_param("fields", "+values.closed_on"))
+        .and(query_param(
+            "fields",
+            "+values.closed_on,+values.source.commit.*",
+        ))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(page(json!([gone, fork, merged, superseded]))),
         )
@@ -995,10 +1064,12 @@ async fn pull_requests_with_missing_parts_decode() {
     assert_eq!(prs[1].from_fork, Some(true));
     assert_eq!(prs[1].head_repo.as_deref(), Some("someone/demo"));
     assert_eq!(prs[1].author.as_ref().unwrap().username, "dc-core-bot");
-    assert_eq!(prs[1].head_sha.as_deref(), Some("bbbbbbbbbbbb"));
+    assert_eq!(prs[1].head_sha.as_deref(), Some(SHA_B));
 
     assert_eq!(prs[2].state, PullRequestState::Merged);
     assert!(prs[2].merged_at.is_some());
+    // An abbreviated hash equals no commit, so it is not passed on.
+    assert_eq!(prs[2].head_sha, None);
     assert_eq!(prs[2].merged_by.as_ref().unwrap().username, "maslovalex");
     assert_eq!(prs[3].state, PullRequestState::Closed);
 }
@@ -1123,6 +1194,39 @@ async fn updates_declines_and_refuses_to_reopen() {
         .unwrap_err();
     assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
     assert_eq!(requests(&server, "PUT", &at).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_update_without_a_title_sends_the_current_one() {
+    let server = MockServer::start().await;
+    let at = format!("{R}/pullrequests/5");
+    get(&server, &at, pr_json(5, "OPEN")).await;
+    for body in [
+        json!({ "title": "Issue 1110", "description": "Updated" }),
+        json!({ "title": "Issue 1110", "destination": { "branch": { "name": "dev" } } }),
+    ] {
+        Mock::given(method("PUT"))
+            .and(path(&at))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(5, "OPEN")))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let repo = repo(&server);
+    for req in [
+        UpdatePullRequest {
+            body: Some("Updated".into()),
+            state: Some(IssueState::Open),
+            ..Default::default()
+        },
+        UpdatePullRequest {
+            base_branch: Some("dev".into()),
+            ..Default::default()
+        },
+    ] {
+        repo.update_pull_request(5, &req).await.unwrap();
+    }
 }
 
 fn comment_json(id: u64, parent: Option<u64>, body: &str, at: &str) -> Value {
@@ -2147,6 +2251,21 @@ async fn workspaces_list_create_and_delete_repositories() {
         })
         .await
         .unwrap();
+    for name in ["", ".", "..", " -..- ", "///"] {
+        let err = owner
+            .create_repository(&CreateRepoRequest {
+                name: name.into(),
+                description: String::new(),
+                private: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{name}: {err:?}");
+    }
+    let opened = owner.open_repository("demo").unwrap();
+    assert_eq!((opened.owner(), opened.name()), ("acme", "demo"));
+    assert_eq!(opened.forge(), ForgeKind::Bitbucket);
+
     owner.delete_repository("demo").await.unwrap();
     for name in ["", "..", "a/b"] {
         assert!(matches!(

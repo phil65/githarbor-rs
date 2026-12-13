@@ -278,8 +278,7 @@ allows 60 requests per hour.
   and works as a filter and in `dispatch_workflow`. Step logs need a token.
 - **Pull requests**: `head_branch` also takes `workspace:branch` or `workspace/repo:branch`. "Closed"
   means declined, superseded or merged; a declined pull request cannot be reopened. A merge that goes
-  to a merge queue is reported as an error saying so, because it is not merged yet. Lists carry
-  12-character head hashes, `get_pull_request` the full one.
+  to a merge queue is reported as an error saying so, because it is not merged yet.
 - **User names** are nicknames: not unique, and not usable in URLs.
 - **`NotSupported`**: issues, labels and milestones (Bitbucket removed its issue tracker in August
   2026), reactions, releases, contributors, language breakdown, and pipeline definitions, reruns and

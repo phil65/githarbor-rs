@@ -58,8 +58,11 @@ pub fn open(target: &str, opts: ClientOptions) -> Result<Repository> {
 /// Detect the forge kind of a URL, falling back to an async version-endpoint probe for unknown
 /// self-hosted hosts.
 pub async fn detect_forge(raw_url: &str, opts: &ClientOptions) -> Result<ForgeKind> {
-    if let Ok(repo_ref) = parse_repo_url(raw_url, opts) {
-        return Ok(repo_ref.forge);
+    match parse_repo_url(raw_url, opts) {
+        Ok(repo_ref) => return Ok(repo_ref.forge),
+        // The host is known to be unsupported: probing it cannot give a better answer.
+        Err(err) if url::is_bitbucket_data_center_error(&err) => return Err(err),
+        Err(_) => {}
     }
     let (scheme, hwp) = url::extract_origin(raw_url)?;
     let origin = opts

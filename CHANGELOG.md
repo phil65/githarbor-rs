@@ -70,7 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `BITBUCKET_EMAIL` as Basic auth); an explicit token may be `email:token`.
   - `bitbucket.org` and its SSH hosts are detected; self-hosted Bitbucket Data Center / Server is
     refused with a clear error, also by `open_auto()`.
-- Shared HTTP layer: `AuthScheme::Basic`, `HttpClient::post_json_raw` / `post_bytes_empty`, public
+- Shared HTTP layer: `HttpClient::post_json_raw` / `post_bytes_empty`, public
   `HttpClient::resolve_next_link`, and messages from nested `{"error": {"message": ...}}` bodies.
 
 ### Fixed
