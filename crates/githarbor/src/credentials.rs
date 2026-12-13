@@ -701,7 +701,10 @@ mod tests {
         assert_eq!(parse("source.tanstack.com").as_deref(), Some("tsp_active"));
         assert_eq!(parse("Source.TanStack.com").as_deref(), Some("tsp_active"));
         assert_eq!(parse("tanstack.com"), None);
+        // A login is for one port.
+        assert_eq!(parse("localhost:5173").as_deref(), Some("tsp_dev"));
         assert_eq!(parse("localhost"), None);
+        assert_eq!(parse("source.tanstack.com:8443"), None);
         assert_eq!(parse(""), None);
         for damaged in ["", "[]", r#"{"source.tanstack.com": {"token": ""}}"#] {
             assert_eq!(

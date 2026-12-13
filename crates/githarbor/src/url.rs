@@ -506,6 +506,10 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
         ForgeKind::CursorOrigin => cursor_origin_segments(&host, &segments)?[0].to_string(),
         ForgeKind::TanStackSource => without_owner_mark(segments[0]),
     };
+    // `@` alone names nobody.
+    if name.is_empty() {
+        return Err(Error::InvalidUrl(format!("empty owner name in '{raw}'")));
+    }
 
     let mut web_base_url = format!("{scheme}://{hwp}");
     if forge == ForgeKind::CursorOrigin {
@@ -924,6 +928,11 @@ mod tests {
             let owner = parse_owner_url(url, &opts).unwrap();
             assert_eq!(owner.forge, ForgeKind::TanStackSource);
             assert_eq!(owner.name, "TanStack");
+        }
+        for path in ["@", "%40", "@/router"] {
+            let url = format!("https://source.tanstack.com/{path}");
+            let owner = parse_owner_url(&url, &opts);
+            assert!(matches!(owner, Err(Error::InvalidUrl(_))), "{url}");
         }
 
         // The mark belongs to this forge only.

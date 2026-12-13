@@ -314,6 +314,12 @@ async fn repo_info_and_owner() {
     assert_eq!(owner.username, "TanStack");
     assert_eq!(owner.location, None);
     assert_eq!(owner.blog.as_deref(), Some("https://tanstack.com"));
+
+    let opened = open_owner(&format!("{}/@TanStack", server.uri()), opts())
+        .unwrap()
+        .open_repository("ai")
+        .unwrap();
+    assert_eq!(opened.get_info().await.unwrap().full_name, "TanStack/ai");
 }
 
 #[tokio::test]
@@ -477,6 +483,32 @@ fn branch_rule_globs() {
     assert!(!rule_matches("*", "feat/x"));
     assert!(rule_matches("**", "feat/x"));
     assert!(rule_matches("v?", "v1"));
+    assert!(!rule_matches("v?", "v/"));
+    assert!(rule_matches("release/**/fix", "release/fix"));
+    assert!(rule_matches("release/**/fix", "release/v1/x/fix"));
+    assert!(!rule_matches("release/**/fix", "release/prefix"));
+    // Not a whole segment: any characters.
+    assert!(rule_matches("a**b", "a/x/b"));
+    assert!(rule_matches("a**/b", "ax/y/b"));
+    assert!(!rule_matches("a**/b", "ab"));
+    // The forge refuses these.
+    assert!(!rule_matches("", ""));
+    assert!(!rule_matches("a***", "ab"));
+    assert!(!rule_matches(&"a".repeat(257), &"a".repeat(257)));
+}
+
+/// Trying each length of each wildcard would not end within years.
+#[test]
+fn branch_rules_with_many_wildcards_are_matched_in_linear_time() {
+    let name = "a/".repeat(100);
+    assert!(!rule_matches(&format!("{}x", "**/".repeat(80)), &name));
+    assert!(rule_matches(
+        &format!("{}x", "**/".repeat(80)),
+        &format!("{name}x")
+    ));
+    let name = "a".repeat(200);
+    assert!(!rule_matches(&format!("{}b", "*a".repeat(100)), &name));
+    assert!(rule_matches(&"*a".repeat(100), &name));
 }
 
 #[tokio::test]
@@ -614,6 +646,15 @@ async fn create_branch_pushes_an_empty_pack() {
         json!([commit(SHA, 1797117140, &[])]),
     )
     .await;
+    let branch = repo(&server).create_branch("feat/x", SHA).await.unwrap();
+    assert_eq!((branch.name.as_str(), branch.sha.as_str()), ("feat/x", SHA));
+}
+
+#[tokio::test]
+async fn a_pushed_branch_that_cannot_be_read_back_is_not_an_error() {
+    let server = MockServer::start().await;
+    let git_ref = "refs/heads/feat/x";
+    mount_push(&server, git_ref, json!({ "ref": git_ref, "ok": true })).await;
     let branch = repo(&server).create_branch("feat/x", SHA).await.unwrap();
     assert_eq!((branch.name.as_str(), branch.sha.as_str()), ("feat/x", SHA));
 }
@@ -855,6 +896,56 @@ async fn searches_commits_and_code_in_githubs_shape() {
     assert_eq!(some.len(), 3);
 }
 
+/// The forge may give shorter pages than asked for, and may leave the total out.
+#[tokio::test]
+async fn a_code_search_goes_on_until_all_is_read() {
+    let hit = |n: usize| {
+        json!({
+            "path": format!("f{n}"),
+            "text_matches": [{ "fragment": "x", "line": 1 }]
+        })
+    };
+    for total in [json!({ "total_count": 80 }), json!({})] {
+        let server = MockServer::start().await;
+        for (page, range) in [("1", 0..50), ("2", 50..80), ("3", 80..80)] {
+            let mut body = total.clone();
+            body["items"] = range.map(hit).collect();
+            Mock::given(method("GET"))
+                .and(path("/api/v1/search/code"))
+                .and(query_param("page", page))
+                .respond_with(ok(body))
+                .mount(&server)
+                .await;
+        }
+        let hits = repo(&server)
+            .search_code("x", &SearchCodeOpts::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 80, "{total}");
+    }
+}
+
+#[tokio::test]
+async fn a_code_search_quotes_a_path_with_spaces() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/search/code"))
+        .and(query_param(
+            "q",
+            r#"repo:TanStack/ai path:"my docs/a b" useState("#,
+        ))
+        .respond_with(ok(json!({ "total_count": 0, "items": [] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let opts = SearchCodeOpts {
+        path: Some("my docs/a b".into()),
+        ..Default::default()
+    };
+    let hits = repo(&server).search_code("useState(", &opts).await.unwrap();
+    assert!(hits.is_empty());
+}
+
 // ---- files ----
 
 #[tokio::test]
@@ -878,6 +969,13 @@ async fn reads_text_and_binary_files() {
         file(4, true, Value::Null),
     )
     .await;
+    // The bytes f0 90 80 are one U+FFFD, which is as long as they were.
+    get(
+        &server,
+        &format!("{REPO}/contents/cut.txt"),
+        file(4, false, json!("\u{fffd}a")),
+    )
+    .await;
     // Latin-1 text: the forge decoded the byte 0xe9 to U+FFFD.
     get(
         &server,
@@ -885,7 +983,11 @@ async fn reads_text_and_binary_files() {
         file(4, false, json!("caf\u{fffd}")),
     )
     .await;
-    for (name, bytes) in [("logo.png", b"\x89PNG"), ("latin1.txt", b"caf\xe9")] {
+    for (name, bytes) in [
+        ("logo.png", b"\x89PNG"),
+        ("latin1.txt", b"caf\xe9"),
+        ("cut.txt", b"\xf0\x90\x80a"),
+    ] {
         Mock::given(method("GET"))
             .and(path(format!("/@TanStack/ai/raw/{SHA}/{name}")))
             .and(header("authorization", "Bearer tsp_secret"))
@@ -915,6 +1017,10 @@ async fn reads_text_and_binary_files() {
     assert_eq!(
         repo.get_file("/latin1.txt", None).await.unwrap().bytes,
         b"caf\xe9"
+    );
+    assert_eq!(
+        repo.get_file("cut.txt", None).await.unwrap().bytes,
+        b"\xf0\x90\x80a"
     );
     assert!(matches!(
         repo.get_file("docs", None).await,
@@ -1304,11 +1410,202 @@ async fn creates_and_updates_issues() {
     );
 }
 
+/// Every write succeeds and nothing can be read: each call still says what it did.
 #[tokio::test]
-async fn a_half_created_issue_is_named_in_the_error() {
+async fn a_write_that_succeeded_is_never_an_error() {
+    let server = MockServer::start().await;
+    // Some answers are JSON of another shape, some are none at all.
+    for (verb, route, answer) in [
+        ("POST", "/issues", r#"{"number":41}"#),
+        ("POST", "/issues/7/comments", r#"{"id":99}"#),
+        ("POST", "/pulls", r#"{"number":42,"visibility":"public"}"#),
+        ("POST", "/pulls/7/comments", r#"{"id":98}"#),
+        ("POST", "/pulls/7/reviews", r#"{"id":97}"#),
+        ("POST", "/labels", ""),
+        ("POST", "/releases", "<html>"),
+        ("PUT", "/releases/tags/v1/files/a.bin", "[]"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(format!("{REPO}{route}")))
+            .respond_with(ResponseTemplate::new(201).set_body_string(answer))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let repo = repo(&server);
+
+    let issue = repo
+        .create_issue(&CreateIssue::new("T", "B"))
+        .await
+        .unwrap();
+    assert_eq!((issue.number, issue.title.as_str()), (41, "T"));
+    assert_eq!((issue.state, issue.body.as_str()), (IssueState::Open, "B"));
+    // The answer did not say.
+    assert_eq!(issue.visibility, None);
+
+    let comment = repo.add_issue_comment(7, "hi").await.unwrap();
+    assert_eq!((comment.id.as_str(), comment.body.as_str()), ("99", "hi"));
+    assert_eq!(comment.author.username, "");
+    let reply = repo.reply_pr_review_thread(7, "13", "yes").await.unwrap();
+    assert_eq!(
+        (reply.id.as_str(), reply.reply_to.as_deref()),
+        ("98", Some("13"))
+    );
+    let review = SubmitReview {
+        event: ReviewEvent::Approve,
+        body: "good".into(),
+    };
+    assert_eq!(repo.submit_pr_review(7, &review).await.unwrap().id, "97");
+
+    let pull = repo
+        .create_pull_request(&CreatePullRequest {
+            title: "T".into(),
+            body: "B".into(),
+            head_branch: "feat/x".into(),
+            base_branch: "main".into(),
+            draft: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!((pull.number, pull.title.as_str()), (42, "T"));
+    assert_eq!(pull.source_branch, "feat/x");
+    assert_eq!(pull.target_branch, "main");
+    assert!(pull.draft && pull.state == PullRequestState::Open);
+    assert_eq!(pull.visibility, Some(Visibility::Public));
+
+    let label = CreateLabel {
+        name: "bug".into(),
+        color: "ff0000".into(),
+        description: None,
+    };
+    assert_eq!(repo.create_label(&label).await.unwrap().name, "bug");
+    let release = CreateRelease {
+        tag_name: "v1".into(),
+        name: None,
+        body: String::new(),
+        draft: false,
+        prerelease: false,
+        target_commitish: None,
+    };
+    assert_eq!(repo.create_release(&release).await.unwrap().tag_name, "v1");
+    let file = UploadReleaseAsset {
+        tag_name: "v1".into(),
+        name: "a.bin".into(),
+        label: None,
+        content_type: None,
+        bytes: b"hello".to_vec(),
+    };
+    let file = repo.upload_release_asset(&file).await.unwrap();
+    assert_eq!((file.name.as_str(), file.size), ("a.bin", 5));
+}
+
+/// What is needed for the answer is read before the write, once.
+#[tokio::test]
+async fn an_update_that_cannot_be_read_back_is_not_an_error() {
+    let server = MockServer::start().await;
+    for (route, body) in [
+        (
+            "/issues/7",
+            issue_detail(7, json!([entry(10, json!("old"), json!({}))]), Value::Null),
+        ),
+        ("/pulls/3", pull(3, json!({}))),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("{REPO}{route}")))
+            .respond_with(ok(body))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let repo = repo(&server);
+    let issue = repo
+        .update_issue(
+            7,
+            &UpdateIssue {
+                title: Some("New".into()),
+                state: Some(IssueState::Open),
+                labels: Some(vec!["bug".into()]),
+                assignees: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (issue.title.as_str(), issue.state),
+        ("New", IssueState::Open)
+    );
+    assert_eq!(issue.closed_at, None);
+    assert_eq!(issue.labels[0].name, "bug");
+    assert!(issue.assignees.is_empty());
+
+    let change = UpdatePullRequest {
+        title: Some("New".into()),
+        state: Some(IssueState::Closed),
+        ..Default::default()
+    };
+    let pull = repo.update_pull_request(3, &change).await.unwrap();
+    assert_eq!(pull.title, "New");
+    assert_eq!(pull.state, PullRequestState::Closed);
+    assert!(pull.closed_at.is_some());
+
+    // Nothing was written when the first read fails.
+    assert!(repo.update_pull_request(3, &change).await.is_err());
+    let route = format!("{REPO}/pulls/3");
+    assert_eq!(bodies(&server, "PATCH", &route).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_edited_comment_is_read_before_the_edit() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ok(issue_detail(
+            7,
+            json!([entry(10, json!("old"), json!({}))]),
+            Value::Null,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let repo = repo(&server);
+    let edited = repo.update_issue_comment(7, "10", "new").await.unwrap();
+    assert_eq!((edited.id.as_str(), edited.body.as_str()), ("10", "new"));
+    assert!(edited.updated_at.is_some());
+    assert!(repo.update_issue_comment(7, "10", "new").await.is_err());
+}
+
+#[tokio::test]
+async fn a_comment_whose_text_is_held_has_the_text_that_was_sent() {
+    let server = MockServer::start().await;
+    mount_timeline(&server, 7).await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 14 })))
+        .mount(&server)
+        .await;
+    let comment = repo(&server).add_issue_comment(7, "hi").await.unwrap();
+    assert_eq!((comment.id.as_str(), comment.body.as_str()), ("14", "hi"));
+}
+
+/// An error would hide that the issue exists, and a second try would open another one.
+#[tokio::test]
+async fn an_issue_whose_labels_are_refused_is_returned() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "number": 41 })))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
@@ -1317,8 +1614,28 @@ async fn a_half_created_issue_is_named_in_the_error() {
         .await;
     let mut req = CreateIssue::new("T", "B");
     req.labels = vec!["bug".into()];
-    let err = repo(&server).create_issue(&req).await;
-    assert!(matches!(err, Err(Error::Validation(m)) if m.contains("#41")));
+    let issue = repo(&server).create_issue(&req).await.unwrap();
+    assert_eq!(issue.number, 41);
+    assert!(issue.labels.is_empty());
+}
+
+/// A refusal is an error status; `merged: false` is the only other one.
+#[tokio::test]
+async fn only_an_explicit_no_fails_a_merge() {
+    let server = MockServer::start().await;
+    for (n, answer) in [(1, ""), (2, r#"{"sha":"x"}"#), (3, r#"{"merged":false}"#)] {
+        get(&server, &format!("{REPO}/pulls/{n}"), pull(n, json!({}))).await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{REPO}/pulls/{n}/merge")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer))
+            .mount(&server)
+            .await;
+    }
+    let repo = repo(&server);
+    let opts = MergePullRequest::default();
+    repo.merge_pull_request(1, &opts).await.unwrap();
+    repo.merge_pull_request(2, &opts).await.unwrap();
+    assert!(repo.merge_pull_request(3, &opts).await.is_err());
 }
 
 #[tokio::test]
@@ -1744,6 +2061,15 @@ fn splits_a_patch_by_file() {
         "@@ -11,2 +11,2 @@\n-old\n+diff --git is only text here\n ctx\n"
     );
     assert_eq!(parts[2].1, "@@ -1 +0,0 @@\n--- a/not-a-header\n");
+
+    // Unlike `git diff`, the forge does not quote or escape a path (seen live).
+    let parts = split_patch(
+        "diff --git a/Les 1/caf\u{e9}.py b/Les 1/caf\u{e9}.py\n--- a/Les 1/caf\u{e9}.py\n+++ b/Les 1/caf\u{e9}.py\n@@ -1 +1 @@\n-a\n+b\n",
+    );
+    assert_eq!(
+        parts,
+        [("Les 1/caf\u{e9}.py".into(), "@@ -1 +1 @@\n-a\n+b\n".into())]
+    );
 }
 
 #[tokio::test]

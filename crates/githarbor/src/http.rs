@@ -129,9 +129,7 @@ pub fn resolve_token(
 
     if opts.cli_credentials {
         let effective_host = match opts.base_url {
-            Some(ref base) => url::Url::parse(base)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string)),
+            Some(ref base) => cli_host(forge, base),
             None => Some(host.to_string()),
         };
         if let Some(target_host) = effective_host
@@ -144,12 +142,28 @@ pub fn resolve_token(
     None
 }
 
-/// `SRC_TOKEN`, unless `SRC_HOST` is set and names another host: like the `src` CLI, the token is
-/// for that host then.
+/// The host of `base_url` as the forge's CLI names it in its logins. Only the `src` CLI keeps the
+/// port, and has a login of its own for each.
+pub(crate) fn cli_host(forge: ForgeKind, base_url: &str) -> Option<String> {
+    let url = url::Url::parse(base_url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) if forge == ForgeKind::TanStackSource => format!("{host}:{port}"),
+        _ => host.to_string(),
+    })
+}
+
+/// `SRC_TOKEN` if `host` is the one it is for: like for the `src` CLI, that is `SRC_HOST`, or
+/// `source.tanstack.com` when that is not set.
 fn src_env_vars(src_host: Option<&str>, host: &str) -> &'static [&'static str] {
-    match src_host.map(str::trim) {
-        Some(named) if !named.is_empty() && !named.eq_ignore_ascii_case(host) => &[],
-        _ => &["SRC_TOKEN"],
+    let named = src_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or("source.tanstack.com");
+    if named.eq_ignore_ascii_case(host) {
+        &["SRC_TOKEN"]
+    } else {
+        &[]
     }
 }
 
@@ -2114,6 +2128,30 @@ mod tests {
             ["SRC_TOKEN"]
         );
         assert!(src_env_vars(Some("source.example.org"), host).is_empty());
+        assert!(src_env_vars(None, "source.tanstack.com:8443").is_empty());
+    }
+
+    #[test]
+    fn only_src_logins_are_for_one_port() {
+        let host = |forge, url| cli_host(forge, url).unwrap();
+        let source = ForgeKind::TanStackSource;
+        assert_eq!(
+            host(source, "https://source.tanstack.com/api/v1"),
+            "source.tanstack.com"
+        );
+        assert_eq!(
+            host(source, "https://source.tanstack.com:443/api/v1"),
+            "source.tanstack.com"
+        );
+        assert_eq!(
+            host(source, "http://localhost:5173/api/v1"),
+            "localhost:5173"
+        );
+        assert_eq!(
+            host(ForgeKind::GitLab, "http://localhost:8080/api/v4"),
+            "localhost"
+        );
+        assert!(cli_host(source, "not a url").is_none());
     }
 
     #[test]

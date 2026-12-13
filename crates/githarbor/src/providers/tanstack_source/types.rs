@@ -115,6 +115,15 @@ fn ghost_user() -> User {
     }
 }
 
+/// The author of a comment when the forge did not say who the caller is.
+pub(super) fn unknown_user() -> User {
+    User {
+        avatar_url: None,
+        url: None,
+        ..user("", "")
+    }
+}
+
 /// A person who is known only by the name and email of a Git commit.
 fn git_person(name: Option<String>, email: Option<String>) -> Option<User> {
     let name = non_empty(name);
@@ -257,21 +266,79 @@ pub(super) struct SrcBranchRule {
     pub(super) pattern: String,
 }
 
-/// Whether a branch rule's glob covers `branch`: `*` stays within one path segment, `**` does not.
+/// One step of a branch rule's glob.
+#[derive(Clone, Copy, PartialEq)]
+enum Glob {
+    Char(char),
+    /// `?`: one character but `/`.
+    One,
+    /// `*`: any characters but `/`.
+    Star,
+    /// `**`: any characters.
+    Any,
+    /// `**/` at the start of a segment: no segment, or any number of them. The two steps behind
+    /// it, [`Glob::Any`] and `/`, are the segments.
+    Dirs,
+}
+
+/// Whether a branch rule's glob covers `branch`, by the rules of the forge (`src/glob.ts` of its
+/// CI package, as the `src` CLI bundles it). All steps that can be reached are followed at once,
+/// so the time is linear in pattern times name, however many wildcards a rule has.
 pub(super) fn rule_matches(pattern: &str, branch: &str) -> bool {
-    fn go(p: &[u8], b: &[u8]) -> bool {
-        match p {
-            [] => b.is_empty(),
-            [b'*', b'*', b'/', rest @ ..] if go(rest, b) => true,
-            [b'*', b'*', rest @ ..] => (0..=b.len()).any(|i| go(rest, &b[i..])),
-            [b'*', rest @ ..] => (0..=b.len())
-                .take_while(|&i| i == 0 || b[i - 1] != b'/')
-                .any(|i| go(rest, &b[i..])),
-            [b'?', rest @ ..] => b.first().is_some_and(|c| *c != b'/') && go(rest, &b[1..]),
-            [c, rest @ ..] => b.first() == Some(c) && go(rest, &b[1..]),
-        }
+    let chars: Vec<char> = pattern.chars().collect();
+    // The forge refuses such a rule.
+    if chars.is_empty() || chars.len() > 256 || pattern.contains("***") {
+        return false;
     }
-    go(pattern.as_bytes(), branch.as_bytes())
+    let mut steps = Vec::with_capacity(chars.len() + 2);
+    let mut at = 0;
+    while at < chars.len() {
+        match chars[at] {
+            '*' if chars.get(at + 1) == Some(&'*') => {
+                if (at == 0 || chars[at - 1] == '/') && chars.get(at + 2) == Some(&'/') {
+                    steps.extend([Glob::Dirs, Glob::Any, Glob::Char('/')]);
+                    at += 3;
+                } else {
+                    steps.push(Glob::Any);
+                    at += 2;
+                }
+                continue;
+            }
+            '*' => steps.push(Glob::Star),
+            '?' => steps.push(Glob::One),
+            c => steps.push(Glob::Char(c)),
+        }
+        at += 1;
+    }
+    // `live[n]`: the name so far can be matched by the first `n` steps.
+    let follow_empty = |live: &mut [bool]| {
+        for (n, step) in steps.iter().enumerate() {
+            if live[n] && matches!(step, Glob::Star | Glob::Any | Glob::Dirs) {
+                live[n + 1] = true;
+                if *step == Glob::Dirs {
+                    live[n + 3] = true;
+                }
+            }
+        }
+    };
+    let mut live = vec![false; steps.len() + 1];
+    live[0] = true;
+    follow_empty(&mut live);
+    for c in branch.chars() {
+        let mut next = vec![false; steps.len() + 1];
+        for (n, step) in steps.iter().enumerate().filter(|(n, _)| live[*n]) {
+            match step {
+                Glob::Char(wanted) => next[n + 1] |= *wanted == c,
+                Glob::One => next[n + 1] |= c != '/',
+                Glob::Star => next[n] |= c != '/',
+                Glob::Any => next[n] = true,
+                Glob::Dirs => {}
+            }
+        }
+        follow_empty(&mut next);
+        live = next;
+    }
+    live[steps.len()]
 }
 
 /// A ref of the Git server: its full name and the commit it points at.
@@ -410,8 +477,8 @@ impl SrcCommit {
 pub(super) struct SrcSearchPage<T> {
     #[serde(default = "Vec::new")]
     pub(super) items: Vec<T>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub(super) total_count: usize,
+    #[serde(default)]
+    pub(super) total_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -621,6 +688,11 @@ pub(super) struct SrcIssue {
 }
 
 impl SrcIssue {
+    /// The detail has no count; list rows count the same entries.
+    pub(super) fn count_comments(&mut self) {
+        self.comments = self.timeline.iter().filter(|e| e.id.is_some()).count() as u64;
+    }
+
     pub(super) fn into_model(self, site: Site<'_>) -> Issue {
         let route = if self.kind.as_deref() == Some("pull") {
             "pull"
@@ -694,6 +766,11 @@ impl SrcTimelineEntry {
             && !(is_empty && (self.review.is_some() || is_held))
     }
 
+    /// The forge shows that there is a comment, but not its text.
+    pub(super) fn is_withheld(&self) -> bool {
+        self.comment.is_none()
+    }
+
     /// Map to a comment below `page`, the web page of its item. `None` for an event.
     pub(super) fn into_comment(self, site: Site<'_>, page: &str) -> Option<Comment> {
         let id = self.id?;
@@ -736,6 +813,8 @@ pub(super) struct SrcCreatedComment {
 #[derive(Deserialize)]
 pub(super) struct SrcCreatedItem {
     pub(super) number: u64,
+    #[serde(default)]
+    pub(super) visibility: Value,
 }
 
 /// One emoji of `GET .../reactions`; `users` names at most 100 of `count` people.
@@ -1412,16 +1491,8 @@ pub(super) struct SrcPushedRef {
     pub(super) error: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub(super) struct SrcPushResult {
     #[serde(default = "Vec::new")]
     pub(super) refs: Vec<SrcPushedRef>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct SrcMergeResult {
-    #[serde(default, deserialize_with = "nullable")]
-    pub(super) merged: bool,
-    #[serde(default)]
-    pub(super) message: Option<String>,
 }

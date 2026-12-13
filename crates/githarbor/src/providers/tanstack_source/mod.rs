@@ -18,7 +18,9 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
-use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
+use crate::http::{
+    AuthScheme, HttpClient, cli_host, encode_file_path, encode_segment, resolve_token,
+};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CommitStatusState, CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
@@ -26,10 +28,10 @@ use crate::model::{
     FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
     IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
-    MergePullRequest, Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release,
-    RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
+    Reaction, Release, RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::repository::Repository;
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -42,6 +44,9 @@ const PAGE_SIZE: usize = 100;
 const FAN_OUT: usize = 8;
 /// How far `get_commit_status` looks back through the CI runs of the repository.
 const MAX_RUN_PAGES: usize = 30;
+/// Keeps a search from running on if the forge ignored `page`. It finds at most 1,000 lines of code
+/// or 10,000 commits of a repository.
+const MAX_SEARCH_PAGES: usize = 1000;
 /// Lines of a job log per request. The forge answers 1,000 when no range is given.
 const LOG_LINES: usize = 10_000;
 /// A Git pack with no objects, which is what `git push` sends for a new ref to an existing commit:
@@ -169,7 +174,14 @@ fn make_http(
     is_default_host: bool,
     opts: &ClientOptions,
 ) -> Result<HttpClient> {
-    let token = resolve_token(ForgeKind::TanStackSource, host, is_default_host, opts);
+    // A login of the `src` CLI is for one port of a host.
+    let authority = cli_host(ForgeKind::TanStackSource, api_base_url);
+    let token = resolve_token(
+        ForgeKind::TanStackSource,
+        authority.as_deref().unwrap_or(host),
+        is_default_host,
+        opts,
+    );
     HttpClient::new(
         api_base_url,
         AuthScheme::Bearer,
@@ -240,6 +252,21 @@ impl TanStackSourceRepository {
             encode_segment(&self.repo_ref.owner),
             encode_segment(&self.repo_ref.name)
         )
+    }
+
+    /// Send a write whose answer is not needed to know that it succeeded. The forge refuses with
+    /// an error status, so an answer that is not JSON is `null`, not a failure.
+    async fn write(&self, method: &str, path: &str, body: &Value) -> Result<Value> {
+        write(&self.http, method, path, body).await
+    }
+
+    /// `POST` something new and read its id from the answer.
+    async fn create<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+        let answer = self.write("POST", path, body).await?;
+        serde_json::from_value(answer).map_err(|e| Error::Decode {
+            context: path.to_string(),
+            message: format!("it was created, but the answer does not name it: {e}"),
+        })
     }
 
     async fn repo_detail(&self) -> Result<SrcRepo> {
@@ -405,19 +432,25 @@ impl TanStackSourceRepository {
             "parts": 1,
             "updates": [{ "ref": git_ref, "old": null, "new": sha }],
         });
-        let result: SrcPushResult = self
-            .http
-            .post_json(&format!("{upload}/finish"), &body)
+        let answer = self
+            .write("POST", &format!("{upload}/finish"), &body)
             .await?;
-        match result.refs.into_iter().find(|r| r.name == git_ref) {
-            Some(pushed) if pushed.ok => Ok(()),
-            refused => Err(Error::Validation(format!(
-                "TanStack Source did not create '{git_ref}': {}",
-                refused
-                    .and_then(|r| r.error)
-                    .unwrap_or_else(|| "no reason given".to_string())
-            ))),
-        }
+        let pushed = serde_json::from_value::<SrcPushResult>(answer)
+            .unwrap_or_default()
+            .refs
+            .into_iter()
+            .find(|r| r.name == git_ref);
+        let reason = match pushed {
+            Some(pushed) if pushed.ok => return Ok(()),
+            Some(refused) => refused.error,
+            // The answer does not tell, the ref does.
+            None if self.tip(git_ref).await.is_ok_and(|tip| tip.sha == sha) => return Ok(()),
+            None => None,
+        };
+        Err(Error::Validation(format!(
+            "TanStack Source did not create '{git_ref}': {}",
+            reason.as_deref().unwrap_or("no reason given")
+        )))
     }
 
     // ---- files ----
@@ -438,8 +471,7 @@ impl TanStackSourceRepository {
             issue.timeline.extend(page.timeline);
             issue.next = page.next;
         }
-        // The detail has no count; list rows count the same entries.
-        issue.comments = issue.timeline.iter().filter(|e| e.id.is_some()).count() as u64;
+        issue.count_comments();
         Ok(issue)
     }
 
@@ -460,58 +492,67 @@ impl TanStackSourceRepository {
             .collect())
     }
 
-    /// Read a comment, a review or a line comment back after a write, whose answer is only its id.
-    async fn written_comment(
+    /// What a comment, a review or a line comment became after it was posted, whose answer is only
+    /// its id. It exists at this point, so this never fails: without the timeline it is built from
+    /// what was sent.
+    async fn posted_comment(
         &self,
         number: u64,
         is_pr: bool,
-        id: &str,
+        id: u64,
         body: &str,
-    ) -> Result<Comment> {
+        reply_to: Option<u64>,
+    ) -> Comment {
         let page = self.item_page(number, is_pr);
-        let written = self
-            .raw_issue(number)
-            .await?
-            .timeline
-            .into_iter()
-            .filter_map(|e| e.into_comment(self.site(), &page))
-            .find(|c| c.id == id);
-        if let Some(comment) = written {
-            return Ok(comment);
+        let entry = self.raw_issue(number).await.ok().and_then(|issue| {
+            issue
+                .timeline
+                .into_iter()
+                .find(|entry| entry.id == Some(id))
+        });
+        if let Some(entry) = entry {
+            // Screening shows a held comment without its text.
+            let is_withheld = entry.is_withheld();
+            if let Some(mut comment) = entry.into_comment(self.site(), &page) {
+                if is_withheld {
+                    comment.body = body.to_string();
+                }
+                return comment;
+            }
         }
-        // Screening may hold a new comment back, even from the timeline.
         #[derive(serde::Deserialize)]
         struct Viewer {
             username: String,
         }
-        let viewer: Viewer = self.http.get_json("/user", &[]).await?;
-        Ok(Comment {
+        // A token that is limited to repositories may not read its account.
+        let author = match self.http.get_json::<Viewer>("/user", &[]).await {
+            Ok(viewer) => self.site().user(&viewer.username),
+            Err(_) => unknown_user(),
+        };
+        Comment {
             id: id.to_string(),
             body: body.to_string(),
-            author: self.site().user(&viewer.username),
+            author,
             created_at: Utc::now(),
             updated_at: None,
-            reply_to: None,
+            reply_to: reply_to.map(|r| r.to_string()),
             url: Some(format!("{page}#comment-{id}")),
-        })
+        }
     }
 
     async fn add_comment(&self, number: u64, is_pr: bool, body: &str) -> Result<Comment> {
-        let created: SrcCreatedComment = self
-            .http
-            .post_json(
-                &self.repo_path(&format!("/issues/{number}/comments")),
-                &json!({ "body": body }),
-            )
-            .await?;
-        self.written_comment(number, is_pr, &created.id.to_string(), body)
-            .await
+        let path = self.repo_path(&format!("/issues/{number}/comments"));
+        let created: SrcCreatedComment = self.create(&path, &json!({ "body": body })).await?;
+        Ok(self
+            .posted_comment(number, is_pr, created.id, body, None)
+            .await)
     }
 
     fn comment_path(&self, comment_id: &str) -> String {
         self.repo_path(&format!("/issues/comments/{}", encode_segment(comment_id)))
     }
 
+    /// The comment is read before the edit, so that nothing can fail after it.
     async fn edit_comment(
         &self,
         number: u64,
@@ -519,14 +560,28 @@ impl TanStackSourceRepository {
         comment_id: &str,
         body: &str,
     ) -> Result<Comment> {
-        self.http
-            .request_json(
-                "PATCH",
-                &self.comment_path(comment_id),
-                Some(&json!({ "body": body })),
-            )
-            .await?;
-        self.written_comment(number, is_pr, comment_id, body).await
+        let page = self.item_page(number, is_pr);
+        let mut comment = self
+            .raw_issue(number)
+            .await?
+            .timeline
+            .into_iter()
+            .filter_map(|e| e.into_comment(self.site(), &page))
+            .find(|c| c.id == comment_id)
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "#{number} has no comment with the id '{comment_id}'"
+                ))
+            })?;
+        self.write(
+            "PATCH",
+            &self.comment_path(comment_id),
+            &json!({ "body": body }),
+        )
+        .await?;
+        comment.body = body.to_string();
+        comment.updated_at = Some(Utc::now());
+        Ok(comment)
     }
 
     async fn reactions(&self, subject: &str) -> Result<Vec<Reaction>> {
@@ -644,13 +699,18 @@ impl TanStackSourceRepository {
             .await
     }
 
-    async fn review_comment(&self, number: u64, body: &Value, text: &str) -> Result<Comment> {
-        let created: SrcCreatedComment = self
-            .http
-            .post_json(&self.repo_path(&format!("/pulls/{number}/comments")), body)
-            .await?;
-        self.written_comment(number, true, &created.id.to_string(), text)
-            .await
+    async fn review_comment(
+        &self,
+        number: u64,
+        body: &Value,
+        text: &str,
+        reply_to: Option<u64>,
+    ) -> Result<Comment> {
+        let path = self.repo_path(&format!("/pulls/{number}/comments"));
+        let created: SrcCreatedComment = self.create(&path, body).await?;
+        Ok(self
+            .posted_comment(number, true, created.id, text, reply_to)
+            .await)
     }
 
     // ---- releases ----
@@ -723,6 +783,30 @@ impl TanStackSourceRepository {
         }
         Ok((runs, false))
     }
+}
+
+/// Send a write and take any success for one, whatever its answer looks like.
+async fn write(http: &HttpClient, method: &str, path: &str, body: &Value) -> Result<Value> {
+    unless_unreadable(http.request_json(method, path, Some(body)).await, path)
+}
+
+/// A success of `path` whose answer is not JSON, as `null`.
+fn unless_unreadable(answer: Result<Value>, path: &str) -> Result<Value> {
+    match answer {
+        // The context of an error status is the status.
+        Err(Error::Decode { ref context, .. }) if context == path => Ok(Value::Null),
+        answer => answer,
+    }
+}
+
+/// The forge's answer to a write that succeeded, or what was sent if the answer is unreadable.
+fn answer_or_sent<T: DeserializeOwned>(answer: Value, sent: Value) -> Result<T> {
+    serde_json::from_value(answer)
+        .or_else(|_| serde_json::from_value(sent))
+        .map_err(|e| Error::Decode {
+            context: "the answer to a write that succeeded".to_string(),
+            message: e.to_string(),
+        })
 }
 
 /// `GET .../contents/{path}`.
@@ -893,7 +977,16 @@ impl ForgeRepository for TanStackSourceRepository {
         let sha = self.resolve_commit(base_commit).await?;
         self.push_new_ref(&format!("refs/heads/{name}"), &sha)
             .await?;
-        self.get_branch(name).await
+        // It exists now, also if it cannot be read back.
+        Ok(self.get_branch(name).await.unwrap_or_else(|_| Branch {
+            name: name.to_string(),
+            sha,
+            protected: false,
+            default: false,
+            last_commit_date: None,
+            last_commit_message: None,
+            last_commit_author: None,
+        }))
     }
 
     async fn compare_branches(&self, _base: &str, _head: &str) -> Result<CompareResult> {
@@ -978,11 +1071,14 @@ impl ForgeRepository for TanStackSourceRepository {
         if file.entries.is_some() {
             return Err(Error::Validation(format!("'{clean}' is a directory")));
         }
-        // The forge decodes `content` as text. Its bytes are the file's only when none got lost,
-        // which its length tells.
+        // The forge decodes `content` as text. Its bytes are the file's only when nothing was
+        // replaced, which a U+FFFD shows, or dropped (a byte order mark), which the length shows.
         let bytes = match file.content {
             Some(text)
-                if !file.binary && !file.truncated && file.size == Some(text.len() as u64) =>
+                if !file.binary
+                    && !file.truncated
+                    && !text.contains('\u{fffd}')
+                    && file.size == Some(text.len() as u64) =>
             {
                 text.into_bytes()
             }
@@ -1059,7 +1155,11 @@ impl ForgeRepository for TanStackSourceRepository {
         if let Some(p) = opts.path.as_deref().map(|p| p.trim_matches('/'))
             && !p.is_empty()
         {
-            text.push_str(&format!(" path:{p}"));
+            if p.contains(char::is_whitespace) {
+                text.push_str(&format!(" path:\"{p}\""));
+            } else {
+                text.push_str(&format!(" path:{p}"));
+            }
         }
         if let Some(ext) = opts
             .extension
@@ -1123,40 +1223,90 @@ impl ForgeRepository for TanStackSourceRepository {
         .await
     }
 
+    /// Labels and assignees have routes of their own, which need more access than opening an issue.
+    /// When they are refused, the issue comes back without them, as on GitHub: an error would hide
+    /// that it exists.
     async fn create_issue(&self, req: &CreateIssue) -> Result<Issue> {
         let created: SrcCreatedItem = self
-            .http
-            .post_json(
+            .create(
                 &self.repo_path("/issues"),
                 &json!({ "title": req.title, "body": req.body }),
             )
             .await?;
-        // Labels and assignees have routes of their own.
-        self.set_people_and_labels(
-            created.number,
-            (!req.labels.is_empty()).then_some(&req.labels),
-            (!req.assignees.is_empty()).then_some(&req.assignees),
-        )
-        .await
-        .map_err(|e| {
-            Error::Validation(format!(
-                "issue #{} was created, but not its labels or assignees: {e}",
-                created.number
-            ))
-        })?;
-        self.get_issue(created.number).await
+        let number = created.number;
+        if let Err(error) = self
+            .set_people_and_labels(
+                number,
+                (!req.labels.is_empty()).then_some(&req.labels),
+                (!req.assignees.is_empty()).then_some(&req.assignees),
+            )
+            .await
+        {
+            tracing::warn!(number, %error, "the new issue has not all its labels and assignees");
+        }
+        match self.get_issue(number).await {
+            Ok(issue) => Ok(issue),
+            Err(_) => {
+                let sent: SrcIssue = answer_or_sent(
+                    Value::Null,
+                    json!({
+                        "number": number,
+                        "visibility": created.visibility,
+                        "title": req.title,
+                        "body": req.body,
+                        "state": "open",
+                        "createdAt": Utc::now().timestamp_millis(),
+                    }),
+                )?;
+                Ok(sent.into_model(self.site()))
+            }
+        }
     }
 
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
-        let body = patch_body(req.title.as_ref(), req.body.as_ref(), req.state);
-        if let Some(body) = body {
-            self.http
-                .request_json("PATCH", &self.item_path(number), Some(&body))
-                .await?;
+        let path = self.item_path(number);
+        // Read first: after the write, a failed read must not look like a failed write.
+        let mut before: SrcIssue = self.http.get_json(&path, &[]).await?;
+        before.count_comments();
+        let patch = patch_body(req.title.as_ref(), req.body.as_ref(), req.state);
+        if let Some(ref body) = patch {
+            self.write("PATCH", &path, body).await?;
         }
         self.set_people_and_labels(number, req.labels.as_deref(), req.assignees.as_deref())
-            .await?;
-        self.get_issue(number).await
+            .await
+            .map_err(|e| match patch {
+                Some(_) => Error::Validation(format!(
+                    "#{number} was updated, but not all its labels and assignees: {e}"
+                )),
+                None => e,
+            })?;
+        Ok(match self.get_issue(number).await {
+            Ok(issue) => issue,
+            Err(_) => {
+                if let Some(ref labels) = req.labels {
+                    before.labels = labels.clone();
+                }
+                let mut issue = before.into_model(self.site());
+                if let Some(ref title) = req.title {
+                    issue.title = title.clone();
+                }
+                if let Some(ref body) = req.body {
+                    issue.body = body.clone();
+                }
+                if let Some(state) = req.state {
+                    issue.closed_at = match state {
+                        IssueState::Closed => issue.closed_at.or_else(|| Some(Utc::now())),
+                        IssueState::Open => None,
+                    };
+                    issue.state = state;
+                }
+                if let Some(ref people) = req.assignees {
+                    issue.assignees = people.iter().map(|p| self.site().user(p)).collect();
+                }
+                issue.updated_at = Some(Utc::now());
+                issue
+            }
+        })
     }
 
     async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
@@ -1246,11 +1396,19 @@ impl ForgeRepository for TanStackSourceRepository {
             "base": req.base_branch,
             "draft": req.draft,
         });
-        let created: SrcCreatedItem = self
-            .http
-            .post_json(&self.repo_path("/pulls"), &body)
-            .await?;
-        self.get_pull_request(created.number).await
+        let created: SrcCreatedItem = self.create(&self.repo_path("/pulls"), &body).await?;
+        match self.get_pull_request(created.number).await {
+            Ok(pull) => Ok(pull),
+            Err(_) => {
+                let mut sent = body;
+                sent["number"] = json!(created.number);
+                sent["visibility"] = created.visibility;
+                sent["state"] = json!("open");
+                sent["createdAt"] = json!(Utc::now().timestamp_millis());
+                let sent: SrcPull = answer_or_sent(Value::Null, sent)?;
+                Ok(sent.into_model(self.site()))
+            }
+        }
     }
 
     async fn update_pull_request(
@@ -1261,11 +1419,31 @@ impl ForgeRepository for TanStackSourceRepository {
         if req.base_branch.is_some() {
             return Err(not_supported("update_pull_request base_branch"));
         }
+        // Read first: after the write, a failed read must not look like a failed write.
+        let mut before = self.raw_pull(number).await?.into_model(self.site());
         if let Some(body) = patch_body(req.title.as_ref(), req.body.as_ref(), req.state) {
             let path = self.repo_path(&format!("/pulls/{number}"));
-            self.http.request_json("PATCH", &path, Some(&body)).await?;
+            self.write("PATCH", &path, &body).await?;
         }
-        self.get_pull_request(number).await
+        Ok(match self.get_pull_request(number).await {
+            Ok(pull) => pull,
+            Err(_) => {
+                if let Some(ref title) = req.title {
+                    before.title = title.clone();
+                }
+                if let Some(ref body) = req.body {
+                    before.body = body.clone();
+                }
+                if let Some(state) = req.state {
+                    (before.state, before.closed_at) = match state {
+                        IssueState::Closed => (PullRequestState::Closed, Some(Utc::now())),
+                        IssueState::Open => (PullRequestState::Open, None),
+                    };
+                }
+                before.updated_at = Some(Utc::now());
+                before
+            }
+        })
     }
 
     /// The files come with no patch, so the diff is read too. A file that the forge cut off has
@@ -1414,8 +1592,13 @@ impl ForgeRepository for TanStackSourceRepository {
         let thread: u64 = thread_id.trim().parse().map_err(|_| {
             Error::Validation(format!("'{thread_id}' is not a TanStack Source thread id"))
         })?;
-        self.review_comment(number, &json!({ "replyTo": thread, "body": body }), body)
-            .await
+        self.review_comment(
+            number,
+            &json!({ "replyTo": thread, "body": body }),
+            body,
+            Some(thread),
+        )
+        .await
     }
 
     async fn resolve_pr_review_thread(
@@ -1451,7 +1634,8 @@ impl ForgeRepository for TanStackSourceRepository {
             "commitId": commit,
             "body": req.body,
         });
-        self.review_comment(req.number, &body, &req.body).await
+        self.review_comment(req.number, &body, &req.body, None)
+            .await
     }
 
     /// Submitting a review also publishes the caller's pending review comments, if there are any.
@@ -1461,15 +1645,12 @@ impl ForgeRepository for TanStackSourceRepository {
             ReviewEvent::RequestChanges => "changes_requested",
             ReviewEvent::Comment => "commented",
         };
-        let created: SrcCreatedComment = self
-            .http
-            .post_json(
-                &self.repo_path(&format!("/pulls/{number}/reviews")),
-                &json!({ "verdict": verdict, "body": req.body }),
-            )
-            .await?;
-        self.written_comment(number, true, &created.id.to_string(), &req.body)
-            .await
+        let path = self.repo_path(&format!("/pulls/{number}/reviews"));
+        let body = json!({ "verdict": verdict, "body": req.body });
+        let created: SrcCreatedComment = self.create(&path, &body).await?;
+        Ok(self
+            .posted_comment(number, true, created.id, &req.body, None)
+            .await)
     }
 
     /// Merges exactly the head commit that the pull request has now. In a stack, the linked pull
@@ -1499,14 +1680,13 @@ impl ForgeRepository for TanStackSourceRepository {
         if req.delete_branch && source.from_fork == Some(false) {
             body["delete_branch"] = json!(true);
         }
-        let result: SrcMergeResult = self
-            .http
-            .put_json(&self.repo_path(&format!("/pulls/{number}/merge")), &body)
-            .await?;
-        if !result.merged {
+        let path = self.repo_path(&format!("/pulls/{number}/merge"));
+        let answer = self.write("PUT", &path, &body).await?;
+        // A refusal has an error status, so only an explicit `false` speaks against a success.
+        if answer["merged"] == json!(false) {
             return Err(Error::Validation(format!(
                 "pull request #{number} was not merged: {}",
-                result.message.as_deref().unwrap_or("no reason given")
+                answer["message"].as_str().unwrap_or("no reason given")
             )));
         }
         Ok(())
@@ -1585,10 +1765,10 @@ impl ForgeRepository for TanStackSourceRepository {
         if let Some(ref name) = req.name {
             body["name"] = json!(name);
         }
-        let raw: SrcRelease = self
-            .http
-            .post_json(&self.repo_path("/releases"), &body)
+        let answer = self
+            .write("POST", &self.repo_path("/releases"), &body)
             .await?;
+        let raw: SrcRelease = answer_or_sent(answer, body)?;
         Ok(raw.into_model(self.site()))
     }
 
@@ -1604,9 +1784,9 @@ impl ForgeRepository for TanStackSourceRepository {
             HeaderName::from_static("x-content-sha256"),
             HeaderValue::from_str(&digest).expect("hex digits are a valid header value"),
         );
-        let raw: SrcReleaseFile = self
+        let answer = self
             .http
-            .put_bytes_with_headers(
+            .put_bytes_with_headers::<Value>(
                 &path,
                 req.content_type
                     .as_deref()
@@ -1614,7 +1794,15 @@ impl ForgeRepository for TanStackSourceRepository {
                 &headers,
                 req.bytes.clone(),
             )
-            .await?;
+            .await;
+        let raw: SrcReleaseFile = answer_or_sent(
+            unless_unreadable(answer, &path)?,
+            json!({
+                "name": req.name,
+                "size": req.bytes.len(),
+                "contentType": req.content_type,
+            }),
+        )?;
         Ok(raw.into_model(self.site(), &req.tag_name))
     }
 
@@ -1783,10 +1971,10 @@ impl ForgeRepository for TanStackSourceRepository {
         if let Some(ref description) = req.description {
             body["description"] = json!(description);
         }
-        let raw: SrcLabel = self
-            .http
-            .post_json(&self.repo_path("/labels"), &body)
+        let answer = self
+            .write("POST", &self.repo_path("/labels"), &body)
             .await?;
+        let raw: SrcLabel = answer_or_sent(answer, body)?;
         Ok(raw.into_model())
     }
 
@@ -1904,14 +2092,16 @@ impl TanStackSourceRepository {
         if limit == Some(0) {
             return Ok(results);
         }
-        for page in 1_usize.. {
+        for page in 1..=MAX_SEARCH_PAGES {
             let mut q = query.to_vec();
             q.push(("per_page", PAGE_SIZE.to_string()));
             q.push(("page", page.to_string()));
             let found: SrcSearchPage<T> = self.http.get_json(path, &q).await?;
-            let is_last = found.items.len() < PAGE_SIZE || page * PAGE_SIZE >= found.total_count;
+            let is_empty = found.items.is_empty();
             collected += found.items.iter().map(&weight).sum::<usize>();
             results.extend(found.items);
+            // A page may be shorter than asked for, so only the total or an empty page ends it.
+            let is_last = is_empty || found.total_count.is_some_and(|all| results.len() >= all);
             if is_last || limit.is_some_and(|max| collected >= max) {
                 break;
             }
@@ -1984,7 +2174,8 @@ impl ForgeOwner for TanStackSourceOwner {
             "description": req.description,
             "visibility": if req.private { "private" } else { "public" },
         });
-        let raw: SrcRepo = self.http.post_json("/repos", &body).await?;
+        let answer = write(&self.http, "POST", "/repos", &body).await?;
+        let raw: SrcRepo = answer_or_sent(answer, body)?;
         Ok(raw.into_model(&self.owner_ref.web_base_url, 0))
     }
 
