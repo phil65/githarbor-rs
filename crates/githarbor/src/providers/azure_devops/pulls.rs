@@ -585,18 +585,29 @@ impl AzureDevOpsRepository {
     }
 
     /// Checks Azure DevOps keeps on the pull request instead of its head commit: build-validation
-    /// and status policies, and the statuses posted for the latest iteration.
+    /// and status policies, and the statuses posted for it. Only those about `sha` count: right
+    /// after a push, the pull request still has the results of the previous head.
     pub(super) async fn pull_checks(
         &self,
         pull: &AzPullRequest,
         sha: &str,
     ) -> Result<Vec<StatusCheck>> {
         let number = pull.pull_request_id;
-        let (policies, statuses) =
-            tokio::join!(self.policy_checks(pull), self.pull_status_checks(number));
+        let policies_apply = pull.head_sha() == Some(sha);
+        let policies = async {
+            if policies_apply {
+                self.policy_checks(pull).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (policies, statuses) = tokio::join!(policies, self.pull_status_checks(number, sha));
+        let (statuses, has_iteration) = match statuses {
+            Ok((found, has_iteration)) => (Ok(found), has_iteration),
+            Err(e) => (Err(e), true),
+        };
         let mut checks = Vec::new();
-        if pull.head_is_stale() || pull.head_sha() != Some(sha) {
-            // The policies may still show the results for the previous head.
+        if pull.head_is_stale() || !policies_apply || !has_iteration {
             checks.push(self.pull_check(
                 number,
                 "merge",
@@ -643,18 +654,22 @@ impl AzureDevOpsRepository {
             .collect())
     }
 
-    async fn pull_status_checks(&self, number: u64) -> Result<Vec<StatusCheck>> {
+    /// The statuses of a pull request that are about `sha` or about no iteration (push) at all, and
+    /// `false` if others were left out because there is no iteration for `sha` yet.
+    async fn pull_status_checks(&self, number: u64, sha: &str) -> Result<(Vec<StatusCheck>, bool)> {
         let list: AzList<AzStatus> = self
             .http
             .get_json(&self.pull_path(number, "/statuses"), &[])
             .await?;
-        if list.value.is_empty() {
-            return Ok(Vec::new());
-        }
-        let latest_iteration = if list.value.iter().any(|s| s.iteration_id.is_some()) {
+        let by_iteration = list.value.iter().any(|s| s.iteration_id.is_some());
+        let iteration = if by_iteration {
             self.raw_iterations(number)
                 .await?
                 .iter()
+                .filter(|i| {
+                    let commit = i.source_ref_commit.as_ref();
+                    commit.is_some_and(|c| c.commit_id.eq_ignore_ascii_case(sha))
+                })
                 .map(|i| i.id)
                 .max()
         } else {
@@ -663,7 +678,7 @@ impl AzureDevOpsRepository {
         // Every post adds a status; the newest one of a context counts.
         let mut latest: Vec<AzStatus> = Vec::new();
         for status in list.value {
-            if status.iteration_id.is_some() && status.iteration_id != latest_iteration {
+            if status.iteration_id.is_some() && status.iteration_id != iteration {
                 continue;
             }
             let context = status.context_name();
@@ -674,9 +689,10 @@ impl AzureDevOpsRepository {
             }
         }
         let project_url = self.project_url();
-        Ok(latest
+        let checks = latest
             .into_iter()
             .filter_map(|s| s.into_check(&project_url))
-            .collect())
+            .collect();
+        Ok((checks, !by_iteration || iteration.is_some()))
     }
 }

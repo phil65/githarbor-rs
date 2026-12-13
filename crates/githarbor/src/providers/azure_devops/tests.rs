@@ -790,7 +790,7 @@ async fn pull_request_policies_and_statuses_are_checks() {
 
 /// A push to a pull request a moment ago: the list still names the previous head.
 #[tokio::test]
-async fn a_commit_is_not_green_before_its_pull_request_was_processed() {
+async fn a_commit_is_pending_before_its_pull_request_was_processed() {
     for (merge, recorded) in [
         ("queued", json!({ "commitId": SHA_C })),
         ("notSet", Value::Null),
@@ -812,18 +812,57 @@ async fn a_commit_is_not_green_before_its_pull_request_was_processed() {
             .expect(1)
             .mount(&server)
             .await;
-        // Still the answer for the previous head.
-        let approved = evaluation(BUILD, "approved", "PR build", json!({}));
-        let evaluations = format!("{PROJECT}/policy/evaluations");
-        get(&server, &evaluations, list(json!([approved]))).await;
+        // The previous head failed: not the answer for this one. The last status is about the pull
+        // request as a whole.
+        Mock::given(path(format!("{PROJECT}/policy/evaluations")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(list(json!([evaluation(
+                    BUILD,
+                    "rejected",
+                    "PR build",
+                    json!({})
+                )]))),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+        let old = with(status(1, "failed", "e2e"), json!({ "iterationId": 1 }));
         let statuses = format!("{GIT}/pullRequests/7/statuses");
-        get(&server, &statuses, list(json!([]))).await;
+        let posted = json!([old, status(2, "succeeded", "cla")]);
+        get(&server, &statuses, list(posted)).await;
+        get(
+            &server,
+            &format!("{GIT}/pullRequests/7/iterations"),
+            list(json!([{ "id": 1, "sourceRefCommit": { "commitId": SHA_C } }])),
+        )
+        .await;
         let result = repo.get_commit_status(SHA_B).await.unwrap();
+        let contexts: Vec<_> = result.checks.iter().map(|c| c.context.as_str()).collect();
+        assert_eq!(contexts, ["ci/a", "pull request #7 merge", "ci/cla"]);
         assert_eq!(result.state, CommitStatusState::Pending, "{merge}");
-        assert_eq!(result.checks[1].context, "pull request #7 merge");
-        assert_eq!(result.checks[2].context, "policy/PR build");
         server.verify().await;
     }
+}
+
+#[tokio::test]
+async fn left_out_iteration_statuses_keep_a_commit_pending() {
+    let (server, repo) = setup().await;
+    get(&server, GIT, repository()).await;
+    mount_statuses(&server, json!([status(1, "succeeded", "a")])).await;
+    mount_active_pulls(&server, json!([pull(7)])).await;
+    let approved = evaluation(BUILD, "approved", "PR build", json!({}));
+    let evaluations = format!("{PROJECT}/policy/evaluations");
+    get(&server, &evaluations, list(json!([approved]))).await;
+    let old = with(status(1, "failed", "e2e"), json!({ "iterationId": 1 }));
+    let statuses = format!("{GIT}/pullRequests/7/statuses");
+    get(&server, &statuses, list(json!([old]))).await;
+    let iterations = format!("{GIT}/pullRequests/7/iterations");
+    let first = json!([{ "id": 1, "sourceRefCommit": { "commitId": SHA_C } }]);
+    get(&server, &iterations, list(first)).await;
+    let result = repo.get_commit_status(SHA_B).await.unwrap();
+    assert_eq!(result.state, CommitStatusState::Pending);
+    assert_eq!(result.checks[1].context, "pull request #7 merge");
+    assert_eq!(result.checks[2].context, "policy/PR build");
 }
 
 #[tokio::test]
@@ -847,12 +886,16 @@ async fn a_forks_new_head_comes_from_its_iterations() {
         ])),
     )
     .await;
-    let rejected = evaluation(BUILD, "rejected", "PR build", json!({}));
-    let evaluations = format!("{PROJECT}/policy/evaluations");
-    get(&server, &evaluations, list(json!([rejected]))).await;
+    // The policies still belong to the previous head, the status of iteration 2 to this one.
     let statuses = format!("{GIT}/pullRequests/8/statuses");
-    get(&server, &statuses, list(json!([]))).await;
+    let posted = json!([
+        with(status(1, "succeeded", "e2e"), json!({ "iterationId": 1 })),
+        with(status(2, "failed", "lint"), json!({ "iterationId": 2 }))
+    ]);
+    get(&server, &statuses, list(posted)).await;
     let result = repo.get_commit_status(SHA_B).await.unwrap();
+    let contexts: Vec<_> = result.checks.iter().map(|c| c.context.as_str()).collect();
+    assert_eq!(contexts, ["ci/a", "pull request #8 merge", "ci/lint"]);
     assert_eq!(result.state, CommitStatusState::Failure);
 
     let (server, repo) = setup().await;
