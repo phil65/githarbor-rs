@@ -11,6 +11,6 @@ async fn main() {
     let cli = githarbor_cli::Cli::parse();
     if let Err(err) = githarbor_cli::run(cli).await {
         eprintln!("error: {err}");
-        std::process::exit(1);
+        std::process::exit(githarbor_cli::exit_code(err.as_ref()));
     }
 }

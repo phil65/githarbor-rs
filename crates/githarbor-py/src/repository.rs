@@ -1186,19 +1186,21 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (number, event, body = ""))]
+    #[pyo3(signature = (number, event, body = "", *, expected_head_sha = None))]
     fn submit_pr_review<'py>(
         &self,
         py: Python<'py>,
         number: u64,
         event: &str,
         body: &str,
+        expected_head_sha: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let event: ReviewEvent = event.parse().map_err(err_to_py)?;
         let repo = self.inner.clone();
         let req = SubmitReview {
             event,
             body: body.to_string(),
+            expected_head_sha,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.submit_pr_review(number, &req)
@@ -1208,7 +1210,8 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (number, *, method = "merge", commit_title = None, commit_message = None, delete_branch = false))]
+    #[pyo3(signature = (number, *, method = "merge", commit_title = None, commit_message = None, delete_branch = false, expected_head_sha = None))]
+    #[allow(clippy::too_many_arguments)]
     fn merge_pull_request<'py>(
         &self,
         py: Python<'py>,
@@ -1217,6 +1220,7 @@ impl PyRepository {
         commit_title: Option<String>,
         commit_message: Option<String>,
         delete_branch: bool,
+        expected_head_sha: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let method: MergeMethod = method.parse().map_err(err_to_py)?;
         let repo = self.inner.clone();
@@ -1225,6 +1229,7 @@ impl PyRepository {
             commit_title,
             commit_message,
             delete_branch,
+            expected_head_sha,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.merge_pull_request(number, &req)

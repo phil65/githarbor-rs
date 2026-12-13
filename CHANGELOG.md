@@ -5,6 +5,23 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Merges and reviews pinned to a head commit**: `MergePullRequest::expected_head_sha` and
+  `SubmitReview::expected_head_sha` (a full SHA or at least 7 characters; CLI `--expected-head-sha`,
+  Python `expected_head_sha=`, TypeScript `expectedHeadSha`). When the pull request has another head,
+  nothing is written and the call fails with the new `Error::HeadMoved { expected, actual }` (Python
+  `HeadMovedError`, TypeScript `code: "Cancelled"`, CLI exit code 3). The forge's own check is used
+  where it has one, see the README.
+- `Repository::get_pr_head_sha` and `Repository::web_base_url`; `SubmitReview::new`.
+
+### Changed
+- **MCP: `merge_pull_request` and approvals through `submit_pr_review` need a head commit that was
+  seen.** The server remembers the head it last showed for each pull request and refuses to merge or
+  approve another one, or one it never showed. `expected_head_sha` names a head explicitly,
+  `check_head: false` switches the check off.
+
 ## [0.10.0] - 2026-12-13
 
 Four new forges. Their writes are tested against a mock server only: see the README's

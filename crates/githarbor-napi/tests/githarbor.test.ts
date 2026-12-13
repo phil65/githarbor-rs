@@ -294,7 +294,11 @@ beforeAll(() => {
         );
       }
       if (req.method === "PUT" && url.pathname === "/repos/phil65/githarbor/pulls/7/merge") {
-        return Response.json({ merged: true, sha: "deadbeef" });
+        return req.json().then((body) =>
+          body.sha === "b".repeat(40)
+            ? Response.json({ message: "Head branch was modified." }, { status: 409 })
+            : Response.json({ merged: true, sha: "deadbeef" }),
+        );
       }
       if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues/401") {
         return Response.json({ message: "Bad credentials" }, { status: 401 });
@@ -682,6 +686,14 @@ describe("githarbor-napi", () => {
     expect(review.body).toBe("LGTM");
 
     await gh.mergePullRequest(7, { method: "squash", commitTitle: "Ship #7" });
+    await gh.mergePullRequest(7, { expectedHeadSha: "a".repeat(40) });
+    await expect(gh.mergePullRequest(7, { expectedHeadSha: "b".repeat(40) })).rejects.toMatchObject({
+      code: "Cancelled",
+      message: expect.stringContaining("Read the pull request again"),
+    });
+    await expect(
+      gh.submitPrReview(7, "approve", "", { expectedHeadSha: "main" }),
+    ).rejects.toThrow(/expected_head_sha/);
 
     // Async API errors must reject the JS Promise rather than resolving to an Error.
     await expect(gh.getIssue(401)).rejects.toThrow(/Bad credentials|auth/i);

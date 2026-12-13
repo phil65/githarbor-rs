@@ -107,23 +107,29 @@ impl AzureDevOpsRepository {
         if raw.labels.is_none() {
             raw.labels = Some(self.pull_labels(&raw).await?);
         }
-        if raw.head_is_stale() {
-            match self.raw_iterations(number).await {
-                Ok(iterations) => {
-                    if let Some(head) = iterations
-                        .into_iter()
-                        .max_by_key(|i| i.id)
-                        .and_then(|i| i.source_ref_commit)
-                    {
-                        raw.last_merge_source_commit = Some(head);
-                    }
-                }
-                // Iterations need a sign-in even in public projects.
-                Err(Error::Auth(_)) => {}
-                Err(e) => return Err(e),
-            }
+        let head = self.current_head(&raw).await?;
+        let mut pull = self.pull_model(raw);
+        pull.head_sha = head;
+        Ok(pull)
+    }
+
+    /// The head commit, also while `lastMergeSourceCommit` is still the previous one.
+    pub(super) async fn current_head(&self, raw: &AzPullRequest) -> Result<Option<String>> {
+        let known = || raw.head_sha().map(str::to_string);
+        if !raw.head_is_stale() {
+            return Ok(known());
         }
-        Ok(self.pull_model(raw))
+        match self.raw_iterations(raw.pull_request_id).await {
+            Ok(iterations) => Ok(iterations
+                .into_iter()
+                .max_by_key(|i| i.id)
+                .and_then(|i| i.source_ref_commit)
+                .map(|c| c.commit_id)
+                .or_else(known)),
+            // Iterations need a sign-in even in public projects.
+            Err(Error::Auth(_)) => Ok(known()),
+            Err(e) => Err(e),
+        }
     }
 
     /// A single pull request comes without labels, and the labels endpoint needs a sign-in even in

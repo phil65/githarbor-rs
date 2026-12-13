@@ -1235,11 +1235,47 @@ async fn merge_waits_for_the_completion() {
             commit_title: Some("Title".into()),
             commit_message: Some("Text".into()),
             delete_branch: true,
+            ..Default::default()
         },
     )
     .await
     .unwrap();
     server.verify().await;
+}
+
+/// Right after a push, `lastMergeSourceCommit` is still the previous head, which must neither count
+/// as the expected one nor be merged.
+#[tokio::test]
+async fn an_expected_head_is_compared_with_the_latest_push() {
+    let (server, repo) = setup().await;
+    let stale = with(
+        pull(7),
+        json!({ "mergeStatus": "queued", "lastMergeSourceCommit": { "commitId": SHA_A } }),
+    );
+    let options = json!({ "mergeStrategy": "noFastForward", "deleteSourceBranch": false });
+    mount_merge(&server, stale.clone(), options, vec![merged()]).await;
+    get(
+        &server,
+        &format!("{GIT}/pullRequests/7/iterations"),
+        list(json!([
+            { "id": 1, "sourceRefCommit": { "commitId": SHA_A } },
+            { "id": 2, "sourceRefCommit": { "commitId": SHA_B } }
+        ])),
+    )
+    .await;
+    let pinned = |sha: &str| MergePullRequest {
+        expected_head_sha: Some(sha.into()),
+        ..Default::default()
+    };
+    // The body of the mounted merge names `SHA_B`.
+    repo.merge_pull_request(7, &pinned(&SHA_B[..8]))
+        .await
+        .unwrap();
+    get(&server, &format!("{GIT}/pullRequests/7"), stale).await;
+    assert!(matches!(
+        repo.merge_pull_request(7, &pinned(SHA_A)).await,
+        Err(Error::HeadMoved { actual: Some(head), .. }) if head == SHA_B
+    ));
 }
 
 #[tokio::test]
@@ -1533,10 +1569,7 @@ async fn reviews_are_votes() {
         .expect(2)
         .mount(&server)
         .await;
-    let review = |event, body: &str| SubmitReview {
-        event,
-        body: body.into(),
-    };
+    let review = |event, body: &str| SubmitReview::new(event, body);
     let approved = repo
         .submit_pr_review(22, &review(ReviewEvent::Approve, ""))
         .await

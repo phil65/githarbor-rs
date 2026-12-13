@@ -476,13 +476,7 @@ async fn pulls_comments_and_approve() {
     assert_eq!(comments[0].body, "Nice work!");
 
     let approved = repo
-        .submit_pr_review(
-            4,
-            &SubmitReview {
-                event: ReviewEvent::Approve,
-                body: "LGTM".into(),
-            },
-        )
+        .submit_pr_review(4, &SubmitReview::new(ReviewEvent::Approve, "LGTM"))
         .await
         .unwrap();
     assert_eq!(approved.author.username, "bob");
@@ -491,10 +485,7 @@ async fn pulls_comments_and_approve() {
     let unsupported = repo
         .submit_pr_review(
             4,
-            &SubmitReview {
-                event: ReviewEvent::RequestChanges,
-                body: "Fix nit".into(),
-            },
+            &SubmitReview::new(ReviewEvent::RequestChanges, "Fix nit"),
         )
         .await;
     assert!(matches!(

@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
@@ -474,6 +475,15 @@ impl BitbucketRepository {
             .await
     }
 
+    /// A head hash in full. Responses abbreviate it at times.
+    async fn full_hash(&self, hash: Option<String>) -> Result<Option<String>> {
+        match hash {
+            // Also resolves commits of a fork through the destination repository.
+            Some(hash) if !is_full_sha(&hash) => self.resolve_commit(&hash).await.map(Some),
+            hash => Ok(hash),
+        }
+    }
+
     /// Detail model: conflict state, and the full head hash also for responses to writes, which
     /// abbreviate it.
     async fn pull_detail(&self, raw: BbPullRequest) -> PullRequest {
@@ -481,13 +491,7 @@ impl BitbucketRepository {
         let number = raw.id;
         let short = raw.head_hash();
         let mut pr = raw.into_model();
-        let head = async {
-            match short {
-                // Also resolves commits of a fork through the destination repository.
-                Some(ref hash) if !is_full_sha(hash) => self.resolve_commit(hash).await.ok(),
-                _ => None,
-            }
-        };
+        let head = async { self.full_hash(short).await.ok().flatten() };
         let conflicts = async {
             if !open {
                 return None;
@@ -646,6 +650,10 @@ impl ForgeRepository for BitbucketRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1461,12 +1469,21 @@ impl ForgeRepository for BitbucketRepository {
     /// A review is a vote plus a separate comment. The comment goes first, so that a failure in
     /// between does not leave a vote without its explanation. A vote without a comment returns a
     /// record of the vote with the id `<event>-<number>`, which is not a comment id.
+    ///
+    /// Bitbucket has no check of the head commit: it is read right before the write, and a push in
+    /// between is not noticed.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let vote = match req.event {
             ReviewEvent::Approve => Some("approve"),
             ReviewEvent::RequestChanges => Some("request-changes"),
             ReviewEvent::Comment => None,
         };
+        confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let comment = if req.body.trim().is_empty() {
             None
         } else {
@@ -1494,6 +1511,13 @@ impl ForgeRepository for BitbucketRepository {
         }))
     }
 
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        let hash = self.raw_pull(number).await?.head_hash();
+        self.full_hash(hash).await
+    }
+
+    /// Bitbucket has no check of the head commit: it is read right before the merge, and a push in
+    /// between is only noticed when it comes during the merge itself.
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
         // Never ask for the deletion of a branch in a fork or in an unknown repository.
         let delete_branch = req.delete_branch && self.raw_pull(number).await?.same_repository();
@@ -1514,10 +1538,19 @@ impl ForgeRepository for BitbucketRepository {
             (Some(one), None) | (None, Some(one)) => body["message"] = json!(one),
             (None, None) => {}
         }
-        let (status, headers, text) = self
+        // Last, to keep the time between the check and the merge short.
+        let head = confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
+        let merged = self
             .http
             .post_json_raw(&self.pr_path(number, "/merge"), &body)
-            .await?;
+            .await;
+        let (status, headers, text) =
+            explain_refusal(merged, head.as_deref(), None, self.get_pr_head_sha(number)).await?;
         if status == StatusCode::ACCEPTED {
             return self.wait_merge(number, &headers).await;
         }

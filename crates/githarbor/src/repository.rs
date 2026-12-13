@@ -50,6 +50,12 @@ impl Repository {
         self.inner.name()
     }
 
+    /// Address of the forge's web pages (`https://github.com`), which tells two self-hosted forges
+    /// of the same kind apart.
+    pub fn web_base_url(&self) -> &str {
+        self.inner.web_base_url()
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -290,6 +296,12 @@ impl Repository {
 
     pub async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         self.inner.submit_pr_review(number, req).await
+    }
+
+    /// Head commit of a pull / merge request, with no more requests than that takes. `None` when
+    /// the forge reports none (Gitly).
+    pub async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        self.inner.get_pr_head_sha(number).await
     }
 
     pub async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {

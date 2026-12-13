@@ -134,6 +134,10 @@ pub struct SubmitReviewParam {
     /// "approve", "request_changes", or "comment"
     pub event: String,
     pub body: String,
+    /// Head SHA you reviewed (default: the one last shown here); refused if the PR moved on.
+    pub expected_head_sha: Option<String>,
+    /// false: skip the head check.
+    pub check_head: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -145,6 +149,10 @@ pub struct MergePrParam {
     pub commit_title: Option<String>,
     pub commit_message: Option<String>,
     pub delete_branch: Option<bool>,
+    /// Head SHA you reviewed (default: the one last shown here); refused if the PR moved on.
+    pub expected_head_sha: Option<String>,
+    /// false: skip the head check.
+    pub check_head: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

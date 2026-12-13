@@ -1451,10 +1451,7 @@ async fn a_write_that_succeeded_is_never_an_error() {
         (reply.id.as_str(), reply.reply_to.as_deref()),
         ("98", Some("13"))
     );
-    let review = SubmitReview {
-        event: ReviewEvent::Approve,
-        body: "good".into(),
-    };
+    let review = SubmitReview::new(ReviewEvent::Approve, "good");
     assert_eq!(repo.submit_pr_review(7, &review).await.unwrap().id, "97");
 
     let pull = repo
@@ -2347,10 +2344,7 @@ async fn submits_reviews() {
     let review = repo(&server)
         .submit_pr_review(
             7,
-            &SubmitReview {
-                event: ReviewEvent::RequestChanges,
-                body: "changes please".into(),
-            },
+            &SubmitReview::new(ReviewEvent::RequestChanges, "changes please"),
         )
         .await
         .unwrap();
@@ -2398,6 +2392,7 @@ async fn merge_names_the_head_and_deletes_only_a_branch_of_this_repository() {
                 commit_title: Some("T (#1)".into()),
                 commit_message: None,
                 delete_branch: true,
+                ..Default::default()
             },
         )
         .await

@@ -172,6 +172,39 @@ githarbor mcp --toolset review --read-only       # scope exposed MCP tools (full
 Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of
 automatic `gh`/`glab`/`tea`/`src` config token discovery.
 
+### Merging and reviewing only what was read
+
+Between reading a pull request and merging it, somebody can push. `expected_head_sha` on
+`merge_pull_request` and `submit_pr_review` names the head commit that was read (`PullRequest.head_sha`,
+in full or at least 7 characters). When the head is another commit, nothing is written and the call fails
+with `Error::HeadMoved` (Python `HeadMovedError`, TypeScript `code: "Cancelled"`, CLI
+`--expected-head-sha` with exit code 3), which names the new head.
+
+```bash
+githarbor merge-pr 42 --expected-head-sha 9a41f0c3
+```
+
+Over **MCP** the check is on by default: the server remembers the head it last showed for each pull
+request (`get_pull_request`, `get_pr_context`, `get_pr_diff`, `list_pr_files`, `workspace_current_pr`,
+`get_workspace_brief`) and merges or approves only that one. An agent that never looked at the pull
+request is refused until it reads it, passes `expected_head_sha`, or passes `check_head: false`. Plain
+comments and change requests are only checked when a SHA is passed.
+
+Where the forge compares the head itself, a push cannot slip in. Elsewhere githarbor reads the head right
+before the write, and a push within that moment (one or two requests) goes unnoticed:
+
+| Forge | Merge | Review |
+|---|---|---|
+| GitHub | checked by the forge | read before; the review names the commit |
+| GitLab | checked by the forge | approval: checked by the forge; notes: read before |
+| Gitea / Forgejo | checked by the forge | read before; the review names the commit |
+| GitCafe | checked by the forge | checked by the forge |
+| Azure DevOps | checked by the forge | read before |
+| Cursor Origin | checked by the forge | filed on exactly the version that was read |
+| TanStack Source | checked by the forge | read before |
+| Bitbucket Cloud | read before | read before |
+| Gitly | no merges | `NotSupported`: it reports no head commit |
+
 ### GitCafe (`gitcafe` feature)
 
 `https://git.cafe/<owner>/<repo>` URLs (also `.../pull/<n>`, `.../issues/<n>`, SSH remotes) open

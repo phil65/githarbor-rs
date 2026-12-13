@@ -960,14 +960,17 @@ impl JsRepository {
         number: u32,
         event: String,
         body: Option<String>,
+        options: Option<JsSubmitReviewOptions>,
     ) -> napi::Result<JsComment> {
         let event: ReviewEvent = event.parse().map_err(to_napi_err)?;
+        let options = options.unwrap_or_default();
         self.inner
             .submit_pr_review(
                 u64::from(number),
                 &SubmitReview {
                     event,
                     body: body.unwrap_or_default(),
+                    expected_head_sha: options.expected_head_sha,
                 },
             )
             .await
@@ -994,6 +997,7 @@ impl JsRepository {
                     commit_title: o.commit_title,
                     commit_message: o.commit_message,
                     delete_branch: o.delete_branch.unwrap_or(false),
+                    expected_head_sha: o.expected_head_sha,
                 },
             )
             .await

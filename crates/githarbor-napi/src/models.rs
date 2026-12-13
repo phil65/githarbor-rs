@@ -851,6 +851,17 @@ pub struct JsMergePullRequestInput {
     pub commit_title: Option<String>,
     pub commit_message: Option<String>,
     pub delete_branch: Option<bool>,
+    /// Merge only this head commit (full SHA or at least 7 characters); another head rejects with
+    /// the `code` `Cancelled`.
+    pub expected_head_sha: Option<String>,
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSubmitReviewOptions {
+    /// Review only this head commit (full SHA or at least 7 characters); another head rejects with
+    /// the `code` `Cancelled`.
+    pub expected_head_sha: Option<String>,
 }
 
 #[napi(object)]

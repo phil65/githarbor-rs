@@ -104,6 +104,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
             repo,
             method,
             delete_branch,
+            expected_head_sha,
         } => {
             open_repo(repo, cli)
                 .await?
@@ -112,6 +113,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                     &MergePullRequest {
                         method: *method,
                         delete_branch: *delete_branch,
+                        expected_head_sha: expected_head_sha.clone(),
                         ..Default::default()
                     },
                 )

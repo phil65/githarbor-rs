@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinSet;
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_head, confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, cli_host, encode_file_path, encode_segment, resolve_token,
 };
@@ -842,6 +843,10 @@ impl ForgeRepository for TanStackSourceRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1675,6 +1680,8 @@ impl ForgeRepository for TanStackSourceRepository {
     }
 
     /// Submitting a review also publishes the caller's pending review comments, if there are any.
+    ///
+    /// The forge checks the head only for line comments, so it is read right before the write.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let verdict = match req.event {
             ReviewEvent::Approve => "approved",
@@ -1683,10 +1690,20 @@ impl ForgeRepository for TanStackSourceRepository {
         };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
         let body = json!({ "verdict": verdict, "body": req.body });
+        confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let created: SrcCreatedComment = self.create(&path, &body).await?;
         Ok(self
             .posted_comment(number, true, created.id, &req.body, None)
             .await)
+    }
+
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        Ok(self.raw_pull(number).await?.head_sha)
     }
 
     /// Merges exactly the head commit that the pull request has now. In a stack, the linked pull
@@ -1698,6 +1715,11 @@ impl ForgeRepository for TanStackSourceRepository {
         let head = pull.head_sha.filter(|s| !s.is_empty()).ok_or_else(|| {
             Error::Validation(format!("pull request #{number} has no known head commit"))
         })?;
+        let pinned = req
+            .expected_head_sha
+            .as_deref()
+            .map(|expected| confirm_head(expected, Some(&head), number))
+            .transpose()?;
         let mut body = json!({
             "merge_method": match req.method {
                 MergeMethod::Merge => "merge",
@@ -1717,7 +1739,13 @@ impl ForgeRepository for TanStackSourceRepository {
             body["delete_branch"] = json!(true);
         }
         let path = self.repo_path(&format!("/pulls/{number}/merge"));
-        let answer = self.write("PUT", &path, &body).await?;
+        let answer = explain_refusal(
+            self.write("PUT", &path, &body).await,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         // A refusal has an error status, so only an explicit `false` speaks against a success.
         if answer["merged"] == json!(false) {
             return Err(Error::Validation(format!(

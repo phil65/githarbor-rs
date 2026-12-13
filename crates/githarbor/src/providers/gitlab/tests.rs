@@ -744,16 +744,10 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
         "Line comment"
     );
     assert_eq!(
-        repo.submit_pr_review(
-            14,
-            &SubmitReview {
-                event: ReviewEvent::Approve,
-                body: "Looks good".into(),
-            }
-        )
-        .await
-        .unwrap()
-        .body,
+        repo.submit_pr_review(14, &SubmitReview::new(ReviewEvent::Approve, "Looks good"))
+            .await
+            .unwrap()
+            .body,
         "Looks good"
     );
     repo.merge_pull_request(

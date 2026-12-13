@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
     encode_segment as encode_id, graphql_errors, resolve_token,
@@ -28,6 +29,9 @@ use crate::model::{
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
+
+/// How GitLab refuses to merge or approve another head than `sha`.
+const SHA_MISMATCH: &str = "sha does not match head";
 
 /// GitLab & self-hosted GitLab REST v4 repository provider.
 pub struct GitLabRepository {
@@ -207,6 +211,10 @@ impl ForgeRepository for GitLabRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -947,10 +955,22 @@ impl ForgeRepository for GitLabRepository {
             })
     }
 
+    /// An approval names the expected head, which GitLab checks itself. Other reviews are notes,
+    /// where the head is read right before the write.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        let expected = req.expected_head_sha.as_deref();
         if matches!(req.event, ReviewEvent::Approve) {
+            let sha = sha_to_send(expected, number, self.get_pr_head_sha(number)).await?;
+            let body = sha.as_ref().map(|sha| serde_json::json!({ "sha": sha }));
             let approve_path = self.project_path(&format!("/merge_requests/{number}/approve"));
-            self.http.post_empty(&approve_path, None).await?;
+            let approved = self.http.post_empty(&approve_path, body.as_ref()).await;
+            explain_refusal(
+                approved,
+                sha.as_deref(),
+                Some(SHA_MISMATCH),
+                self.get_pr_head_sha(number),
+            )
+            .await?;
             if req.body.trim().is_empty() {
                 return Ok(Comment {
                     id: format!("approve-{number}"),
@@ -977,6 +997,8 @@ impl ForgeRepository for GitLabRepository {
                     url: None,
                 });
             }
+        } else {
+            confirm_if_expected(expected, number, self.get_pr_head_sha(number)).await?;
         }
         let body_text = if matches!(req.event, ReviewEvent::RequestChanges)
             && !req.body.starts_with("Changes requested:")
@@ -1003,7 +1025,15 @@ impl ForgeRepository for GitLabRepository {
             merge_commit_message: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             squash_commit_message: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sha: Option<String>,
         }
+        let sha = sha_to_send(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let combined_message = match (
             req.commit_title.as_deref().filter(|s| !s.is_empty()),
             req.commit_message.as_deref().filter(|s| !s.is_empty()),
@@ -1015,7 +1045,8 @@ impl ForgeRepository for GitLabRepository {
         };
         let is_squash = matches!(req.method, MergeMethod::Squash);
         let path = self.project_path(&format!("/merge_requests/{number}/merge"));
-        self.http
+        let merged = self
+            .http
             .put_empty(
                 &path,
                 &Body {
@@ -1025,9 +1056,17 @@ impl ForgeRepository for GitLabRepository {
                         .then_some(combined_message.clone())
                         .flatten(),
                     squash_commit_message: is_squash.then_some(combined_message).flatten(),
+                    sha: sha.clone(),
                 },
             )
-            .await
+            .await;
+        explain_refusal(
+            merged,
+            sha.as_deref(),
+            Some(SHA_MISMATCH),
+            self.get_pr_head_sha(number),
+        )
+        .await
     }
 
     async fn get_release(&self, tag: &str) -> Result<Release> {

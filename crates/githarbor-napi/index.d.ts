@@ -96,7 +96,7 @@ export declare class Repository {
   listPrFiles(number: number): Promise<Array<JsDiffFile>>
   getPrDiff(number: number): Promise<string>
   listPrComments(number: number): Promise<Array<JsComment>>
-  submitPrReview(number: number, event: string, body?: string | undefined | null): Promise<JsComment>
+  submitPrReview(number: number, event: string, body?: string | undefined | null, options?: JsSubmitReviewOptions | undefined | null): Promise<JsComment>
   mergePullRequest(number: number, options?: JsMergePullRequestInput | undefined | null): Promise<void>
   createRelease(input: JsCreateReleaseInput): Promise<JsRelease>
   uploadReleaseAsset(input: JsUploadReleaseAssetInput): Promise<JsAsset>
@@ -458,6 +458,11 @@ export interface JsMergePullRequestInput {
   commitTitle?: string
   commitMessage?: string
   deleteBranch?: boolean
+  /**
+   * Merge only this head commit (full SHA or at least 7 characters); another head rejects with
+   * the `code` `Cancelled`.
+   */
+  expectedHeadSha?: string
 }
 
 export interface JsMilestone {
@@ -636,6 +641,14 @@ export interface JsStatusCheck {
   targetUrl?: string
   createdAt?: string
   updatedAt?: string
+}
+
+export interface JsSubmitReviewOptions {
+  /**
+   * Review only this head commit (full SHA or at least 7 characters); another head rejects with
+   * the `code` `Cancelled`.
+   */
+  expectedHeadSha?: string
 }
 
 export interface JsTag {

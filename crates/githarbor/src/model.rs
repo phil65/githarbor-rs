@@ -837,6 +837,11 @@ pub struct MergePullRequest {
     pub commit_title: Option<String>,
     pub commit_message: Option<String>,
     pub delete_branch: bool,
+    /// Merge only this head commit: the one that was read. A full SHA or a prefix of at least 7
+    /// characters; when the head is another commit, nothing is merged
+    /// ([`Error::HeadMoved`](crate::Error::HeadMoved)).
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
 }
 
 /// Review decision for a pull / merge request review.
@@ -870,6 +875,27 @@ impl FromStr for ReviewEvent {
 pub struct SubmitReview {
     pub event: ReviewEvent,
     pub body: String,
+    /// Review only this head commit: the one that was read. A full SHA or a prefix of at least 7
+    /// characters; when the head is another commit, nothing is written
+    /// ([`Error::HeadMoved`](crate::Error::HeadMoved)).
+    #[serde(default)]
+    pub expected_head_sha: Option<String>,
+}
+
+impl SubmitReview {
+    pub fn new(event: ReviewEvent, body: impl Into<String>) -> Self {
+        Self {
+            event,
+            body: body.into(),
+            expected_head_sha: None,
+        }
+    }
+
+    /// Review only this head commit, see [`SubmitReview::expected_head_sha`].
+    pub fn with_expected_head(mut self, sha: impl Into<String>) -> Self {
+        self.expected_head_sha = Some(sha.into());
+        self
+    }
 }
 
 /// Partial update for an existing issue.

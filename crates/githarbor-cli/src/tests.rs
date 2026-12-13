@@ -479,3 +479,54 @@ async fn cli_parity_comment_threads_watch_run_and_completions() {
     }
     assert_eq!(std::fs::read(&dl_dest).unwrap(), b"zipbin");
 }
+
+#[tokio::test]
+async fn cli_merge_and_review_take_the_expected_head() {
+    let server = MockServer::start().await;
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 7, "title": "T", "state": "open",
+            "head": { "ref": "feat", "sha": head }, "base": { "ref": "main" }
+        })))
+        .mount(&server)
+        .await;
+    let sha = wiremock::matchers::body_partial_json;
+    Mock::given(method("PUT"))
+        .and(path("/repos/phil65/githarbor/pulls/7/merge"))
+        .and(sha(serde_json::json!({ "sha": head })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/pulls/7/reviews"))
+        .and(sha(serde_json::json!({ "commit_id": head })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let run = async |command: &[&str], expected: &str| {
+        let common = [
+            "--repo",
+            "https://github.com/phil65/githarbor",
+            "--base-url",
+            &uri,
+            "--no-cli-credentials",
+            "--expected-head-sha",
+            expected,
+        ];
+        let args = ["githarbor"].iter().chain(command).chain(&common);
+        crate::run(Cli::parse_from(args)).await
+    };
+    for command in [&["merge-pr", "7"][..], &["review-pr", "7", "approve"]] {
+        run(command, &head[..8]).await.unwrap();
+        let error = run(command, "fedcba98").await.unwrap_err();
+        assert!(error.to_string().contains(head), "{error}");
+        assert_eq!(crate::exit_code(error.as_ref()), 3);
+        let error = run(command, "main").await.unwrap_err();
+        assert_eq!(crate::exit_code(error.as_ref()), 1);
+    }
+}

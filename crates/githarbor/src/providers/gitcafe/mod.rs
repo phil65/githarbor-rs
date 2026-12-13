@@ -19,6 +19,7 @@ use tokio::sync::OnceCell;
 
 use crate::commit_author::{git_config_value, resolve_commit_author};
 use crate::error::{Error, Result};
+use crate::head::{confirm_head, explain_refusal};
 use crate::http::{AuthScheme, HttpClient, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -741,6 +742,10 @@ impl ForgeRepository for GitCafeRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1779,6 +1784,11 @@ impl ForgeRepository for GitCafeRepository {
         let head = pull
             .head_oid
             .ok_or_else(|| Error::Validation("pull request head is not observed yet".into()))?;
+        let pinned = req
+            .expected_head_sha
+            .as_deref()
+            .map(|expected| confirm_head(expected, Some(&head), number))
+            .transpose()?;
         let verdict = match req.event {
             ReviewEvent::Approve => "approve",
             ReviewEvent::RequestChanges => "request_changes",
@@ -1793,10 +1803,17 @@ impl ForgeRepository for GitCafeRepository {
         if !req.body.is_empty() {
             body["body"] = json!(req.body);
         }
-        let receipt: CafeReviewReceipt = self
+        let receipt: Result<CafeReviewReceipt> = self
             .http
             .post_json(&self.repo_path(&format!("/pulls/{number}/reviews")), &body)
-            .await?;
+            .await;
+        let receipt = explain_refusal(
+            receipt,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         Ok(Comment {
             url: Some(format!("{}/pull/{number}", self.repo_url())),
             id: receipt.id,
@@ -1820,6 +1837,11 @@ impl ForgeRepository for GitCafeRepository {
             .head_oid
             .clone()
             .ok_or_else(|| Error::Validation("pull request head is not observed yet".into()))?;
+        let pinned = req
+            .expected_head_sha
+            .as_deref()
+            .map(|expected| confirm_head(expected, Some(&head), number))
+            .transpose()?;
         let base = if pull.merge_route.as_deref() == Some("provider") {
             pull.observed_base_oid
                 .clone()
@@ -1839,10 +1861,17 @@ impl ForgeRepository for GitCafeRepository {
             "baseOid": base,
             "strategy": strategy,
         });
-        let outcome: CafeMergeOutcome = self
+        let outcome: Result<CafeMergeOutcome> = self
             .http
             .post_json(&self.repo_path(&format!("/pulls/{number}/merge")), &body)
-            .await?;
+            .await;
+        let outcome = explain_refusal(
+            outcome,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         self.wait_merge(number, outcome).await?;
         if req.delete_branch
             && !pull.is_cross_fork

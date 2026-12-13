@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_head, confirm_if_expected, explain_refusal};
 use crate::http::{HttpClient, encode_segment};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -484,6 +485,10 @@ impl ForgeRepository for AzureDevOpsRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1191,20 +1196,31 @@ impl ForgeRepository for AzureDevOpsRepository {
     }
 
     /// A review is a vote (approve: 10, request changes: -5 "wait for author") plus, when there is
-    /// a text, a comment thread.
+    /// a text, a comment thread. Neither has a check of the head commit: it is read right before
+    /// the write, and a push in between is not noticed.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let has_body = !req.body.trim().is_empty();
         let (vote, label) = match req.event {
             ReviewEvent::Approve => (10, "Approved"),
             ReviewEvent::RequestChanges => (-5, "Waiting for author"),
-            ReviewEvent::Comment if has_body => {
-                return self.add_pr_comment(number, &req.body).await;
-            }
+            ReviewEvent::Comment if has_body => (0, ""),
             ReviewEvent::Comment => {
                 return Err(Error::Validation("a comment review needs a body".into()));
             }
         };
+        let confirm = || {
+            confirm_if_expected(
+                req.expected_head_sha.as_deref(),
+                number,
+                self.get_pr_head_sha(number),
+            )
+        };
+        if req.event == ReviewEvent::Comment {
+            confirm().await?;
+            return self.add_pr_comment(number, &req.body).await;
+        }
         let viewer = self.viewer().await?;
+        confirm().await?;
         let path = self.pull_path(
             number,
             &format!("/reviewers/{}", encode_segment(&viewer.id)),
@@ -1225,6 +1241,11 @@ impl ForgeRepository for AzureDevOpsRepository {
             reply_to: None,
             url: None,
         })
+    }
+
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        let raw = self.raw_pull(number).await?;
+        self.current_head(&raw).await
     }
 
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
@@ -1248,7 +1269,15 @@ impl ForgeRepository for AzureDevOpsRepository {
                 raw.status
             )));
         }
-        let Some(head) = raw.head_sha() else {
+        // Right after a push, `lastMergeSourceCommit` is still the previous head.
+        let pinned = match req.expected_head_sha.as_deref() {
+            Some(expected) => {
+                let head = self.current_head(&raw).await?;
+                Some(confirm_head(expected, head.as_deref(), number)?)
+            }
+            None => None,
+        };
+        let Some(head) = pinned.as_deref().or(raw.head_sha()) else {
             return Err(Error::Validation(format!(
                 "Azure DevOps has not prepared the merge of pull request #{number} yet"
             )));
@@ -1265,10 +1294,17 @@ impl ForgeRepository for AzureDevOpsRepository {
             "lastMergeSourceCommit": { "commitId": head },
             "completionOptions": options,
         });
-        let updated: AzPullRequest = self
+        let updated: Result<AzPullRequest> = self
             .http
             .patch_json(&self.pull_path(number, ""), &body)
-            .await?;
+            .await;
+        let updated = explain_refusal(
+            updated,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         self.wait_completed(updated).await
     }
 

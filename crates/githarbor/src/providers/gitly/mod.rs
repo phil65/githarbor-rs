@@ -89,6 +89,10 @@ impl ForgeRepository for GitlyRepository {
         &self.repo_ref.name
     }
 
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             workflows: false,
@@ -622,6 +626,11 @@ impl ForgeRepository for GitlyRepository {
         if req.event != ReviewEvent::Approve {
             return Err(not_supported(
                 "submit_pr_review (only approve is supported)",
+            ));
+        }
+        if req.expected_head_sha.is_some() {
+            return Err(not_supported(
+                "expected_head_sha (pull requests report no head commit)",
             ));
         }
         let path = self.repo_path(&format!("/pulls/{number}/approve"));

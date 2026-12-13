@@ -1548,10 +1548,7 @@ async fn submit_review() {
     let review = repo(&server)
         .submit_pr_review(
             17,
-            &SubmitReview {
-                event: ReviewEvent::RequestChanges,
-                body: "Two anchors need attention.".into(),
-            },
+            &SubmitReview::new(ReviewEvent::RequestChanges, "Two anchors need attention."),
         )
         .await
         .unwrap();

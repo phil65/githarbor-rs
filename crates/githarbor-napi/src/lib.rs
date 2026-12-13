@@ -20,6 +20,8 @@ pub(crate) fn to_napi_err(err: githarbor::Error) -> NapiError {
         githarbor::Error::Validation(_)
         | githarbor::Error::InvalidUrl(_)
         | githarbor::Error::Diff(_) => Status::InvalidArg,
+        // Its own `code`, as that is all that JavaScript sees next to the message.
+        githarbor::Error::HeadMoved { .. } => Status::Cancelled,
         _ => Status::GenericFailure,
     };
     NapiError::new(status, err.to_string())

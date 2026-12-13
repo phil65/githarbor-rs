@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::commit_author::{git_config_value, resolve_commit_author};
 use crate::error::{Error, Result};
+use crate::head::{confirm_head, explain_refusal, parse_expected};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -257,6 +258,16 @@ impl CursorOriginRepository {
             .get_json(&self.repo_path(&format!("/pulls/{number}")), &[])
             .await;
         self.explain_mirror(result, MIRROR_PULLS).await
+    }
+
+    /// Number of the version with this head. Reviews and inline comments anchor to a version, not
+    /// to a commit.
+    fn version_of(&self, pull: &OriginPull, head: &str) -> Result<u64> {
+        pull.version_at(head).ok_or_else(|| {
+            Error::Validation(format!(
+                "Origin has no pull request version for the head commit {head} yet"
+            ))
+        })
     }
 
     async fn git_ref(&self, name: &str) -> Result<OriginGitRef> {
@@ -559,6 +570,10 @@ impl ForgeRepository for CursorOriginRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1407,46 +1422,56 @@ impl ForgeRepository for CursorOriginRepository {
             "body": req.body,
             "inline": { "path": req.path, "side": "right", "startLine": req.line },
         });
-        // Inline comments anchor to a numbered version, not to a commit. Only the latest one is
-        // readable, so a commit id must name the current head.
+        // Only the latest version is readable, so a commit id must name the current head.
         let commit = req.commit_id.trim();
         if !commit.is_empty() {
             let pull = self.raw_pull(req.number).await?;
-            let version = pull
-                .version
-                .as_ref()
-                .filter(|v| {
-                    v.head_sha
-                        .as_deref()
-                        .is_some_and(|h| h.eq_ignore_ascii_case(commit))
-                })
-                .and_then(|v| v.number)
-                .ok_or_else(|| {
-                    Error::Validation(format!(
-                        "{commit} is not the current head of pull request #{}",
-                        req.number
-                    ))
-                })?;
+            let version = pull.version_at(commit).ok_or_else(|| {
+                Error::Validation(format!(
+                    "{commit} is not the current head of pull request #{}",
+                    req.number
+                ))
+            })?;
             body["versionNumber"] = json!(version.to_string());
         }
         self.create_comment(req.number, &body).await
     }
 
+    /// A review is about a numbered version, so with an expected head a push in between cannot
+    /// turn it into one of commits that nobody read.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let verdict = match req.event {
             ReviewEvent::Approve => "approve",
             ReviewEvent::RequestChanges => "request_changes",
             ReviewEvent::Comment => "comment",
         };
+        let mut body = json!({ "verdict": verdict, "body": req.body });
+        let mut pinned = None;
+        if let Some(ref expected) = req.expected_head_sha {
+            parse_expected(expected)?;
+            let pull = self.raw_pull(number).await?;
+            let head = confirm_head(expected, pull.head_sha(), number)?;
+            body["versionNumber"] = json!(self.version_of(&pull, &head)?.to_string());
+            pinned = Some(head);
+        }
         let result: Result<OriginReview> = self
             .http
-            .post_json(
-                &self.repo_path(&format!("/pulls/{number}/reviews")),
-                &json!({ "verdict": verdict, "body": req.body }),
-            )
+            .post_json(&self.repo_path(&format!("/pulls/{number}/reviews")), &body)
             .await;
+        // An app may not approve a version that is not the latest.
+        let result = explain_refusal(
+            result,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await;
         let raw = self.explain_mirror(result, MIRROR_PULLS).await?;
         Ok(raw.into_model(self.pull_url(number)))
+    }
+
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        Ok(self.raw_pull(number).await?.head_sha().map(str::to_string))
     }
 
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
@@ -1463,6 +1488,11 @@ impl ForgeRepository for CursorOriginRepository {
             .head_sha()
             .ok_or_else(|| Error::Validation(format!("pull request #{number} has no head commit")))?
             .to_string();
+        let pinned = req
+            .expected_head_sha
+            .as_deref()
+            .map(|expected| confirm_head(expected, Some(&head), number))
+            .transpose()?;
         // Origin lands a stacked pull request together with every open one below it. Merging more
         // than was asked for is refused.
         if let Some(parent) = pull
@@ -1485,6 +1515,13 @@ impl ForgeRepository for CursorOriginRepository {
                 Some(&json!({ "mergeMethod": method, "expectedHeadSha": head })),
             )
             .await;
+        let result = explain_refusal(
+            result,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await;
         self.explain_mirror(result, MIRROR_PULLS).await?;
         // Origin has no forks, so the head branch is always this repository's own.
         let branch = pull.head_branch();

@@ -14,6 +14,12 @@ class NotFoundError(GitHarborError): ...
 class NotSupportedError(GitHarborError): ...
 class ValidationError(GitHarborError): ...
 
+class HeadMovedError(GitHarborError):
+    """The head of the pull request is not `expected_head_sha`: read it again."""
+
+    expected: str
+    actual: str | None
+
 class Capabilities:
     workflows: bool
     commit_search: bool
@@ -557,6 +563,8 @@ class Repository:
         number: int,
         event: Literal["approve", "request_changes", "comment"],
         body: str = "",
+        *,
+        expected_head_sha: str | None = None,
     ) -> Comment: ...
     async def merge_pull_request(
         self,
@@ -566,6 +574,7 @@ class Repository:
         commit_title: str | None = None,
         commit_message: str | None = None,
         delete_branch: bool = False,
+        expected_head_sha: str | None = None,
     ) -> None: ...
     async def create_release(
         self,

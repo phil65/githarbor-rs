@@ -580,16 +580,10 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
     assert_eq!(repo.list_pr_files(40).await.unwrap().len(), 1);
     assert!(repo.get_pr_diff(40).await.unwrap().contains("a.txt"));
     assert_eq!(
-        repo.submit_pr_review(
-            40,
-            &SubmitReview {
-                event: ReviewEvent::Approve,
-                body: "Approved!".into(),
-            }
-        )
-        .await
-        .unwrap()
-        .body,
+        repo.submit_pr_review(40, &SubmitReview::new(ReviewEvent::Approve, "Approved!"))
+            .await
+            .unwrap()
+            .body,
         "Approved!"
     );
     repo.merge_pull_request(

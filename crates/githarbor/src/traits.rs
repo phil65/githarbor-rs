@@ -21,6 +21,8 @@ pub trait ForgeRepository: Send + Sync {
     fn forge(&self) -> ForgeKind;
     fn owner(&self) -> &str;
     fn name(&self) -> &str;
+    /// Scheme, host and port of the forge's web pages.
+    fn web_base_url(&self) -> &str;
     fn capabilities(&self) -> Capabilities;
 
     async fn get_info(&self) -> Result<RepoInfo>;
@@ -126,6 +128,10 @@ pub trait ForgeRepository: Send + Sync {
     ) -> Result<()>;
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment>;
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment>;
+    /// Head commit of a pull / merge request, `None` when the forge reports none.
+    async fn get_pr_head_sha(&self, number: u64) -> Result<Option<String>> {
+        Ok(self.get_pull_request(number).await?.head_sha)
+    }
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()>;
 
     async fn get_release(&self, tag: &str) -> Result<Release>;

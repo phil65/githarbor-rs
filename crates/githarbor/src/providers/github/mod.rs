@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
     graphql_errors, header_map, resolve_token, retry_at_from_headers,
@@ -144,6 +145,10 @@ impl ForgeRepository for GitHubRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -989,11 +994,15 @@ impl ForgeRepository for GitHubRepository {
         Ok(raw.into_model())
     }
 
+    /// GitHub has no check of the head for a review: `commit_id` only says which commit it is
+    /// about. So the head is read right before the write, and a push in between is not noticed.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         #[derive(Serialize)]
         struct Body<'a> {
             event: &'static str,
             body: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            commit_id: Option<String>,
         }
         #[derive(Deserialize)]
         struct ReviewResp {
@@ -1008,6 +1017,12 @@ impl ForgeRepository for GitHubRepository {
             ReviewEvent::RequestChanges => "REQUEST_CHANGES",
             ReviewEvent::Comment => "COMMENT",
         };
+        let commit_id = confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
         let resp: ReviewResp = self
             .http
@@ -1016,6 +1031,7 @@ impl ForgeRepository for GitHubRepository {
                 &Body {
                     event,
                     body: &req.body,
+                    commit_id,
                 },
             )
             .await?;
@@ -1041,6 +1057,8 @@ impl ForgeRepository for GitHubRepository {
             commit_title: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             commit_message: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sha: Option<&'a str>,
         }
         #[derive(Deserialize)]
         struct PrBranches {
@@ -1048,6 +1066,12 @@ impl ForgeRepository for GitHubRepository {
             base: GhPrBranch,
         }
 
+        let sha = sha_to_send(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let head_branch_to_delete = if req.delete_branch {
             let pr_path = self.repo_path(&format!("/pulls/{number}"));
             let pr: PrBranches = self.http.get_json(&pr_path, &[]).await?;
@@ -1064,16 +1088,25 @@ impl ForgeRepository for GitHubRepository {
             MergeMethod::Rebase => "rebase",
         };
         let path = self.repo_path(&format!("/pulls/{number}/merge"));
-        self.http
+        let merged = self
+            .http
             .put_empty(
                 &path,
                 &Body {
                     merge_method,
                     commit_title: req.commit_title.as_deref(),
                     commit_message: req.commit_message.as_deref(),
+                    sha: sha.as_deref(),
                 },
             )
-            .await?;
+            .await;
+        explain_refusal(
+            merged,
+            sha.as_deref(),
+            Some("head branch was modified"),
+            self.get_pr_head_sha(number),
+        )
+        .await?;
 
         if let Some(head_ref) = head_branch_to_delete {
             let ref_path =

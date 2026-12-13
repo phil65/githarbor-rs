@@ -352,6 +352,7 @@ pub(crate) async fn run_comment_and_mutation_commands(
             event,
             body,
             repo,
+            expected_head_sha,
         } => {
             let r = open_repo(repo, cli).await?;
             let c = r
@@ -360,6 +361,7 @@ pub(crate) async fn run_comment_and_mutation_commands(
                     &SubmitReview {
                         event: *event,
                         body: body.clone(),
+                        expected_head_sha: expected_head_sha.clone(),
                     },
                 )
                 .await?;

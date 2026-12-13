@@ -24,6 +24,14 @@ pub enum Error {
     #[error("validation error: {0}")]
     Validation(String),
 
+    /// The head of a pull request is not the commit that was expected (`expected_head_sha`).
+    #[error("{}", head_moved(.expected, .actual.as_deref()))]
+    HeadMoved {
+        expected: String,
+        /// The head now. `None` when the forge refused without the new head being readable.
+        actual: Option<String>,
+    },
+
     #[error("feature '{feature}' is not supported by {forge}")]
     NotSupported {
         feature: &'static str,
@@ -47,4 +55,15 @@ pub enum Error {
 
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn head_moved(expected: &str, actual: Option<&str>) -> String {
+    let now = match actual {
+        Some(actual) => format!("it is now {actual}"),
+        None => "the forge says it changed".to_string(),
+    };
+    format!(
+        "the head of the pull request is not {expected} any more: {now}. Read the pull request \
+         again before you merge or review it"
+    )
 }

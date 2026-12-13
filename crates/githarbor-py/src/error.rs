@@ -40,8 +40,31 @@ create_exception!(
     "Invalid request parameters or forge validation failure."
 );
 
+create_exception!(
+    githarbor_rs,
+    HeadMovedError,
+    GitHarborError,
+    "The head of the pull request is not `expected_head_sha`. `expected` and `actual` (None when \
+     unknown) name both commits."
+);
+
+/// Set attributes on an exception.
+fn with_attrs(err: PyErr, set: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<()>) -> PyErr {
+    Python::attach(|py| match set(err.value(py).as_any()) {
+        Ok(()) => err,
+        Err(failed) => failed,
+    })
+}
+
 pub fn err_to_py(err: Error) -> PyErr {
+    let message = err.to_string();
     match err {
+        Error::HeadMoved { expected, actual } => {
+            with_attrs(HeadMovedError::new_err(message), |e| {
+                e.setattr("expected", expected)?;
+                e.setattr("actual", actual)
+            })
+        }
         Error::Auth(msg) => AuthError::new_err(msg),
         Error::RateLimited { message, .. } => RateLimitError::new_err(message),
         Error::NotFound(msg) => NotFoundError::new_err(msg),
@@ -51,7 +74,7 @@ pub fn err_to_py(err: Error) -> PyErr {
         Error::Validation(msg) | Error::InvalidUrl(msg) | Error::Diff(msg) => {
             ValidationError::new_err(msg)
         }
-        other => GitHarborError::new_err(other.to_string()),
+        _ => GitHarborError::new_err(message),
     }
 }
 
@@ -63,5 +86,6 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NotFoundError", py.get_type::<NotFoundError>())?;
     m.add("NotSupportedError", py.get_type::<NotSupportedError>())?;
     m.add("ValidationError", py.get_type::<ValidationError>())?;
+    m.add("HeadMovedError", py.get_type::<HeadMovedError>())?;
     Ok(())
 }

@@ -861,6 +861,13 @@ impl OriginPull {
             .or(from_version.filter(|s| !s.is_empty()))
     }
 
+    /// Number of the latest version, if `commit` is its head.
+    pub(super) fn version_at(&self, commit: &str) -> Option<u64> {
+        let version = self.version.as_ref()?;
+        let head = version.head_sha.as_deref()?;
+        version.number.filter(|_| head.eq_ignore_ascii_case(commit))
+    }
+
     pub(super) fn head_branch(&self) -> &str {
         Self::ref_name(self.head.as_ref())
     }

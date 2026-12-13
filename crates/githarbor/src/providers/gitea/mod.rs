@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::head::{confirm_if_expected, explain_refusal, sha_to_send};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -109,6 +110,10 @@ impl ForgeRepository for GiteaRepository {
 
     fn name(&self) -> &str {
         &self.repo_ref.name
+    }
+
+    fn web_base_url(&self) -> &str {
+        &self.repo_ref.web_base_url
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -895,11 +900,15 @@ impl ForgeRepository for GiteaRepository {
         })
     }
 
+    /// The forge does not refuse a review of an older commit (it marks an approval as stale), so
+    /// the head is read right before the write.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         #[derive(Serialize)]
         struct Body<'a> {
             event: &'static str,
             body: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            commit_id: Option<String>,
         }
         #[derive(Deserialize)]
         struct ReviewResp {
@@ -914,6 +923,12 @@ impl ForgeRepository for GiteaRepository {
             ReviewEvent::RequestChanges => "REQUEST_CHANGES",
             ReviewEvent::Comment => "COMMENT",
         };
+        let commit_id = confirm_if_expected(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
         let resp: ReviewResp = self
             .http
@@ -922,6 +937,7 @@ impl ForgeRepository for GiteaRepository {
                 &Body {
                     event,
                     body: &req.body,
+                    commit_id,
                 },
             )
             .await?;
@@ -946,7 +962,15 @@ impl ForgeRepository for GiteaRepository {
             #[serde(rename = "MergeMessageField", skip_serializing_if = "Option::is_none")]
             message: Option<&'a str>,
             delete_branch_after_merge: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            head_commit_id: Option<&'a str>,
         }
+        let sha = sha_to_send(
+            req.expected_head_sha.as_deref(),
+            number,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         let action = match req.method {
             MergeMethod::Merge => "merge",
             MergeMethod::Squash => "squash",
@@ -958,12 +982,20 @@ impl ForgeRepository for GiteaRepository {
             title: req.commit_title.as_deref(),
             message: req.commit_message.as_deref(),
             delete_branch_after_merge: req.delete_branch,
+            head_commit_id: sha.as_deref(),
         })
         .map_err(|e| Error::Decode {
             context: path.clone(),
             message: e.to_string(),
         })?;
-        self.http.post_empty(&path, Some(&val)).await
+        let merged = self.http.post_empty(&path, Some(&val)).await;
+        explain_refusal(
+            merged,
+            sha.as_deref(),
+            Some("head out of date"),
+            self.get_pr_head_sha(number),
+        )
+        .await
     }
 
     async fn get_release(&self, tag: &str) -> Result<Release> {

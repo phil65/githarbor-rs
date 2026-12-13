@@ -8,10 +8,15 @@ pub mod credentials;
 #[cfg(feature = "diff")]
 pub mod diff;
 pub mod error;
+// Every forge but Gitly uses a part of it.
+#[cfg_attr(not(feature = "all"), allow(dead_code))]
+mod head;
 pub mod http;
 pub mod local;
 pub mod model;
 pub mod owner;
+#[cfg(all(test, feature = "all"))]
+mod pinning_tests;
 pub mod providers;
 pub mod repository;
 pub mod traits;

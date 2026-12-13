@@ -444,8 +444,10 @@ class _MockHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(length)
-        if self.path == "/repos/phil65/githarbor/pulls/5/merge":
+        data = json.loads(self.rfile.read(length) or b"{}")
+        if self.path == "/repos/phil65/githarbor/pulls/5/merge" and data.get("sha") == "b" * 40:
+            self._send_json(409, {"message": "Head branch was modified. Review and try again."})
+        elif self.path == "/repos/phil65/githarbor/pulls/5/merge":
             self._send_json(200, {"merged": True})
         else:
             self._send_json(404, {"message": "Not Found"})
@@ -648,6 +650,13 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     review = await gh.submit_pr_review(5, "approve", "Ship it")
     assert review.body == "Ship it"
     await gh.merge_pull_request(5, method="squash")
+    await gh.merge_pull_request(5, expected_head_sha="a" * 40)
+    with pytest.raises(githarbor_rs.HeadMovedError, match="Read the pull request") as moved:
+        await gh.merge_pull_request(5, expected_head_sha="b" * 40)
+    assert moved.value.expected == "b" * 40
+    assert moved.value.actual is None
+    with pytest.raises(githarbor_rs.ValidationError):
+        await gh.submit_pr_review(5, "approve", expected_head_sha="main")
 
     owner = githarbor_rs.open_owner(
         "https://github.com/phil65", base_url=mock_server, token="test-tok"

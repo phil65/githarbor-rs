@@ -1478,10 +1478,7 @@ async fn reviews_post_the_comment_before_the_vote() {
         .mount(&server)
         .await;
     let repo = repo(&server);
-    let review = |event, body: &str| SubmitReview {
-        event,
-        body: body.into(),
-    };
+    let review = |event, body: &str| SubmitReview::new(event, body);
     let posted = repo
         .submit_pr_review(5, &review(ReviewEvent::RequestChanges, "please fix"))
         .await
@@ -1537,6 +1534,7 @@ async fn merge_body(source: Option<Value>, delete_branch: bool) -> Value {
                 commit_title: Some("Title".into()),
                 commit_message: Some("Text".into()),
                 delete_branch,
+                ..Default::default()
             },
         )
         .await

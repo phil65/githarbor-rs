@@ -400,6 +400,9 @@ pub enum Command {
         body: String,
         #[arg(long, default_value = ".")]
         repo: String,
+        /// Refuse when the PR's head is not this commit (full SHA or at least 7 characters).
+        #[arg(long)]
+        expected_head_sha: Option<String>,
     },
     /// Create a new release for a tag.
     CreateRelease {
@@ -451,6 +454,9 @@ pub enum WorkspaceCiCommand {
         method: MergeMethod,
         #[arg(long)]
         delete_branch: bool,
+        /// Refuse when the PR's head is not this commit (full SHA or at least 7 characters).
+        #[arg(long)]
+        expected_head_sha: Option<String>,
     },
     /// Raw authenticated REST escape hatch against the forge API base URL.
     Api {
@@ -777,6 +783,15 @@ pub(crate) fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Box<dyn std
 fn print_completions(shell: Shell) {
     let mut cmd = Cli::command();
     clap_complete::generate(shell, &mut cmd, "githarbor", &mut std::io::stdout());
+}
+
+/// `3` when a pull request's head was not the expected one, so that a script can tell that it only
+/// has to read again; `1` for any other error.
+pub fn exit_code(error: &(dyn std::error::Error + 'static)) -> i32 {
+    match error.downcast_ref() {
+        Some(githarbor::Error::HeadMoved { .. }) => 3,
+        _ => 1,
+    }
 }
 
 pub async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {

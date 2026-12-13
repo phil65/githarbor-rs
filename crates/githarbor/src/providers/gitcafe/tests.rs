@@ -1508,10 +1508,7 @@ async fn pull_request_files_diff_and_review() {
     let review = repo
         .submit_pr_review(
             5,
-            &SubmitReview {
-                event: ReviewEvent::RequestChanges,
-                body: "Please fix".into(),
-            },
+            &SubmitReview::new(ReviewEvent::RequestChanges, "Please fix"),
         )
         .await
         .unwrap();

@@ -758,13 +758,7 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
     assert_eq!(rc.body, "Nit");
 
     let rev = repo
-        .submit_pr_review(
-            20,
-            &SubmitReview {
-                event: ReviewEvent::Approve,
-                body: "LGTM".into(),
-            },
-        )
+        .submit_pr_review(20, &SubmitReview::new(ReviewEvent::Approve, "LGTM"))
         .await
         .unwrap();
     assert_eq!(rev.body, "LGTM");

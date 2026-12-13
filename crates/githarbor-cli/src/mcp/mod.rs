@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod head_tests;
+mod heads;
 mod params;
 mod prompts;
 mod resources;
@@ -36,6 +39,7 @@ use serde::Serialize;
 use tokio::sync::RwLock;
 
 use crate::{is_failed_run, is_terminal_run_status};
+use heads::{HeadCheck, SeenHeads};
 
 const MAX_CACHED_HANDLES: usize = 64;
 const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
@@ -174,6 +178,7 @@ pub struct GitHarborMcp {
     base_opts: ClientOptions,
     repos: RepoCache,
     workspaces: WorkspaceCache,
+    seen_heads: SeenHeads,
     tool_router: ToolRouter<Self>,
 }
 
@@ -211,6 +216,7 @@ impl GitHarborMcp {
             base_opts,
             repos: Arc::new(RwLock::new(HashMap::new())),
             workspaces: Arc::new(RwLock::new(HashMap::new())),
+            seen_heads: SeenHeads::default(),
             tool_router: router,
         }
     }
@@ -675,6 +681,7 @@ impl GitHarborMcp {
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let pr = repo.get_pull_request(p.number).await.map_err(map_err)?;
+        self.seen_heads.saw_pull(&repo, &pr);
         to_tool_json(&pr)
     }
 
@@ -879,7 +886,10 @@ impl GitHarborMcp {
         Parameters(p): Parameters<PrDiffParam>,
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        // Before the diff: a push in between must not count as seen.
+        let head = repo.get_pr_head_sha(p.number).await.ok().flatten();
         let diff = repo.get_pr_diff(p.number).await.map_err(map_err)?;
+        self.seen_heads.saw(&repo, p.number, head);
         Ok(truncate_utf8_with_notice(
             diff,
             p.max_bytes.unwrap_or(DEFAULT_MAX_DIFF_BYTES),
@@ -898,7 +908,10 @@ impl GitHarborMcp {
         Parameters(p): Parameters<NumberParam>,
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        // Before the files: a push in between must not count as seen.
+        let head = repo.get_pr_head_sha(p.number).await.ok().flatten();
         let files = repo.list_pr_files(p.number).await.map_err(map_err)?;
+        self.seen_heads.saw(&repo, p.number, head);
         to_tool_json(&files)
     }
 
@@ -988,12 +1001,23 @@ impl GitHarborMcp {
             .event
             .parse()
             .map_err(|e: githarbor::Error| ToolError::new(e.to_string()))?;
+        let expected_head_sha = self.seen_heads.expected(
+            &repo,
+            p.number,
+            HeadCheck {
+                expected: p.expected_head_sha,
+                check: p.check_head,
+                // A plain comment approves nothing.
+                required: event == ReviewEvent::Approve,
+            },
+        )?;
         let comment = repo
             .submit_pr_review(
                 p.number,
                 &SubmitReview {
                     event,
                     body: p.body,
+                    expected_head_sha,
                 },
             )
             .await
@@ -1019,6 +1043,15 @@ impl GitHarborMcp {
                 .map_err(|e| ToolError::new(e.to_string()))?,
             None => MergeMethod::Merge,
         };
+        let expected_head_sha = self.seen_heads.expected(
+            &repo,
+            p.number,
+            HeadCheck {
+                expected: p.expected_head_sha,
+                check: p.check_head,
+                required: true,
+            },
+        )?;
         repo.merge_pull_request(
             p.number,
             &MergePullRequest {
@@ -1026,6 +1059,7 @@ impl GitHarborMcp {
                 commit_title: p.commit_title,
                 commit_message: p.commit_message,
                 delete_branch: p.delete_branch.unwrap_or(false),
+                expected_head_sha,
             },
         )
         .await
@@ -1219,6 +1253,9 @@ impl GitHarborMcp {
             .resolve_workspace(p.path.as_deref(), p.remote.as_deref())
             .await?;
         let pr = ws.current_pr().await.map_err(map_err)?;
+        if let Some(ref pr) = pr {
+            self.seen_heads.saw_pull(ws.remote(), pr);
+        }
         to_tool_json(&pr)
     }
 
@@ -1876,6 +1913,7 @@ impl GitHarborMcp {
             opts.max_diff_bytes = max;
         }
         let ctx = repo.pr_context(p.number, &opts).await.map_err(map_err)?;
+        self.seen_heads.saw_pull(&repo, &ctx.pr);
         to_tool_json(&ctx)
     }
 
@@ -1937,6 +1975,9 @@ impl GitHarborMcp {
             opts.max_log_bytes_per_job = b;
         }
         let brief = ws.brief(&opts).await.map_err(map_err)?;
+        if let Some(ref pr) = brief.pr {
+            self.seen_heads.saw_pull(ws.remote(), pr);
+        }
         to_tool_json(&brief)
     }
 
