@@ -739,6 +739,17 @@ describe("githarbor-napi", () => {
     expect(cafe.capabilities.languages).toBe(false);
     await expect(cafe.getLanguages()).rejects.toThrow(/not supported/i);
 
+    // Azure DevOps (optional `azure_devops` feature, enabled via `all`)
+    const azure = open(
+      "https://dev.azure.com/contoso/My%20Project/_git/web%20app/pullrequest/3",
+      { baseUrl, token: "azure-bun" },
+    );
+    expect(azure.forge).toBe("azure-devops");
+    expect(azure.owner).toBe("contoso/My Project");
+    expect(azure.name).toBe("web app");
+    expect(azure.capabilities.releases).toBe(false);
+    await expect(azure.listReleases()).rejects.toThrow(/not supported/i);
+
     // Cursor Origin (optional `cursor_origin` feature, enabled via `all`)
     const origin = open("https://cursor.com/codebase/alice/demo/pull/3", {
       baseUrl,

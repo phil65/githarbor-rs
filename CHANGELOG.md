@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Optional Azure DevOps provider (`feature = "azure_devops"`, included in `all`)**:
+  - Adds `ForgeKind::AzureDevOps` (`azure-devops`), `AzureDevOpsRepository` and `AzureDevOpsOwner`
+    for `https://dev.azure.com` and, with an explicit forge, Azure DevOps Server (REST 7.1; personal
+    access token or Microsoft Entra access token, `AZURE_DEVOPS_EXT_PAT` on the default host only).
+    The owner is `organization/project`.
+  - Repository info, languages, branches with policies, tags, commits, compare, files and trees,
+    code search, commit statuses including the policies and statuses of open pull requests, pull
+    requests (create, update, merge, files, unified diff, comments, threads, reviews as votes),
+    work items as issues with comments and reactions, tags as labels, iterations as milestones,
+    pipelines (runs, jobs with steps, logs, artifacts, dispatch, retry of failed jobs, cancel), and
+    `create_pull_request_from_diff`.
+  - All URL forms: `dev.azure.com`, the short form without project, `ssh.dev.azure.com` and
+    `{organization}.visualstudio.com`, with percent-encoded names.
+- Shared HTTP layer: `AuthScheme::Basic`, `HttpClient::patch_bytes`, `HttpClient::for_base_url`, and
+  `HttpClient::with_sign_in_detection`, which reports Azure DevOps sign-in pages as `Error::Auth`.
 - **Optional Cursor Origin provider (`feature = "cursor_origin"`, included in `all`)**:
   - Adds `ForgeKind::CursorOrigin` (`cursor-origin`), `CursorOriginRepository` and
     `CursorOriginOwner` for `https://origin.cursor.com` (REST `https://api.cursor.com/v1/origin`,

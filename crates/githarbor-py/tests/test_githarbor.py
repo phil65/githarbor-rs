@@ -682,6 +682,17 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     with pytest.raises(githarbor_rs.NotSupportedError):
         await cafe.get_languages()
 
+    azure = githarbor_rs.open(
+        "https://dev.azure.com/contoso/My%20Project/_git/web%20app/pullrequest/3",
+        base_url=mock_server,
+        token="azure-py",
+    )
+    assert azure.forge == "azure-devops"
+    assert (azure.owner, azure.name) == ("contoso/My Project", "web app")
+    assert azure.capabilities.releases is False
+    with pytest.raises(githarbor_rs.NotSupportedError):
+        await azure.list_releases()
+
     origin = githarbor_rs.open(
         "https://cursor.com/codebase/alice/demo/pull/3", base_url=mock_server, token="origin-py"
     )

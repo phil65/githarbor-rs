@@ -3,7 +3,7 @@
 ## Overview
 
 `githarbor-rs` is a unified async Rust client for Git hosting forges (**GitHub**, **GitLab**,
-**Gitea / Forgejo / Codeberg**, and optional **Gitly**, **GitCafe** and **Cursor Origin**) with native bindings for **Python**
+**Gitea / Forgejo / Codeberg**, and optional **Gitly**, **GitCafe**, **Azure DevOps** and **Cursor Origin**) with native bindings for **Python**
 (`pyo3`, async-only) and **TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI &
 MCP server**. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the full design and milestones.
 
@@ -11,7 +11,7 @@ MCP server**. See [SPEC.md](SPEC.md) and [PLAN.md](PLAN.md) for the full design 
 
 - `crates/githarbor/` — core Rust library (`error`, `model`, `url`, `local`, `http`, `traits`,
   `repository`, `owner`, `composite`, `diff`, `workspace`, and feature-gated
-  `providers/{github,gitlab,gitea,gitly,gitcafe,cursor_origin}/`).
+  `providers/{github,gitlab,gitea,gitly,gitcafe,azure_devops,cursor_origin}/`).
 - `crates/githarbor-cli/` — `githarbor` CLI binary + `githarbor mcp` stdio MCP server (`rmcp`,
   in `src/mcp/`).
 - `crates/githarbor-py/` — async-only PyO3 bindings (`_githarbor_rs` + typed Python wrapper & stubs).
@@ -62,5 +62,6 @@ syncs can diff directly against upstream.
 | Gitea / Forgejo API | https://gitea.com/api/swagger | REST v1 (`/api/v1`), Gitea `v28.4.0` (`2026-11-15`) & Forgejo `17.0.0-126-64d5b6b+gitea-1.22.0` (`2026-12-06`), `Link` pagination, `/repos/{o}/{r}/*`, `/users/*`, `/orgs/*` | `crates/githarbor/src/providers/gitea/` | `gh api repos/go-gitea/gitea/releases/latest --jq .tag_name` & `curl -s https://codeberg.org/api/v1/version` |
 | Gitly REST API | https://github.com/gitlylabs/gitly | REST v1 (`/api/v1`, optional `gitly` feature), pinned to `gitlylabs/gitly@5caafe986aa6` (`5caafe986aa6445e9b76b422435e8945cad76742`, `2026-12-05`); Bearer auth, form-encoded POST writes | `crates/githarbor/src/providers/gitly/` | `gh api repos/gitlylabs/gitly/commits/master --jq .sha` & diff `api_v1_routes.v`, `repo/branch_routes.v`, `label_routes.v`, `repository_management_routes.v` |
 | GitCafe REST API | https://git.cafe/api/openapi/json | Unversioned REST (`/api`, OpenAPI 3.1 `info.version` `0.0.0`, optional `gitcafe` feature), spec downloaded `2026-12-09` (sha256 `802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0`); Bearer auth, cursor pagination (`after` + body `next`), async push jobs (`refs/creations`, `refs/deletions`, `changesets`), merge operations | `crates/githarbor/src/providers/gitcafe/` | re-download `https://git.cafe/api/openapi/json`, compare its sha256 and diff the `paths` / `components.schemas` used by the provider |
+| Azure DevOps REST API | https://learn.microsoft.com/en-us/rest/api/azure/devops/ | REST `7.1` (optional `azure_devops` feature; the newest released version, `7.2` is a preview; docs view `azure-devops-rest-7.1`, checked `2026-12-13`), preview resources `policy/evaluations` `7.1-preview.1`, `wit/.../comments` `7.1-preview.4`, comment reactions, `projectanalysis/languagemetrics` and `connectionData` `7.1-preview.1`; Basic (PAT) / Bearer (Entra) auth, `x-ms-continuationtoken` or `$top` / `$skip` pagination, code search on `almsearch.dev.azure.com` | `crates/githarbor/src/providers/azure_devops/` | `curl -s -X OPTIONS https://dev.azure.com/dnceng-public/_apis/ \| jq '[.value[] \| select(.area=="git") \| .releasedVersion] \| max'` (the resource list of the live service; a value above `7.1` is a new release); docs as Markdown: `curl -L -H 'accept: text/markdown' <page>?view=azure-devops-rest-7.1` |
 | Cursor Origin API | https://cursor.com/docs/api/origin/openapi.yaml | Early beta `v1alpha1` (`https://api.cursor.com/v1/origin`, optional `cursor_origin` feature), spec downloaded `2026-12-13` (sha256 `98a238452a6cfb2f83d522ffdbb466c3b200c83bef5aa36c7cadefb0b6486aa7`; reference and changelog up to `2026-11-25` at https://docs.grok.com/build/agents-window/api/origin.md, whose own `openapi.yaml` is older than the deployed routes); Bearer auth, `pageToken` / `nextPageToken` pagination, int64 as JSON strings | `crates/githarbor/src/providers/cursor_origin/` | re-download the spec, compare its sha256, diff the `paths` / `components.schemas` used by the provider, and read `…/api/origin/changelog.md` from `2026-11-25` on |
 | MCP | https://modelcontextprotocol.io/specification/latest | Spec `2026-07-28` via `rmcp 3.12.1` (stdio transport, tools, resources, prompts, progress notifications) | `crates/githarbor-cli/src/mcp/` | `gh api repos/modelcontextprotocol/modelcontextprotocol/releases/latest --jq .tag_name` & `crates.io` `rmcp` |

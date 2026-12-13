@@ -34,6 +34,15 @@ pin_sha256 = "802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0"
 code = ["crates/githarbor/src/providers/gitcafe/"]
 
 [[watch]]
+name = "Azure DevOps REST API"
+type = "manual"
+url = "https://learn.microsoft.com/en-us/rest/api/azure/devops/"
+pin = "7.1"
+last_checked = "2026-12-13"
+cadence = "30d"
+code = ["crates/githarbor/src/providers/azure_devops/"]
+
+[[watch]]
 name = "Cursor Origin OpenAPI"
 type = "http-schema"
 url = "https://cursor.com/docs/api/origin/openapi.yaml"

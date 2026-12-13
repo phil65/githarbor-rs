@@ -5,8 +5,8 @@
 > **Gitea / Forgejo**), with native bindings for **Python** (PyO3, async-only) and
 > **TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI & MCP server**.
 > **What it is not:** a 1:1 port of Python `githarbor` or a kitchen-sink wrapper around heavy forge
-> SDKs. Models and methods are redesigned cleanly; providers with mismatched domain concepts (Azure
-> DevOps, Bitbucket) are out of scope for v0.1, and local Git checkouts *augment* remote forges
+> SDKs. Models and methods are redesigned cleanly; what a forge has no equivalent for returns
+> `NotSupported` instead of an approximation, and local Git checkouts *augment* remote forges
 > rather than pretending to be one.
 
 ---
@@ -72,19 +72,21 @@ githarbor-rs/
 | `gitea` | Gitea / Forgejo / Codeberg REST v1 provider | yes |
 | `gitly` | Gitly REST v1 provider | no |
 | `gitcafe` | GitCafe (`git.cafe`) REST provider | no |
+| `azure_devops` | Azure DevOps REST 7.1 provider (`dev.azure.com`, Azure DevOps Server) | no |
 | `cursor_origin` | Cursor Origin (`origin.cursor.com`) REST provider | no |
 | `diff` | Unified diff parsing + `create_pull_request_from_diff` orchestration | yes |
 | `schema` | `schemars::JsonSchema` derives on public models and options | no |
-| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `cursor_origin`, `diff`, `local`, `schema` | — |
+| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `diff`, `local`, `schema` | — |
 
 ### Evaluated and Left Out (v0.1)
 
 - **Forge SDK crates (`octocrab`, `gitlab`, `gitea-sdk-rs`, `forgejo-api`)**: Rejected in favor of
   a shared `reqwest` + `serde` client. Avoids multiple HTTP stacks, large generated model trees,
   compile-time bloat, and version drift across Gitea/Forgejo instances.
-- **Azure DevOps & Bitbucket**: Too many mismatched concepts (project-scoped Work Items instead of
-  repo Issues, no Releases on Bitbucket/Azure, no language breakdown on Azure). Can be revisited
-  later only if demand warrants.
+- **Azure DevOps & Bitbucket**: left out of v0.1 for their mismatched concepts. Azure DevOps was
+  added later as an optional provider: its owner is `organization/project`, work items, tags and
+  iterations stand in for issues, labels and milestones (shared by all repositories of the
+  project), and releases are `NotSupported`.
 - **Local `gix` provider as a `Repository` impl**: Local checkouts lack issues, PRs, releases,
   workflows, and owners. Instead, v0.1 includes a zero-dep `.git/config` remote resolver, and
   optional `gix`-backed local augmentation (e.g. local diff → remote PR) is deferred to v0.2+.

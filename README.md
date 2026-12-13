@@ -1,7 +1,7 @@
 # `githarbor-rs`
 
 Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly**, **GitCafe** (`git.cafe`) and **Cursor Origin** (`origin.cursor.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`) and **Cursor Origin** (`origin.cursor.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
 (`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
@@ -12,7 +12,8 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
   Python `import githarbor_rs` loads in **< 1 ms** (vs. ~600 ms with eager Python forge SDKs).
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
   variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
-  `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`, `CURSOR_AUTH_TOKEN` for `origin.cursor.com`),
+  `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`, `AZURE_DEVOPS_EXT_PAT` for `dev.azure.com`, `CURSOR_AUTH_TOKEN` for
+  `origin.cursor.com`),
   then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), and `tea`
   (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
@@ -50,14 +51,14 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.8" # optional features: "gitly", "gitcafe", "cursor_origin", "local", "schema"
+  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `cursor_origin`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -164,6 +165,45 @@ author, taken (like the `cafe` CLI) from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` 
 workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
 are not available in the GitCafe API and return `NotSupported`.
 
+### Azure DevOps (`azure_devops` feature)
+
+A repository is `organization/project/repository`, so the owner is `organization/project` and the
+name is the repository. These URL forms open the provider (project and repository names are decoded,
+so `My%20Project` is `My Project`):
+
+- `https://dev.azure.com/{org}/{project}/_git/{repo}` (also with `{org}@`, `/pullrequest/{n}`, ...)
+- `https://dev.azure.com/{org}/_git/{repo}`, when the project is named like the repository
+- `git@ssh.dev.azure.com:v3/{org}/{project}/{repo}`
+- `https://{org}.visualstudio.com/[DefaultCollection/]{project}/_git/{repo}`
+
+An Azure DevOps Server (2022.1 or newer) needs `--forge azure-devops` / `ClientOptions::with_forge`.
+The token is a personal access token or a Microsoft Entra access token, passed explicitly or as
+`AZURE_DEVOPS_EXT_PAT` (Azure DevOps Services only). Azure DevOps treats an invalid token on a
+public project like no token at all; where a sign-in is needed, githarbor returns an authentication
+error.
+
+- **Issues are work items.** They belong to the project, so all its repositories share them, and
+  with them the labels (tags) and milestones (iterations). An item is closed when the category of
+  its state is *Completed* or *Removed*. New issues become the type "Issue", or else "Bug", "Task",
+  "User Story" or "Product Backlog Item". Bodies are returned as stored, HTML or Markdown, and
+  always written as Markdown, which Azure DevOps cannot turn back into HTML.
+- **Pull requests**: comment ids are `thread:comment`. Every comment on the pull request starts a
+  thread that can be resolved, so `list_pr_review_threads` also returns those without a file. A
+  review is a vote (request changes: "wait for author"). Merging waits until Azure DevOps has
+  completed the pull request (up to 60 s).
+- **Diffs** are built from the file contents, as there is no endpoint for them; file modes are not
+  reported, so new and deleted files appear as `100644`.
+- **Commit status** combines the statuses of the commit with the build and status policies and the
+  statuses of open pull requests with that head. If those cannot be read, the result is `unknown`.
+- **Pipelines** are the ones that build this repository. Job and artifact ids start with the run id
+  (`run:job`). Only the failed jobs of a run can be run again.
+- Code search needs the Code Search extension and runs on `almsearch.dev.azure.com`, the only other
+  API host that gets the token (besides `*.artifacts.visualstudio.com` for artifact downloads).
+- Commit lists do not contain parents, only `get_commit` does.
+
+Releases, contributors, commit search, creating labels, reactions other than on comments and
+repository descriptions are not available and return `NotSupported`.
+
 ### Cursor Origin (`cursor_origin` feature)
 
 Git remotes (`https://origin.cursor.com/<owner>/<repo>.git`, SSH, and the older `/git/<owner>/...`
@@ -200,7 +240,7 @@ mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
 
-# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe with --features gitcafe;
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe, Azure DevOps;
 # Cursor Origin only its anonymous error answers)
 mbx test -p githarbor --all-features --test live_forges -- --ignored --nocapture
 
