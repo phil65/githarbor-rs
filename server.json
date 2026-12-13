@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.phil65/githarbor",
+  "title": "GitHarbor",
+  "description": "Issues, pull requests, reviews and CI triage on GitHub, GitLab, Gitea / Forgejo and more.",
+  "version": "0.11.0",
+  "websiteUrl": "https://phil65.github.io/githarbor-rs/",
+  "repository": {
+    "url": "https://github.com/phil65/githarbor-rs",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "githarbor-cli",
+      "version": "0.11.0",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

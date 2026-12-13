@@ -198,6 +198,8 @@ automatic `gh`/`glab`/`tea`/`src` config token discovery.
 
 <!-- --8<-- [end:cli] -->
 
+MCP Registry name: `mcp-name: io.github.phil65/githarbor`
+
 ### Merging and reviewing only what was read
 
 <!-- --8<-- [start:merging] -->
