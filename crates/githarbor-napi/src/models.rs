@@ -1291,6 +1291,8 @@ pub struct JsRepoSummary {
     pub open_issue_count: f64,
     pub open_issues: Vec<JsIssueBrief>,
     pub unchanged: bool,
+    /// What could not be read; the matching fields are then empty because of the error.
+    pub warnings: Vec<String>,
 }
 
 impl From<RepoSummary> for JsRepoSummary {
@@ -1310,6 +1312,7 @@ impl From<RepoSummary> for JsRepoSummary {
             open_issue_count: s.open_issue_count as f64,
             open_issues: s.open_issues.into_iter().map(Into::into).collect(),
             unchanged: s.unchanged,
+            warnings: s.warnings,
         }
     }
 }

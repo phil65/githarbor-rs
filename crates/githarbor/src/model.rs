@@ -1240,4 +1240,7 @@ pub struct RepoSummary {
     pub open_issues: Vec<IssueBrief>,
     /// `true` when a REST-only forge skipped per-repo enrichment because `known_updated_at` matched.
     pub unchanged: bool,
+    /// What could not be read. The matching fields are then empty because of the error, not
+    /// because the repository has none.
+    pub warnings: Vec<String>,
 }

@@ -603,6 +603,8 @@ export interface JsRepoSummary {
   openIssueCount: number
   openIssues: Array<JsIssueBrief>
   unchanged: boolean
+  /** What could not be read; the matching fields are then empty because of the error. */
+  warnings: Array<string>
 }
 
 export interface JsReviewThread {

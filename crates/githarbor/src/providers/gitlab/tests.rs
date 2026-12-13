@@ -1074,3 +1074,20 @@ async fn gitlab_owner_list_repository_summaries_graphql() {
     assert_eq!(s.open_prs[0].ci_state, CommitStatusState::Pending);
     assert_eq!(s.open_issue_count, 2);
 }
+
+#[test]
+fn gitlab_confidential_issues_are_private() {
+    let issue = |confidential: serde_json::Value| {
+        let mut raw = serde_json::json!({"iid": 1, "title": "t", "state": "opened"});
+        if !confidential.is_null() {
+            raw["confidential"] = confidential;
+        }
+        serde_json::from_value::<GlIssue>(raw)
+            .unwrap()
+            .into_model()
+            .visibility
+    };
+    assert_eq!(issue(true.into()), Some(crate::Visibility::Private));
+    assert_eq!(issue(false.into()), Some(crate::Visibility::Public));
+    assert_eq!(issue(serde_json::Value::Null), None);
+}

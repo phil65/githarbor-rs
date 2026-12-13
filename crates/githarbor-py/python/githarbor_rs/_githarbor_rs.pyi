@@ -721,6 +721,7 @@ class RepoSummary:
     open_issue_count: int
     open_issues: list[IssueBrief]
     unchanged: bool
+    warnings: list[str]
 
 class Owner:
     @property

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::http::{
-    AuthScheme, HttpClient, encode_gitlab_segment, encode_segment as encode_id, resolve_token,
+    AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
+    encode_segment as encode_id, graphql_errors, resolve_token,
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -2017,13 +2018,16 @@ impl GitLabOwner {
                 .and_then(|n| n.as_array())
                 .cloned()
                 .unwrap_or_default();
-            for node in nodes {
+            for (index, node) in nodes.into_iter().enumerate() {
                 if node.is_null() {
                     continue;
                 }
-                if let Some(summary) =
+                if let Some(mut summary) =
                     parse_gitlab_gql_project_summary(&node, &self.owner_ref.web_base_url)
                 {
+                    if let Some(errors) = graphql_errors(&resp) {
+                        attribute_graphql_errors(errors, index, &mut summary.warnings);
+                    }
                     if !opts.include_archived && summary.info.archived {
                         continue;
                     }
@@ -2489,5 +2493,6 @@ fn parse_gitlab_gql_project_summary(
         open_issue_count,
         open_issues,
         unchanged: false,
+        warnings: Vec::new(),
     })
 }

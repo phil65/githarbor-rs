@@ -909,3 +909,63 @@ async fn gitea_commit_status_counts_every_page() {
     assert_eq!(status.checks.len(), 33);
     assert_eq!(status.state, CommitStatusState::Failure);
 }
+
+#[tokio::test]
+async fn gitea_summaries_say_what_could_not_be_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/acme/repos"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "name": "app",
+                "full_name": "acme/app",
+                "owner": {"login": "acme"},
+                "default_branch": "main",
+                "html_url": "https://codeberg.org/acme/app"
+            }])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/pulls"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "3600")
+                .set_body_json(serde_json::json!({"message": "too many requests"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/commits"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+            "message": "Git Repository is empty."
+        })))
+        .mount(&server)
+        .await;
+    // No release and no statuses: the mock server answers 404, which is no reason for a warning.
+
+    let owner = crate::open_owner(
+        "https://codeberg.org/acme",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    let summaries = owner
+        .list_repository_summaries(&Default::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].open_pr_count, 0);
+    let warnings = &summaries[0].warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("pull requests unavailable: rate limit exceeded"),
+        "{warnings:?}"
+    );
+}

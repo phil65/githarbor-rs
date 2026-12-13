@@ -1445,6 +1445,41 @@ pub fn parse_next_link(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// The non-empty `errors` of a GraphQL answer.
+pub fn graphql_errors(resp: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    resp.get("errors")
+        .and_then(|e| e.as_array())
+        .filter(|e| !e.is_empty())
+}
+
+/// Add the GraphQL errors of a partial answer that concern list node `index` to its `warnings`. An
+/// error that names no node concerns all of them.
+pub fn attribute_graphql_errors(
+    errors: &[serde_json::Value],
+    index: usize,
+    warnings: &mut Vec<String>,
+) {
+    for error in errors {
+        // Such as `["viewer", "repositories", "nodes", 3, "issues"]`.
+        let path = error.get("path").and_then(|p| p.as_array());
+        let mut in_node = path
+            .into_iter()
+            .flatten()
+            .skip_while(|part| part.as_str() != Some("nodes"))
+            .skip(1);
+        let at = in_node.next().and_then(serde_json::Value::as_u64);
+        if at.is_some_and(|at| at != index as u64) {
+            continue;
+        }
+        let field = in_node.next().and_then(|f| f.as_str()).unwrap_or("data");
+        let message = error.get("message").and_then(|m| m.as_str());
+        warnings.push(format!(
+            "{field} unavailable: {}",
+            message.unwrap_or("unknown error")
+        ));
+    }
+}
+
 /// When a rate-limited request may be sent again: `Retry-After`, else the quota's reset time.
 pub fn retry_at_from_headers(headers: &HeaderMap) -> Option<DateTime<Utc>> {
     let wait = chrono::TimeDelta::from_std(parse_retry_after(headers)?).ok()?;

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::http::{
-    AuthScheme, HttpClient, encode_file_path, encode_segment, header_map, resolve_token,
-    retry_at_from_headers,
+    AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
+    graphql_errors, header_map, resolve_token, retry_at_from_headers,
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -33,6 +33,42 @@ fn github_headers() -> reqwest::header::HeaderMap {
         ("accept", "application/vnd.github+json"),
         ("x-github-api-version", "2022-11-28"),
     ])
+}
+
+/// Map the `errors` GitHub reports with HTTP 200 onto [`Error`].
+fn graphql_error(
+    operation: &str,
+    errors: &[serde_json::Value],
+    headers: &reqwest::header::HeaderMap,
+) -> Error {
+    let has_type = |wanted: &str| {
+        errors
+            .iter()
+            .any(|e| e.get("type").and_then(|t| t.as_str()) == Some(wanted))
+    };
+    let message = errors
+        .iter()
+        .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if has_type("RATE_LIMITED") || message.to_ascii_lowercase().contains("rate limit") {
+        Error::RateLimited {
+            reset_at: retry_at_from_headers(headers),
+            message,
+        }
+    } else if has_type("NOT_FOUND") {
+        Error::NotFound(message)
+    } else if ["FORBIDDEN", "INSUFFICIENT_SCOPES", "UNAUTHORIZED"]
+        .into_iter()
+        .any(has_type)
+    {
+        Error::Auth(message)
+    } else {
+        Error::Decode {
+            context: format!("github graphql {operation}"),
+            message,
+        }
+    }
 }
 
 /// GitHub & GitHub Enterprise REST v3 repository provider.
@@ -77,43 +113,10 @@ impl GitHubRepository {
             .unwrap_or_else(|| "/graphql".to_string());
         let (resp, headers): (serde_json::Value, _) =
             self.http.post_json_with_headers(&path, payload).await?;
-        let Some(errors) = resp
-            .get("errors")
-            .and_then(|e| e.as_array())
-            .filter(|e| !e.is_empty())
-        else {
-            return Ok(resp);
-        };
-        let has_type = |wanted: &str| {
-            errors
-                .iter()
-                .any(|e| e.get("type").and_then(|t| t.as_str()) == Some(wanted))
-        };
-        let message = errors
-            .iter()
-            .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-            .collect::<Vec<_>>()
-            .join("; ");
-        Err(
-            if has_type("RATE_LIMITED") || message.to_ascii_lowercase().contains("rate limit") {
-                Error::RateLimited {
-                    reset_at: retry_at_from_headers(&headers),
-                    message,
-                }
-            } else if has_type("NOT_FOUND") {
-                Error::NotFound(message)
-            } else if ["FORBIDDEN", "INSUFFICIENT_SCOPES", "UNAUTHORIZED"]
-                .into_iter()
-                .any(has_type)
-            {
-                Error::Auth(message)
-            } else {
-                Error::Decode {
-                    context: format!("github graphql {operation}"),
-                    message,
-                }
-            },
-        )
+        match graphql_errors(&resp) {
+            Some(errors) => Err(graphql_error(operation, errors, &headers)),
+            None => Ok(resp),
+        }
     }
 
     fn repo_path(&self, suffix: &str) -> String {
@@ -2352,16 +2355,18 @@ impl ForgeOwner for GitHubOwner {
             for attempt in 0..3u64 {
                 match self
                     .http
-                    .post_json::<_, serde_json::Value>(&gql_path, &payload)
+                    .post_json_with_headers::<_, serde_json::Value>(&gql_path, &payload)
                     .await
                 {
                     Ok(v) => {
                         resp_opt = Some(v);
                         break;
                     }
-                    Err(Error::Http(e))
-                        if e.status().is_some_and(|s| matches!(s.as_u16(), 502..=504))
-                            && attempt < 2 =>
+                    Err(Error::Decode { context, .. })
+                        if attempt < 2
+                            && ["HTTP 502", "HTTP 503", "HTTP 504"]
+                                .iter()
+                                .any(|status| context.starts_with(status)) =>
                     {
                         tokio::time::sleep(std::time::Duration::from_millis(400 * (attempt + 1)))
                             .await;
@@ -2372,7 +2377,7 @@ impl ForgeOwner for GitHubOwner {
                     }
                 }
             }
-            let resp = match resp_opt {
+            let (resp, headers) = match resp_opt {
                 Some(v) => v,
                 None => {
                     return Err(last_err.unwrap_or_else(|| Error::Decode {
@@ -2382,28 +2387,17 @@ impl ForgeOwner for GitHubOwner {
                 }
             };
 
-            if let Some(errors) = resp.get("errors").and_then(|e| e.as_array())
-                && !errors.is_empty()
-                && resp.get("data").is_none_or(serde_json::Value::is_null)
-            {
-                let msg = errors
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(Error::Decode {
-                    context: "github graphql summaries".to_string(),
-                    message: msg,
-                });
-            }
-
+            let errors = graphql_errors(&resp);
             let root = if use_viewer {
                 resp.pointer("/data/viewer/repositories")
             } else {
                 resp.pointer("/data/repositoryOwner/repositories")
             };
-            let Some(conn) = root else {
-                break;
+            let Some(conn) = root.filter(|conn| !conn.is_null()) else {
+                return Err(match errors {
+                    Some(errors) => graphql_error("summaries", errors, &headers),
+                    None => Error::NotFound(format!("GitHub owner '{}'", self.owner_ref.name)),
+                });
             };
 
             let nodes = conn
@@ -2412,13 +2406,16 @@ impl ForgeOwner for GitHubOwner {
                 .cloned()
                 .unwrap_or_default();
 
-            for node in nodes {
+            for (index, node) in nodes.into_iter().enumerate() {
                 if node.is_null() {
                     continue;
                 }
-                if let Some(summary) =
+                if let Some(mut summary) =
                     parse_github_gql_repo_summary(&node, &self.owner_ref.web_base_url)
                 {
+                    if let Some(errors) = errors {
+                        attribute_graphql_errors(errors, index, &mut summary.warnings);
+                    }
                     if !opts.include_archived && summary.info.archived {
                         continue;
                     }
@@ -2873,5 +2870,6 @@ fn parse_github_gql_repo_summary(
         open_issue_count,
         open_issues,
         unchanged: false,
+        warnings: Vec::new(),
     })
 }

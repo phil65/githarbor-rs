@@ -1513,3 +1513,81 @@ async fn github_graphql_errors_keep_their_meaning() {
         }
     }
 }
+
+/// Open `acme` on a server whose GraphQL endpoint gives `answers` in order.
+async fn github_owner_with_graphql(
+    answers: Vec<ResponseTemplate>,
+) -> (MockServer, crate::owner::Owner) {
+    let server = MockServer::start().await;
+    for answer in answers {
+        Mock::given(method("POST"))
+            .and(path("/graphql"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let owner = crate::open_owner(
+        "https://github.com/acme",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    (server, owner)
+}
+
+#[tokio::test]
+async fn github_summaries_keep_partial_errors_and_retry_bad_gateways() {
+    let node = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "nameWithOwner": format!("acme/{name}"),
+            "owner": {"login": "acme"},
+            "url": format!("https://github.com/acme/{name}")
+        })
+    };
+    let (_server, owner) = github_owner_with_graphql(vec![
+        ResponseTemplate::new(502),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {"repositoryOwner": {"repositories": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [node("a"), node("b")]
+            }}},
+            "errors": [{
+                "type": "FORBIDDEN",
+                "path": ["repositoryOwner", "repositories", "nodes", 1, "issues"],
+                "message": "Resource not accessible by integration"
+            }]
+        })),
+    ])
+    .await;
+    let summaries = owner
+        .list_repository_summaries(&Default::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), 2);
+    assert!(summaries[0].warnings.is_empty());
+    assert_eq!(
+        summaries[1].warnings,
+        ["issues unavailable: Resource not accessible by integration"]
+    );
+}
+
+#[tokio::test]
+async fn github_summaries_of_an_unreadable_owner_are_an_error() {
+    let answer = |errors: serde_json::Value| {
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"data": {"repositoryOwner": null}, "errors": errors}))
+    };
+    let (_server, owner) = github_owner_with_graphql(vec![
+        answer(serde_json::json!([])),
+        answer(serde_json::json!([{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}])),
+    ])
+    .await;
+    let opts = crate::ListRepoSummariesOpts::default();
+    let err = owner.list_repository_summaries(&opts).await.unwrap_err();
+    assert!(matches!(err, Error::NotFound(_)), "{err:?}");
+    let err = owner.list_repository_summaries(&opts).await.unwrap_err();
+    assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
+}

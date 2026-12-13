@@ -20,6 +20,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on GitHub instead of returning an empty list or a bare 403 / 404.
   - Git and web (`cursor.com/codebase/...`) URL detection, `CURSOR_AUTH_TOKEN` on the default host
     only, CLI `--forge cursor-origin`, Python `ForgeKind` literal, and CI feature-matrix coverage.
+- **`RepoSummary.warnings`**: says what could not be read (rate limit, missing permission, pull
+  requests of a mirror, ...), instead of showing it as "none". Covers the REST forges and partial
+  GraphQL answers of GitHub and GitLab.
+- **`visibility` on `Issue`, `PullRequest`, and their summary briefs** (`public` / `private`, or `None`
+  when the forge does not say): marks one that not every reader of the repository may see. GitLab
+  fills it from confidential issues.
+
+### Fixed
+- GitHub `list_repository_summaries` returned an empty list for an owner that does not exist or
+  cannot be read; it is an error now. Rate limits are reported as `RateLimited`, and 502 / 503 / 504
+  answers are retried as intended.
 
 ## [0.9.1] - 2026-12-13
 

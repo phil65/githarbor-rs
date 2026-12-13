@@ -1423,6 +1423,7 @@ pub struct PyRepoSummary {
     pub open_issue_count: u64,
     pub open_issues: Vec<PyIssueBrief>,
     pub unchanged: bool,
+    pub warnings: Vec<String>,
 }
 
 impl From<RepoSummary> for PyRepoSummary {
@@ -1442,6 +1443,7 @@ impl From<RepoSummary> for PyRepoSummary {
             open_issue_count: s.open_issue_count,
             open_issues: s.open_issues.into_iter().map(Into::into).collect(),
             unchanged: s.unchanged,
+            warnings: s.warnings,
         }
     }
 }

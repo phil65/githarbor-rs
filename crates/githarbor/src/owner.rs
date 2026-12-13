@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::{
     CommitBrief, CommitStatusState, CreateRepoRequest, ForgeKind, GetLatestReleaseOpts, IssueBrief,
     IssueStateFilter, ListCommitsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
@@ -183,13 +183,14 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
                 open_issue_count: 0,
                 open_issues: Vec::new(),
                 unchanged: true,
+                warnings: Vec::new(),
             });
             continue;
         }
 
         let repo_handle = match owner.open_repository(&info.owner, &info.name) {
             Ok(r) => r,
-            Err(_) => {
+            Err(err) => {
                 let languages = info.language.iter().cloned().collect();
                 let open_issue_count = info.open_issues_count;
                 results[idx] = Some(RepoSummary {
@@ -207,6 +208,7 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
                     open_issue_count,
                     open_issues: Vec::new(),
                     unchanged: false,
+                    warnings: vec![format!("repository could not be opened: {err}")],
                 });
                 continue;
             }
@@ -240,6 +242,23 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
     Ok(out)
 }
 
+/// The value, or its default with a warning. An absent thing (no release, an empty repository) or a
+/// feature the forge lacks is not worth one.
+fn or_warn<T: Default>(warnings: &mut Vec<String>, what: &str, result: Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(Error::NotFound(_) | Error::NotSupported { .. }) => T::default(),
+        // Gitea answers 409 for the commits of a repository without any.
+        Err(Error::Validation(message)) if message.to_ascii_lowercase().contains("is empty") => {
+            T::default()
+        }
+        Err(err) => {
+            warnings.push(format!("{what} unavailable: {err}"));
+            T::default()
+        }
+    }
+}
+
 async fn enrich_repo_summary(
     forge: ForgeKind,
     info: RepoInfo,
@@ -253,7 +272,7 @@ async fn enrich_repo_summary(
 
     let prs_fut = async {
         if max_prs == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         repo.list_pull_requests(&ListPullRequestsOpts {
             state: PullRequestStateFilter::Open,
@@ -261,12 +280,11 @@ async fn enrich_repo_summary(
             ..Default::default()
         })
         .await
-        .unwrap_or_default()
     };
 
     let issues_fut = async {
         if max_issues == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         repo.list_issues(&ListIssuesOpts {
             state: IssueStateFilter::Open,
@@ -274,24 +292,23 @@ async fn enrich_repo_summary(
             limit: Some(max_issues),
         })
         .await
-        .unwrap_or_default()
     };
 
     let release_fut = async {
         if !caps.releases {
-            return None;
+            return Ok(None);
         }
         repo.get_latest_release(&GetLatestReleaseOpts {
             include_prereleases: false,
             include_drafts: false,
         })
         .await
-        .ok()
+        .map(Some)
     };
 
     let workflows_fut = async {
         if !caps.workflows || max_workflows == 0 || default_branch.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         repo.list_workflow_runs(&ListWorkflowRunsOpts {
             workflow_id: None,
@@ -300,19 +317,18 @@ async fn enrich_repo_summary(
             limit: Some(max_workflows),
         })
         .await
-        .unwrap_or_default()
     };
 
     let status_fut = async {
         if default_branch.is_empty() {
-            return None;
+            return Ok(None);
         }
-        repo.get_commit_status(&default_branch).await.ok()
+        repo.get_commit_status(&default_branch).await.map(Some)
     };
 
     let head_commit_fut = async {
         if default_branch.is_empty() {
-            return None;
+            return Ok(None);
         }
         repo.list_commits(&ListCommitsOpts {
             branch: Some(default_branch.clone()),
@@ -320,8 +336,7 @@ async fn enrich_repo_summary(
             ..Default::default()
         })
         .await
-        .ok()
-        .and_then(|mut v| v.pop())
+        .map(|mut v| v.pop())
     };
 
     let (prs, issues, latest_rel, raw_workflows, commit_status, head_commit_raw) = tokio::join!(
@@ -332,6 +347,21 @@ async fn enrich_repo_summary(
         status_fut,
         head_commit_fut
     );
+
+    let mut warnings = Vec::new();
+    // A mirror answers "not supported" for pull requests that exist elsewhere, so that is told too.
+    let prs = match prs {
+        Err(err @ Error::NotSupported { .. }) => {
+            warnings.push(format!("pull requests unavailable: {err}"));
+            Vec::new()
+        }
+        prs => or_warn(&mut warnings, "pull requests", prs),
+    };
+    let issues = or_warn(&mut warnings, "issues", issues);
+    let latest_rel = or_warn(&mut warnings, "latest release", latest_rel);
+    let raw_workflows = or_warn(&mut warnings, "workflow runs", raw_workflows);
+    let commit_status = or_warn(&mut warnings, "commit status", commit_status);
+    let head_commit_raw = or_warn(&mut warnings, "head commit", head_commit_raw);
 
     // Deduplicate workflows by name, keeping the latest run per workflow
     let mut wf_by_name = std::collections::BTreeMap::<String, WorkflowRun>::new();
@@ -363,9 +393,11 @@ async fn enrich_repo_summary(
     // If we have a release tag and default branch, compare to get unreleased commit count
     let unreleased_commits = if let Some(ref rel) = latest_rel {
         if !default_branch.is_empty() {
-            repo.compare_branches(&rel.tag_name, &default_branch)
+            let compared = repo
+                .compare_branches(&rel.tag_name, &default_branch)
                 .await
-                .ok()
+                .map(Some);
+            or_warn(&mut warnings, "unreleased commits", compared)
                 .and_then(|cmp| cmp.ahead_by.or(Some(cmp.commits.len() as u64)))
         } else {
             None
@@ -430,5 +462,6 @@ async fn enrich_repo_summary(
         open_issue_count,
         open_issues,
         unchanged: false,
+        warnings,
     }
 }
