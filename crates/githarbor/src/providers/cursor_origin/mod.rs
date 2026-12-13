@@ -1740,18 +1740,22 @@ impl ForgeOwner for CursorOriginOwner {
             .collect())
     }
 
-    /// `private: false` creates an `internal` repository (readable by the owning team), the most
-    /// open visibility Origin has.
+    /// Origin has no public repositories: `private: false` is refused rather than answered with an
+    /// `internal` (team-readable) one.
     async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepoInfo> {
         if !req.description.trim().is_empty() {
             return Err(not_supported("repository descriptions"));
         }
-        let visibility = if req.private { "private" } else { "internal" };
+        if !req.private {
+            return Err(not_supported(
+                "public repositories (create it with private = true)",
+            ));
+        }
         let raw: OriginRepo = self
             .http
             .post_json(
                 &self.repos_path(),
-                &json!({ "name": req.name, "visibility": visibility }),
+                &json!({ "name": req.name, "visibility": "private" }),
             )
             .await?;
         Ok(raw.into_model(&self.owner_ref.web_base_url, &self.owner_ref.name))

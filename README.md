@@ -190,7 +190,7 @@ mirror state only to tokens with `repository:mirror:read`; without it you get it
 Merges name the head commit they were asked for, and refuse a pull request stacked on another open
 one, since Origin would merge both. Rebase merges, custom merge messages, issues, releases,
 workflow runs, milestones, languages, contributors, reactions on a pull request itself (comments
-have them) and repository descriptions do not exist there and return `NotSupported`.
+have them), public repositories and repository descriptions do not exist there and return `NotSupported`.
 
 ## Development
 

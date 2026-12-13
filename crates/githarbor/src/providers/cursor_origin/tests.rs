@@ -1979,17 +1979,17 @@ async fn owner_listing_keeps_the_fallbacks_own_errors() {
 #[tokio::test]
 async fn owner_creates_and_deletes_repositories() {
     let server = MockServer::start().await;
-    for (name, visibility) in [("secret", "private"), ("shared", "internal")] {
-        let mut body = repo_body();
-        body["visibility"] = json!(visibility);
-        Mock::given(method("POST"))
-            .and(path("/repos/acme"))
-            .and(body_json(json!({ "name": name, "visibility": visibility })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
+    let mut body = repo_body();
+    body["visibility"] = json!("private");
+    Mock::given(method("POST"))
+        .and(path("/repos/acme"))
+        .and(body_json(
+            json!({ "name": "secret", "visibility": "private" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("DELETE"))
         .and(path("/repos/acme/rocket"))
         .respond_with(ResponseTemplate::new(204))
@@ -2003,10 +2003,11 @@ async fn owner_creates_and_deletes_repositories() {
         private: true,
     };
     assert!(acme.create_repository(&req).await.unwrap().private);
-    req.name = "shared".into();
     req.private = false;
-    // `internal` is still not public.
-    assert!(acme.create_repository(&req).await.unwrap().private);
+    let err = acme.create_repository(&req).await.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }));
+    assert!(err.to_string().contains("public repositories"), "{err}");
+    req.private = true;
     req.description = "text".into();
     assert!(matches!(
         acme.create_repository(&req).await,
