@@ -418,6 +418,15 @@ impl AzPullRequest {
                 ))
     }
 
+    /// The merge commit is on the target branch. `completed` alone does not say so: the merge is a
+    /// queued job, and `mergeStatus` may still be the one of the trial merge, so the close date
+    /// has to be there as well.
+    pub fn is_merged(&self) -> bool {
+        self.status == "completed"
+            && self.merge_status.as_deref() == Some("succeeded")
+            && self.closed_date.is_some()
+    }
+
     pub fn merge_failed(&self) -> bool {
         matches!(
             self.merge_status.as_deref(),
@@ -695,9 +704,9 @@ pub(super) struct AzPolicyEvaluation {
 
 impl AzPolicyEvaluation {
     /// A build-validation or required-status policy as a check; `None` for every other policy,
-    /// for policies that do not apply and for builds that will not start on their own (optional
-    /// ones nobody has queued, and all of a draft, as Azure DevOps holds those back). The cases
-    /// follow t3code (MIT).
+    /// for policies that do not apply and for optional builds that will not start on their own. A
+    /// required one of those is pending and says what it waits for. The cases follow t3code (MIT),
+    /// except that a draft's required builds are not left out.
     pub fn into_check(self, project_url: &str, is_draft: bool) -> Option<StatusCheck> {
         let config = self.configuration;
         let kind = config.kind.as_ref()?;
@@ -713,19 +722,21 @@ impl AzPolicyEvaluation {
             "broken" => CommitStatusState::Error,
             "running" => CommitStatusState::Pending,
             "notApplicable" => return None,
-            "queued" if is_draft && is_build && context.build_id.is_none() => return None,
             "queued" => {
-                // Reported as `queued` too: a build that only starts when somebody queues it.
-                if context.is_expired || config.settings.manual_queue_only {
-                    if !config.is_blocking {
-                        return None;
-                    }
-                    description = Some(if context.is_expired {
-                        "expired: the build has to be queued again".to_string()
-                    } else {
-                        "the build has to be queued manually".to_string()
-                    });
+                // Reported as `queued` too: builds that do not start on their own.
+                let waits_for = if context.is_expired {
+                    Some("expired: the build has to be queued again")
+                } else if config.settings.manual_queue_only {
+                    Some("the build has to be queued manually")
+                } else if is_draft && is_build && context.build_id.is_none() {
+                    Some("held back while the pull request is a draft")
+                } else {
+                    None
+                };
+                if waits_for.is_some() && !config.is_blocking {
+                    return None;
                 }
+                description = waits_for.map(str::to_string);
                 CommitStatusState::Pending
             }
             _ => CommitStatusState::Unknown,
@@ -1002,8 +1013,16 @@ pub(super) struct AzWorkItemState {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct AzFieldRef {
+    pub reference_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct AzWorkItemType {
     pub name: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub fields: Vec<AzFieldRef>,
     #[serde(default, deserialize_with = "nullable")]
     pub is_disabled: bool,
     #[serde(default, deserialize_with = "nullable")]
@@ -1255,6 +1274,8 @@ pub(super) struct AzLanguage {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AzCodeSearch {
+    /// Files matched in total, not on this page.
+    pub count: Option<usize>,
     #[serde(default, deserialize_with = "nullable")]
     pub results: Vec<AzCodeResult>,
     pub info_code: Option<i64>,

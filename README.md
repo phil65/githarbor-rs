@@ -194,7 +194,8 @@ error.
 - **Diffs** are built from the file contents, as there is no endpoint for them; file modes are not
   reported, so new and deleted files appear as `100644`.
 - **Commit status** combines the statuses of the commit with the build and status policies and the
-  statuses of open pull requests with that head. If those cannot be read, the result is `unknown`.
+  statuses of open pull requests with that head. If those cannot be read, the result is `unknown`;
+  right after a push it is `pending` until Azure DevOps has processed the commit.
 - **Pipelines** are the ones that build this repository. Job and artifact ids start with the run id
   (`run:job`). Only the failed jobs of a run can be run again.
 - Code search needs the Code Search extension and runs on `almsearch.dev.azure.com`, the only other

@@ -788,6 +788,82 @@ async fn pull_request_policies_and_statuses_are_checks() {
     assert_eq!(result.state, CommitStatusState::Failure);
 }
 
+/// A push to a pull request a moment ago: the list still names the previous head.
+#[tokio::test]
+async fn a_commit_is_not_green_before_its_pull_request_was_processed() {
+    for (merge, recorded) in [
+        ("queued", json!({ "commitId": SHA_C })),
+        ("notSet", Value::Null),
+        // Not even queued yet: only the branch tells.
+        ("succeeded", json!({ "commitId": SHA_C })),
+    ] {
+        let (server, repo) = setup().await;
+        get(&server, GIT, repository()).await;
+        mount_statuses(&server, json!([status(1, "succeeded", "a")])).await;
+        let stale = json!({ "mergeStatus": merge, "lastMergeSourceCommit": recorded });
+        mount_active_pulls(&server, json!([with(pull(7), stale)])).await;
+        Mock::given(path(format!("{GIT}/refs")))
+            .and(query_param("filter", "heads/"))
+            .and(query_param("$top", "1000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list(json!([
+                { "name": "refs/heads/feature/x", "objectId": SHA_B },
+                { "name": "refs/heads/main", "objectId": SHA_A }
+            ]))))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Still the answer for the previous head.
+        let approved = evaluation(BUILD, "approved", "PR build", json!({}));
+        let evaluations = format!("{PROJECT}/policy/evaluations");
+        get(&server, &evaluations, list(json!([approved]))).await;
+        let statuses = format!("{GIT}/pullRequests/7/statuses");
+        get(&server, &statuses, list(json!([]))).await;
+        let result = repo.get_commit_status(SHA_B).await.unwrap();
+        assert_eq!(result.state, CommitStatusState::Pending, "{merge}");
+        assert_eq!(result.checks[1].context, "pull request #7 merge");
+        assert_eq!(result.checks[2].context, "policy/PR build");
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn a_forks_new_head_comes_from_its_iterations() {
+    let fork = with(
+        pull(8),
+        json!({ "forkSource": { "repository": null }, "mergeStatus": "queued",
+                "lastMergeSourceCommit": { "commitId": SHA_C } }),
+    );
+    let iterations = format!("{GIT}/pullRequests/8/iterations");
+    let (server, repo) = setup().await;
+    get(&server, GIT, repository()).await;
+    mount_statuses(&server, json!([status(1, "succeeded", "a")])).await;
+    mount_active_pulls(&server, json!([fork])).await;
+    get(
+        &server,
+        &iterations,
+        list(json!([
+            { "id": 2, "sourceRefCommit": { "commitId": SHA_B } },
+            { "id": 1, "sourceRefCommit": { "commitId": SHA_C } }
+        ])),
+    )
+    .await;
+    let rejected = evaluation(BUILD, "rejected", "PR build", json!({}));
+    let evaluations = format!("{PROJECT}/policy/evaluations");
+    get(&server, &evaluations, list(json!([rejected]))).await;
+    let statuses = format!("{GIT}/pullRequests/8/statuses");
+    get(&server, &statuses, list(json!([]))).await;
+    let result = repo.get_commit_status(SHA_B).await.unwrap();
+    assert_eq!(result.state, CommitStatusState::Failure);
+
+    let (server, repo) = setup().await;
+    mount_statuses(&server, json!([status(1, "succeeded", "a")])).await;
+    mount_active_pulls(&server, json!([fork])).await;
+    needs_sign_in(&server, &iterations).await;
+    let result = repo.get_commit_status(SHA_B).await.unwrap();
+    assert_eq!(result.state, CommitStatusState::Unknown);
+    assert_eq!(result.checks[1].context, "pull request #8 head");
+}
+
 #[tokio::test]
 async fn unreadable_pull_request_checks_are_reported() {
     let (server, repo) = setup().await;
@@ -804,6 +880,8 @@ async fn unreadable_pull_request_checks_are_reported() {
         ]),
     )
     .await;
+    // No branch is at this commit any more, so #9 is not about it.
+    get(&server, &format!("{GIT}/refs"), list(json!([]))).await;
     needs_sign_in(&server, &format!("{PROJECT}/policy/evaluations")).await;
     needs_sign_in(&server, &format!("{GIT}/pullRequests/7/statuses")).await;
     let result = repo.get_commit_status(SHA_B).await.unwrap();
@@ -827,8 +905,14 @@ fn queued_policies() {
         check("queued", json!({ "context": { "isExpired": true } }), false),
         Some((CommitStatusState::Pending, true))
     );
-    // Held back on a draft.
-    assert_eq!(check("queued", json!({ "context": null }), true), None);
+    // Held back on a draft: a required build is missing, an optional one is not waited for.
+    assert_eq!(
+        check("queued", json!({ "context": null }), true),
+        Some((CommitStatusState::Pending, true))
+    );
+    let optional = json!({ "context": null, "configuration": { "type": { "id": BUILD }, "isBlocking": false } });
+    assert_eq!(check("queued", optional.clone(), true), None);
+    assert_eq!(check("queued", optional, false), pending);
     assert_eq!(
         check("broken", json!({}), false),
         Some((CommitStatusState::Error, false))
@@ -1043,6 +1127,13 @@ async fn create_and_update_pull_requests() {
     server.verify().await;
 }
 
+fn merged() -> Value {
+    with(
+        pull(7),
+        json!({ "status": "completed", "closedDate": "2026-07-30T17:10:35.4643215Z" }),
+    )
+}
+
 async fn mount_merge(server: &MockServer, before: Value, options: Value, answers: Vec<Value>) {
     let at = format!("{GIT}/pullRequests/7");
     Mock::given(method("GET"))
@@ -1086,8 +1177,11 @@ async fn merge_waits_for_the_completion() {
         json!({ "mergeStrategy": "squash", "deleteSourceBranch": true, "mergeCommitMessage": "Title\n\nText" }),
         vec![
             pull(7),
+            with(pull(7), json!({ "status": "completed", "mergeStatus": "notSet" })),
             with(pull(7), json!({ "status": "completed", "mergeStatus": "queued" })),
+            // Not closed yet: `succeeded` is still the trial merge.
             with(pull(7), json!({ "status": "completed" })),
+            merged(),
         ],
     )
     .await;
@@ -1115,8 +1209,7 @@ async fn merge_keeps_a_forks_branch_and_reports_failures() {
     let options = json!({ "mergeStrategy": "noFastForward", "deleteSourceBranch": false });
 
     let (server, repo) = setup().await;
-    let done = with(pull(7), json!({ "status": "completed" }));
-    mount_merge(&server, fork.clone(), options.clone(), vec![done]).await;
+    mount_merge(&server, fork.clone(), options.clone(), vec![merged()]).await;
     repo.merge_pull_request(7, &delete).await.unwrap();
 
     let (server, repo) = setup().await;
@@ -1133,6 +1226,19 @@ async fn merge_keeps_a_forks_branch_and_reports_failures() {
     .await;
     let err = repo.merge_pull_request(7, &delete).await.unwrap_err();
     assert!(err.to_string().contains("conflict in a.rs"), "{err}");
+
+    // Accepted first, then the merge job fails.
+    let (server, repo) = setup().await;
+    let completed = |merge: &str| {
+        with(
+            pull(7),
+            json!({ "status": "completed", "mergeStatus": merge }),
+        )
+    };
+    let answers = vec![completed("notSet"), completed("rejectedByPolicy")];
+    mount_merge(&server, fork.clone(), options.clone(), answers).await;
+    let err = repo.merge_pull_request(7, &delete).await.unwrap_err();
+    assert!(err.to_string().contains("rejectedByPolicy"), "{err}");
 
     // Never completes (a policy blocks it): bounded, and an error.
     let (server, repo) = setup().await;
@@ -1537,6 +1643,48 @@ async fn issue_queries_page_by_id() {
 }
 
 #[tokio::test]
+async fn repro_steps_are_searched_where_the_project_has_them() {
+    for (field, expected) in [
+        ("System.Title", false),
+        ("Microsoft.VSTS.TCM.ReproSteps", true),
+    ] {
+        let (server, repo) = setup().await;
+        let types =
+            json!([{ "name": "Bug", "states": [], "fields": [{ "referenceName": field }] }]);
+        get(
+            &server,
+            &format!("{PROJECT}/wit/workitemtypes"),
+            list(types),
+        )
+        .await;
+        for (at, answer) in [
+            ("wiql", json!({ "workItems": [{ "id": 1 }] })),
+            ("workitemsbatch", list(json!([]))),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(format!("{PROJECT}/wit/{at}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        repo.search_issues("segfault", &SearchIssuesOpts::default())
+            .await
+            .unwrap();
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        let body = |at: &str| {
+            let found = requests.iter().find(|r| r.url.path().ends_with(at));
+            String::from_utf8_lossy(&found.unwrap().body).into_owned()
+        };
+        let clause = "OR [Microsoft.VSTS.TCM.ReproSteps] CONTAINS WORDS 'segfault'";
+        assert_eq!(body("wiql").contains(clause), expected, "{}", body("wiql"));
+        let fields = body("workitemsbatch");
+        assert_eq!(fields.contains("ReproSteps"), expected, "{fields}");
+    }
+}
+
+#[tokio::test]
 async fn issue_fields_are_mapped_by_type() {
     let (server, repo) = setup().await;
     get(
@@ -1740,13 +1888,19 @@ async fn issue_comments_page_and_round_trip() {
         list(json!([{ "type": "like", "count": 1 }, { "type": "smile", "count": 1 }, { "type": "heart", "count": 0 }])),
     )
     .await;
-    for kind in ["like", "smile"] {
-        get(
-            &server,
-            &format!("{reactions}/{kind}/users"),
-            list(json!([identity("Bob")])),
-        )
-        .await;
+    let many: Vec<Value> = (0..100).map(|i| identity(&format!("u{i}"))).collect();
+    for (kind, skip, users) in [
+        ("like", "0", json!(many)),
+        ("like", "100", json!([identity("Bob")])),
+        ("smile", "0", json!([identity("Bob")])),
+    ] {
+        Mock::given(path(format!("{reactions}/{kind}/users")))
+            .and(query_param("$top", "100"))
+            .and(query_param("$skip", skip))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list(users)))
+            .expect(1)
+            .mount(&server)
+            .await;
     }
     for verb in ["PUT", "DELETE"] {
         Mock::given(method(verb))
@@ -1757,8 +1911,9 @@ async fn issue_comments_page_and_round_trip() {
             .await;
     }
     let found = repo.list_comment_reactions(299, "44", false).await.unwrap();
-    let names: Vec<_> = found.iter().map(|r| r.content.as_str()).collect();
-    assert_eq!(names, ["+1", "laugh"]);
+    assert_eq!(found.len(), 102);
+    assert!(found[..101].iter().all(|r| r.content == "+1"));
+    assert_eq!(found[101].content, "laugh");
     repo.add_comment_reaction(299, "44", "laugh", false)
         .await
         .unwrap();
@@ -2144,6 +2299,31 @@ async fn code_search() {
             "https://dev.azure.com/contoso/My%20Project/_git/web%20app?path=%2Fsrc%2Fa%20b.rs&version=GBmain"
         )
     );
+
+    // `count` is the total, so the last full page is recognized; a refused page ends the paging.
+    for (text, total, third_page) in [("exact", 200, 0), ("huge", 5000, 1)] {
+        let hit = json!({ "path": "/a", "matches": {}, "versions": [] });
+        let page = json!({ "count": total, "infoCode": 0, "results": vec![hit; 100] });
+        let full = ResponseTemplate::new(200).set_body_json(page);
+        let refused =
+            ResponseTemplate::new(400).set_body_json(json!({ "message": "$skip is too large" }));
+        for (skip, answer, calls) in [
+            (0, full.clone(), 1),
+            (100, full, 1),
+            (200, refused, third_page),
+        ] {
+            let wanted = json!({ "searchText": text, "$skip": skip });
+            Mock::given(path(&search))
+                .and(body_partial_json(wanted))
+                .respond_with(answer)
+                .expect(calls)
+                .mount(&server)
+                .await;
+        }
+        let hits = repo.search_code(text, &SearchCodeOpts::default()).await;
+        assert_eq!(hits.unwrap().len(), 200, "{text}");
+    }
+    server.verify().await;
 
     // Not indexed is an error, not "no hits".
     Mock::given(method("POST"))

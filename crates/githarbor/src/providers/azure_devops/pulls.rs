@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::AzureDevOpsRepository;
-use super::client::{map_concurrent, paginate_skip};
+use super::client::{map_concurrent, paginate_skip, paginate_token};
 use super::patch::{FileDiff, file_diff};
 use super::types::*;
 use crate::error::{Error, Result};
@@ -429,7 +429,8 @@ impl AzureDevOpsRepository {
             "rightFileStart": position,
             "rightFileEnd": position,
         });
-        // Equal iterations mean: compared with the common commit of source and target.
+        // Equal iterations mean: compared with the common commit of source and target ("Pull Request
+        // Threads - Create", `CommentIterationContext`), like the change list read above.
         let pull = json!({
             "changeTrackingId": tracking_id,
             "iterationContext": {
@@ -454,7 +455,7 @@ impl AzureDevOpsRepository {
     // --- Completion ----------------------------------------------------------------------
 
     /// Completing is asynchronous: the pull request stays `active` (or is `completed` with a
-    /// `queued` merge) until the merge commit has been pushed to the target branch.
+    /// `notSet` or `queued` merge) until the merge commit has been pushed to the target branch.
     pub(super) async fn wait_completed(&self, mut raw: AzPullRequest) -> Result<()> {
         let number = raw.pull_request_id;
         let deadline = tokio::time::Instant::now() + self.poll.timeout;
@@ -468,16 +469,13 @@ impl AzureDevOpsRepository {
                         .unwrap_or_default()
                 )));
             }
-            match raw.state() {
-                PullRequestState::Merged if raw.merge_status.as_deref() != Some("queued") => {
-                    return Ok(());
-                }
-                PullRequestState::Closed => {
-                    return Err(Error::Validation(format!(
-                        "pull request #{number} was abandoned"
-                    )));
-                }
-                _ => {}
+            if raw.is_merged() {
+                return Ok(());
+            }
+            if raw.state() == PullRequestState::Closed {
+                return Err(Error::Validation(format!(
+                    "pull request #{number} was abandoned"
+                )));
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -495,26 +493,128 @@ impl AzureDevOpsRepository {
 
     // --- Checks --------------------------------------------------------------------------
 
+    /// Open pull requests whose source branch is at `sha`, plus a check for each one where that
+    /// could not be found out. With `branch`, only pull requests from a branch of that name.
+    ///
+    /// `lastMergeSourceCommit` is the head the last trial merge saw. It is the previous head for a
+    /// while after a push, so the branches themselves are asked as well, or the iterations for a
+    /// fork.
+    pub(super) async fn open_pulls_at(
+        &self,
+        sha: &str,
+        branch: Option<&str>,
+    ) -> Result<(Vec<AzPullRequest>, Vec<StatusCheck>)> {
+        let mut query = vec![("searchCriteria.status", "active".to_string())];
+        if let Some(branch) = branch {
+            query.push((
+                "searchCriteria.sourceRefName",
+                format!("refs/heads/{branch}"),
+            ));
+        }
+        let open = self.list_raw_pulls(&query, None, |_| true).await?;
+        let tips: Vec<String> = match branch {
+            Some(branch) => vec![format!("refs/heads/{branch}")],
+            None if open
+                .iter()
+                .any(|p| p.fork_source.is_none() && p.head_sha() != Some(sha)) =>
+            {
+                let query = [
+                    ("filter", "heads/".to_string()),
+                    ("$top", "1000".to_string()),
+                ];
+                paginate_token(&self.http, &self.git("/refs"), &query, None, |r: &AzRef| {
+                    r.object_id.eq_ignore_ascii_case(sha)
+                })
+                .await?
+                .into_iter()
+                .map(|r| r.name)
+                .collect()
+            }
+            None => Vec::new(),
+        };
+        let (mut found, mut unclear) = (Vec::new(), Vec::new());
+        for pull in open {
+            let here = if pull.head_sha() == Some(sha) {
+                true
+            } else if pull.fork_source.is_none() {
+                tips.contains(&pull.source_ref_name)
+            } else if pull.head_is_stale() {
+                match self.raw_iterations(pull.pull_request_id).await {
+                    Ok(iterations) => iterations
+                        .iter()
+                        .max_by_key(|i| i.id)
+                        .and_then(|i| i.source_ref_commit.as_ref())
+                        .is_some_and(|c| c.commit_id.eq_ignore_ascii_case(sha)),
+                    Err(Error::Auth(_)) => {
+                        unclear.push(self.pull_check(
+                            pull.pull_request_id,
+                            "head",
+                            CommitStatusState::Unknown,
+                            "its new head commit is not readable with the current credentials",
+                        ));
+                        false
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                false
+            };
+            if here {
+                found.push(pull);
+            }
+        }
+        Ok((found, unclear))
+    }
+
+    /// A check about a pull request itself, for what cannot be read or does not exist yet.
+    fn pull_check(
+        &self,
+        number: u64,
+        what: &str,
+        state: CommitStatusState,
+        description: &str,
+    ) -> StatusCheck {
+        StatusCheck {
+            context: format!("pull request #{number} {what}"),
+            state,
+            description: Some(description.to_string()),
+            target_url: Some(self.pull_url(number)),
+            created_at: None,
+            updated_at: None,
+        }
+    }
+
     /// Checks Azure DevOps keeps on the pull request instead of its head commit: build-validation
     /// and status policies, and the statuses posted for the latest iteration.
-    pub(super) async fn pull_checks(&self, pull: &AzPullRequest) -> Result<Vec<StatusCheck>> {
+    pub(super) async fn pull_checks(
+        &self,
+        pull: &AzPullRequest,
+        sha: &str,
+    ) -> Result<Vec<StatusCheck>> {
         let number = pull.pull_request_id;
         let (policies, statuses) =
             tokio::join!(self.policy_checks(pull), self.pull_status_checks(number));
         let mut checks = Vec::new();
+        if pull.head_is_stale() || pull.head_sha() != Some(sha) {
+            // The policies may still show the results for the previous head.
+            checks.push(self.pull_check(
+                number,
+                "merge",
+                CommitStatusState::Pending,
+                "Azure DevOps has not processed this commit yet",
+            ));
+        }
         for (what, result) in [("policies", policies), ("statuses", statuses)] {
             match result {
                 Ok(found) => checks.extend(found),
                 // Not readable without a sign-in, even in a public project. Say so: leaving them
                 // out could show a pull request with a failed build as green.
-                Err(Error::Auth(_)) => checks.push(StatusCheck {
-                    context: format!("pull request #{number} {what}"),
-                    state: CommitStatusState::Unknown,
-                    description: Some("not readable with the current credentials".into()),
-                    target_url: Some(self.pull_url(number)),
-                    created_at: None,
-                    updated_at: None,
-                }),
+                Err(Error::Auth(_)) => checks.push(self.pull_check(
+                    number,
+                    what,
+                    CommitStatusState::Unknown,
+                    "not readable with the current credentials",
+                )),
                 Err(e) => return Err(e),
             }
         }

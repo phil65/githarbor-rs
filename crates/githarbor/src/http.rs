@@ -74,8 +74,7 @@ pub enum AuthScheme {
     PrivateToken,
     /// `Authorization: token <token>` (Gitea / Forgejo)
     Token,
-    /// `Authorization: Basic <token>`, where the token is the already base64-encoded
-    /// `user:password` pair (Azure DevOps personal access tokens)
+    /// `Authorization: Basic <base64(token)>`, where the token is a `user:password` pair
     Basic,
 }
 
@@ -239,6 +238,47 @@ impl EtagCache {
     }
 }
 
+/// Build the redirect-following client.
+///
+/// `stop_at_sign_in` is for [`HttpClient::with_sign_in_detection`] only: a redirect to a sign-in
+/// page is then returned as the response instead of being followed.
+fn build_client(
+    user_agent: &str,
+    timeout: Duration,
+    has_custom_auth_header: bool,
+    stop_at_sign_in: bool,
+) -> Result<reqwest::Client> {
+    // `reqwest` automatically strips standard `Authorization` headers on cross-origin
+    // redirects (preserving GitHub's 302 job-log downloads to Azure Blob Storage), but does
+    // NOT strip custom headers like GitLab's `PRIVATE-TOKEN`. Refuse cross-origin redirects
+    // whenever a custom auth header is attached.
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if stop_at_sign_in && is_sign_in_url(attempt.url()) {
+            return attempt.stop();
+        }
+        if has_custom_auth_header
+            && let Some(prev) = attempt.previous().last()
+            && prev.origin() != attempt.url().origin()
+        {
+            let msg = format!(
+                "refusing cross-origin redirect with credentials: {} -> {}",
+                prev.origin().ascii_serialization(),
+                attempt.url().origin().ascii_serialization()
+            );
+            return attempt.error(msg);
+        }
+        attempt.follow()
+    });
+    Ok(reqwest::Client::builder()
+        .user_agent(user_agent)
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()?)
+}
+
 /// Shared HTTP client used by all remote forge providers.
 #[derive(Clone)]
 pub struct HttpClient {
@@ -270,38 +310,8 @@ impl HttpClient {
             .as_deref()
             .unwrap_or(DEFAULT_USER_AGENT)
             .to_string();
-        // `reqwest` automatically strips standard `Authorization` headers on cross-origin
-        // redirects (preserving GitHub's 302 job-log downloads to Azure Blob Storage), but does
-        // NOT strip custom headers like GitLab's `PRIVATE-TOKEN`. Refuse cross-origin redirects
-        // whenever a custom auth header is attached.
         let has_custom_auth_header = token.is_some() && auth_scheme == AuthScheme::PrivateToken;
-        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many redirects");
-            }
-            // Azure DevOps answers unauthenticated API calls with a redirect to its sign-in page;
-            // stop there so `is_sign_in_response` can report the missing credentials.
-            if is_azure_devops_sign_in(attempt.url()) {
-                return attempt.stop();
-            }
-            if has_custom_auth_header
-                && let Some(prev) = attempt.previous().last()
-                && prev.origin() != attempt.url().origin()
-            {
-                let msg = format!(
-                    "refusing cross-origin redirect with credentials: {} -> {}",
-                    prev.origin().ascii_serialization(),
-                    attempt.url().origin().ascii_serialization()
-                );
-                return attempt.error(msg);
-            }
-            attempt.follow()
-        });
-        let client = reqwest::Client::builder()
-            .user_agent(&user_agent)
-            .timeout(opts.timeout)
-            .redirect(redirect_policy)
-            .build()?;
+        let client = build_client(&user_agent, opts.timeout, has_custom_auth_header, false)?;
 
         Ok(Self {
             client,
@@ -326,13 +336,16 @@ impl HttpClient {
         })
     }
 
-    /// Report a redirect to an Azure DevOps sign-in page, or a `203` HTML page, as [`Error::Auth`].
+    /// Report a redirect to a sign-in page (`.../_signin`), or a `203` HTML page, as
+    /// [`Error::Auth`].
     ///
     /// Azure DevOps answers calls without (valid) credentials this way instead of with a `401`.
-    #[must_use]
-    pub fn with_sign_in_detection(mut self) -> Self {
+    pub fn with_sign_in_detection(mut self) -> Result<Self> {
+        let has_custom_auth_header =
+            self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken;
+        self.client = build_client(&self.user_agent, self.timeout, has_custom_auth_header, true)?;
         self.sign_in_detection = true;
-        self
+        Ok(self)
     }
 
     /// The same client (credentials, caches, retries) for another base URL.
@@ -348,7 +361,7 @@ impl HttpClient {
     }
 
     fn check_sign_in(&self, resp: &Response) -> Result<()> {
-        if self.sign_in_detection && is_sign_in_response(resp.status(), resp.headers()) {
+        if self.sign_in_detection && is_sign_in_response(resp) {
             return Err(Error::Auth(
                 "the server asked for a sign-in: the token is missing, invalid or expired, or the \
                  resource does not exist for anonymous users"
@@ -432,7 +445,10 @@ impl HttpClient {
                 AuthScheme::Bearer => ("Authorization", format!("Bearer {raw}")),
                 AuthScheme::PrivateToken => ("PRIVATE-TOKEN", raw.to_string()),
                 AuthScheme::Token => ("Authorization", format!("token {raw}")),
-                AuthScheme::Basic => ("Authorization", format!("Basic {raw}")),
+                AuthScheme::Basic => {
+                    let (user, password) = raw.split_once(':').unwrap_or((raw, ""));
+                    return req.basic_auth(user, Some(password));
+                }
             };
             if let Ok(mut hv) = HeaderValue::from_str(&header_val) {
                 hv.set_sensitive(true);
@@ -1315,21 +1331,23 @@ fn truncate_preview(s: &str, max: usize) -> &str {
     }
 }
 
-fn is_azure_devops_sign_in(url: &url::Url) -> bool {
-    url.path().ends_with("/_signin")
-        && url
-            .host_str()
-            .is_some_and(|h| h.ends_with(".visualstudio.com") || h.ends_with("dev.azure.com"))
+/// Sign-in page of Azure DevOps Services (`https://{host}.vssps.visualstudio.com/_signin`) or of an
+/// Azure DevOps Server (`https://{server}/{collection}/_signin`).
+fn is_sign_in_url(url: &url::Url) -> bool {
+    url.path()
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| last.eq_ignore_ascii_case("_signin"))
 }
 
-fn is_sign_in_response(status: StatusCode, headers: &HeaderMap) -> bool {
-    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
-    if status.is_redirection() {
+fn is_sign_in_response(resp: &Response) -> bool {
+    let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+    if resp.status().is_redirection() {
         return header(reqwest::header::LOCATION)
-            .and_then(|loc| url::Url::parse(loc).ok())
-            .is_some_and(|url| is_azure_devops_sign_in(&url));
+            .and_then(|location| resp.url().join(location).ok())
+            .is_some_and(|url| is_sign_in_url(&url));
     }
-    status == StatusCode::NON_AUTHORITATIVE_INFORMATION
+    resp.status() == StatusCode::NON_AUTHORITATIVE_INFORMATION
         && header(reqwest::header::CONTENT_TYPE).is_some_and(|ct| ct.starts_with("text/html"))
 }
 
@@ -2518,6 +2536,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn basic_auth_encodes_a_user_password_pair() {
+        let server = MockServer::start().await;
+        // base64("me:a:b")
+        Mock::given(header("authorization", "Basic bWU6YTpi"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Basic,
+            Some("me:a:b".into()),
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+        http.get_bytes("/", &[]).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn sign_in_pages_are_auth_errors_only_where_enabled() {
         let server = MockServer::start().await;
         Mock::given(path("/redirect"))
@@ -2533,6 +2571,20 @@ mod tests {
             )
             .mount(&server)
             .await;
+        // An Azure DevOps Server signs in on its own host.
+        for (from, to) in [
+            ("/relative", "/tfs/_signin?realm=x"),
+            ("/elsewhere", "/json"),
+        ] {
+            Mock::given(path(from))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/tfs/_signin"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("page"))
+            .mount(&server)
+            .await;
         Mock::given(path("/json"))
             .respond_with(ResponseTemplate::new(203).set_body_json(serde_json::json!({"id": 7})))
             .mount(&server)
@@ -2546,9 +2598,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(http.get_bytes("/page", &[]).await.unwrap(), b"<html>");
+        // Other providers follow a redirect to such a path like any other.
+        assert_eq!(http.get_bytes("/relative", &[]).await.unwrap(), b"page");
 
-        let http = http.with_sign_in_detection();
-        for at in ["/redirect", "/page"] {
+        let http = http.with_sign_in_detection().unwrap();
+        let item: Item = http.get_json("/elsewhere", &[]).await.unwrap();
+        assert_eq!(item.id, 7);
+        for at in ["/redirect", "/relative", "/page"] {
             let err = http.get_bytes(at, &[]).await.unwrap_err();
             assert!(matches!(err, Error::Auth(_)), "{at}: {err:?}");
         }

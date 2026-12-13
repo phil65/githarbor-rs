@@ -3,8 +3,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::header::HeaderMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
@@ -47,15 +45,11 @@ pub(super) fn make_http(
         // A personal access token is the password of an empty user name.
         Some(t) => {
             let pair = SecretString::from(format!(":{}", t.expose_secret()));
-            let encoded = BASE64.encode(pair.expose_secret());
-            (AuthScheme::Basic, Some(SecretString::from(encoded)))
+            (AuthScheme::Basic, Some(pair))
         }
         None => (AuthScheme::Basic, None),
     };
-    Ok(
-        HttpClient::new(api_base_url, scheme, token, HeaderMap::new(), opts)?
-            .with_sign_in_detection(),
-    )
+    HttpClient::new(api_base_url, scheme, token, HeaderMap::new(), opts)?.with_sign_in_detection()
 }
 
 /// Percent-encode a decoded `a/b c` name path segment by segment.
@@ -105,7 +99,8 @@ impl<T, F: FnMut(&T) -> bool> Collector<T, F> {
     }
 }
 
-/// Page through a list that returns `x-ms-continuationtoken` until the header is gone.
+/// Page through a list that returns `x-ms-continuationtoken` until the header is gone. `query` may
+/// bring its own `$top` (page size).
 pub(super) async fn paginate_token<T: DeserializeOwned>(
     http: &HttpClient,
     path: &str,
@@ -125,7 +120,9 @@ pub(super) async fn paginate_token<T: DeserializeOwned>(
     let mut token: Option<String> = None;
     loop {
         let mut q = query.to_vec();
-        q.push(("$top", PAGE.to_string()));
+        if !q.iter().any(|(name, _)| *name == "$top") {
+            q.push(("$top", PAGE.to_string()));
+        }
         if let Some(ref t) = token {
             q.push(("continuationToken", t.clone()));
         }

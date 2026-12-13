@@ -253,7 +253,9 @@ fn azure_devops_decode(raw: &str, segments: &[&str]) -> Result<Vec<String>> {
                 .decode_utf8()
                 .ok()
                 .map(|d| d.into_owned())
-                .filter(|d| !d.trim().is_empty() && !d.contains('/'))
+                .filter(|d| {
+                    !d.trim().is_empty() && !d.contains(['/', '\\']) && d != "." && d != ".."
+                })
                 .ok_or_else(|| Error::InvalidUrl(format!("invalid path segment '{s}' in '{raw}'")))
         })
         .collect()
@@ -733,9 +735,19 @@ mod tests {
             "https://dev.azure.com/_git/app",
             "https://dev.azure.com/contoso/web/_git",
             "https://dev.azure.com/contoso/a%2Fb/_git/app",
+            "https://dev.azure.com/contoso/a%5Cb/_git/app",
+            "https://dev.azure.com/contoso/web/_git/..",
+            "https://dev.azure.com/contoso/web/_git/%2e%2E",
+            "https://dev.azure.com/%2e%2e/%2e%2e/_git/app",
+            "git@ssh.dev.azure.com:v3/contoso/%2e%2e/app",
+            "git@ssh.dev.azure.com:v3/contoso/web/..",
             "git@ssh.dev.azure.com:v3/contoso/app",
         ] {
             assert!(parse_repo_url(url, &opts).is_err(), "{url}");
+        }
+
+        for segment in [".", "..", "%2e%2E", "a%2Fb", "a%5Cb", "%20", ""] {
+            assert!(azure_devops_decode("", &[segment]).is_err(), "{segment}");
         }
 
         // Never the cloud's environment token for another host or base URL.

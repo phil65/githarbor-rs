@@ -136,11 +136,11 @@ pub(super) fn file_diff(file: &ChangedFile, old: &[u8], new: &[u8]) -> FileDiff 
         return diff;
     }
 
-    let (old, new) = (String::from_utf8_lossy(old), String::from_utf8_lossy(new));
+    // Compared as bytes: two different non-UTF-8 lines may look the same once decoded.
     let text_diff = TextDiff::configure()
         .algorithm(Algorithm::Myers)
         .timeout(DIFF_TIMEOUT)
-        .diff_lines(old.as_ref(), new.as_ref());
+        .diff_lines(old, new);
     for change in text_diff.iter_all_changes() {
         match change.tag() {
             similar::ChangeTag::Insert => diff.additions += 1,
@@ -149,7 +149,13 @@ pub(super) fn file_diff(file: &ChangedFile, old: &[u8], new: &[u8]) -> FileDiff 
         }
     }
     diff.header.push_str(&format!("--- {from}\n+++ {to}\n"));
-    diff.hunks = Some(text_diff.unified_diff().context_radius(3).to_string());
+    let mut hunks = Vec::new();
+    // Writing to memory cannot fail.
+    let _ = text_diff
+        .unified_diff()
+        .context_radius(3)
+        .to_writer(&mut hunks);
+    diff.hunks = Some(String::from_utf8_lossy(&hunks).into_owned());
     diff
 }
 
@@ -211,6 +217,16 @@ mod tests {
                 .ends_with("Binary files a/a.png and b/a.png differ\n")
         );
         assert_eq!((d.additions, d.deletions), (0, 0));
+
+        // Latin-1: both lines decode to the same text, but they are a change.
+        let d = file_diff(
+            &file("l", None, "modified"),
+            b"x\ncaf\xe9\n",
+            b"x\ncaf\xe8\n",
+        );
+        assert_eq!((d.additions, d.deletions), (1, 1));
+        let expected = "@@ -1,2 +1,2 @@\n x\n-caf\u{fffd}\n+caf\u{fffd}\n";
+        assert!(d.section().ends_with(expected), "{}", d.section());
 
         // A change of line endings only is a change.
         let d = file_diff(&file("c", None, "modified"), b"a\r\n", b"a\n");

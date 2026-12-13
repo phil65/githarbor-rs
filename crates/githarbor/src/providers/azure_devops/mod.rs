@@ -560,22 +560,11 @@ impl ForgeRepository for AzureDevOpsRepository {
             .collect();
 
         // The validation builds of an open pull request are reported on the pull request only.
-        let mut query = vec![("searchCriteria.status", "active".to_string())];
-        let on_branch = revision.kind == "branch";
-        if on_branch {
-            query.push((
-                "searchCriteria.sourceRefName",
-                format!("refs/heads/{}", revision.name),
-            ));
-        }
-        let pulls = self
-            .list_raw_pulls(&query, None, |p| {
-                // A fork's branch may have the same name; its pull request is only ours by commit.
-                p.head_sha() == Some(sha.as_str()) || (on_branch && p.fork_source.is_none())
-            })
-            .await?;
+        let branch = (revision.kind == "branch").then_some(revision.name.as_str());
+        let (pulls, unclear) = self.open_pulls_at(&sha, branch).await?;
+        checks.extend(unclear);
         for pull in &pulls {
-            checks.extend(self.pull_checks(pull).await?);
+            checks.extend(self.pull_checks(pull, &sha).await?);
         }
         Ok(CommitStatus {
             state: aggregate_status(&checks),
@@ -833,6 +822,8 @@ impl ForgeRepository for AzureDevOpsRepository {
             .collect())
     }
 
+    /// The service may refuse to page further through a very large result; what was read until then
+    /// (the most relevant hits) is returned.
     async fn search_code(
         &self,
         query: &str,
@@ -868,7 +859,13 @@ impl ForgeRepository for AzureDevOpsRepository {
                 "includeFacets": false,
                 "includeSnippet": true,
             });
-            let page: AzCodeSearch = http.post_json(&path, &body).await?;
+            let page: AzCodeSearch = match http.post_json(&path, &body).await {
+                Err(Error::Validation(message)) if skip > 0 => {
+                    tracing::warn!(skip, %message, "code search stopped before the last page");
+                    return Ok(results);
+                }
+                other => other?,
+            };
             let count = page.results.len();
             if count == 0 && skip == 0 && !matches!(page.info_code, None | Some(0)) {
                 return Err(Error::Validation(format!(
@@ -883,10 +880,10 @@ impl ForgeRepository for AzureDevOpsRepository {
                     return Ok(results);
                 }
             }
-            if count < PAGE {
+            skip += count;
+            if count < PAGE || page.count.is_some_and(|total| skip >= total) {
                 return Ok(results);
             }
-            skip += count;
         }
     }
 

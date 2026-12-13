@@ -7,7 +7,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use super::AzureDevOpsRepository;
-use super::client::not_supported;
+use super::client::{not_supported, paginate_skip};
 use super::types::*;
 use crate::error::{Error, Result};
 use crate::http::encode_segment;
@@ -46,6 +46,13 @@ const BATCH: usize = 200;
 const JSON_PATCH: &str = "application/json-patch+json";
 const COMMENTS_VERSION: &str = "7.1-preview.4";
 const REACTIONS_VERSION: &str = "7.1-preview.1";
+
+fn has_repro_steps(types: &[AzWorkItemType]) -> bool {
+    types
+        .iter()
+        .flat_map(|t| &t.fields)
+        .any(|f| f.reference_name == REPRO_STEPS)
+}
 
 fn wiql_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -245,9 +252,13 @@ impl AzureDevOpsRepository {
         }
         if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
             let text = wiql_quote(text);
-            conditions.push(format!(
-                "([System.Title] CONTAINS {text} OR [{DESCRIPTION}] CONTAINS WORDS {text})"
-            ));
+            let mut clause =
+                format!("[System.Title] CONTAINS {text} OR [{DESCRIPTION}] CONTAINS WORDS {text}");
+            // The text of a bug. Naming a field the project does not have fails the query.
+            if has_repro_steps(&types) {
+                clause.push_str(&format!(" OR [{REPRO_STEPS}] CONTAINS WORDS {text}"));
+            }
+            conditions.push(format!("({clause})"));
         }
         let query = format!(
             "SELECT [System.Id] FROM WorkItems WHERE {}",
@@ -275,7 +286,7 @@ impl AzureDevOpsRepository {
                     "Azure DevOps returned a repeated page of work items".into(),
                 ));
             }
-            let mut items = self.work_items(&ids).await?;
+            let mut items = self.work_items(&ids, has_repro_steps(&types)).await?;
             for id in &ids {
                 // Left out: deleted since the query, or not readable for this user.
                 let Some(item) = items.remove(id) else {
@@ -300,11 +311,12 @@ impl AzureDevOpsRepository {
         }
     }
 
-    async fn work_items(&self, ids: &[u64]) -> Result<HashMap<u64, AzWorkItem>> {
+    async fn work_items(&self, ids: &[u64], repro_steps: bool) -> Result<HashMap<u64, AzWorkItem>> {
         let mut fields = FIELDS.to_vec();
-        fields.push(REPRO_STEPS);
-        // `omit` turns an unreadable item into `null` instead of failing the batch; a field the
-        // project does not use is left out as well.
+        if repro_steps {
+            fields.push(REPRO_STEPS);
+        }
+        // `omit` turns an unreadable item into `null` instead of failing the batch.
         let body = json!({ "ids": ids, "fields": fields, "errorPolicy": "omit" });
         let list: AzList<Option<AzWorkItem>> = self
             .http
@@ -513,8 +525,9 @@ impl AzureDevOpsRepository {
                 comment_id,
                 &format!("/{}/users", encode_segment(&group.kind)),
             );
-            let users: AzList<AzIdentity> = self.http.get_json(&path, &[]).await?;
-            reactions.extend(users.value.into_iter().map(|u| Reaction {
+            let users: Vec<AzIdentity> =
+                paginate_skip(&self.http, &path, &[], ("$skip", "$top"), None, |_| true).await?;
+            reactions.extend(users.into_iter().map(|u| Reaction {
                 id: None,
                 content: reaction_from_azure(&group.kind),
                 user: Some(u.into_user()),
