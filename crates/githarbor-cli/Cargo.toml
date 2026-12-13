@@ -1,6 +1,6 @@
 [package]
 name = "githarbor-cli"
-description = "CLI and MCP server for githarbor (GitHub, GitLab, Gitea/Forgejo)"
+description = "CLI and MCP server for githarbor (GitHub, GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps, ...)"
 readme = "../../README.md"
 keywords = ["git", "github", "gitlab", "gitea", "mcp"]
 categories = ["command-line-utilities", "development-tools"]

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "githarbor-rs"
-description = "Async Python bindings for githarbor (GitHub, GitLab, Gitea/Forgejo)"
+description = "Async Python bindings for githarbor (GitHub, GitLab, Gitea/Forgejo, Bitbucket, Azure DevOps, ...)"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"

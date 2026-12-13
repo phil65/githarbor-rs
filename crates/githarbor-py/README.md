@@ -1,8 +1,9 @@
 # `githarbor-rs` (Python)
 
 Async Python bindings for [`githarbor-rs`](https://github.com/phil65/githarbor-rs) — unified client
-for **GitHub**, **GitLab**, and **Gitea / Forgejo / Codeberg**, plus pure-Rust (`gix`) local
-workspace augmentation.
+for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, Gitly, GitCafe, Azure DevOps, Bitbucket
+Cloud, Cursor Origin, and TanStack Source, plus pure-Rust (`gix`) local workspace augmentation. See the
+[support table](https://github.com/phil65/githarbor-rs#forges) for what is tested.
 
 - **< 1 ms import time** (zero Pydantic / third-party Python forge SDK overhead)
 - **Async-only** backed by Tokio + `reqwest` (`rustls`)

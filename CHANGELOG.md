@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Four new forges. Their writes are tested against a mock server only: see the README's
+[support table](README.md#forges).
+
 ### Added
 - **Optional Azure DevOps provider (`feature = "azure_devops"`, included in `all`)**:
   - Adds `ForgeKind::AzureDevOps` (`azure-devops`), `AzureDevOpsRepository` and `AzureDevOpsOwner`

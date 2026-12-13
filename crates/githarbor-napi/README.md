@@ -1,8 +1,9 @@
 # `githarbor-rs` (TypeScript / Bun / Node)
 
 Native `napi-rs` bindings for [`githarbor-rs`](https://github.com/phil65/githarbor-rs) — unified
-async client for **GitHub**, **GitLab**, and **Gitea / Forgejo / Codeberg**, plus pure-Rust
-(`gix`) local workspace augmentation and host-scoped `gh`/`glab`/`tea` CLI credential discovery.
+async client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, Gitly, GitCafe, Azure DevOps,
+Bitbucket Cloud, Cursor Origin, and TanStack Source
+([what is tested](https://github.com/phil65/githarbor-rs#forges)), plus pure-Rust (`gix`) local workspace augmentation and host-scoped `gh`/`glab`/`tea` CLI credential discovery.
 
 ## Installation
 

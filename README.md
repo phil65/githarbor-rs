@@ -1,8 +1,10 @@
 # `githarbor-rs`
 
-Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`), **Cursor Origin** (`origin.cursor.com`), **TanStack Source** (`source.tanstack.com`) and **Bitbucket Cloud**, with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
-(`napi-rs`), plus a single-binary **CLI & MCP server**.
+Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and, as optional
+features, **Gitly**, **GitCafe**, **Azure DevOps**, **Bitbucket Cloud**, **Cursor Origin**, and
+**TanStack Source**. With native bindings for **Python** (`pyo3`, async-only) and
+**TypeScript / Bun / Node** (`napi-rs`), plus a single-binary **CLI & MCP server** (all with every
+forge built in).
 
 ## Highlights
 
@@ -52,8 +54,25 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "local", "schema"
+  githarbor = "0.10" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "bitbucket", "local", "schema"
   ```
+
+## Forges
+
+| Forge | Cargo feature | Live tests |
+|---|---|---|
+| GitHub, GitLab, Gitea / Forgejo / Codeberg | `github`, `gitlab`, `gitea` (default) | reads of public repositories |
+| Gitly | `gitly` | none |
+| GitCafe | `gitcafe` | reads of public repositories |
+| Azure DevOps | `azure_devops` | reads of public projects |
+| Bitbucket Cloud | `bitbucket` | reads of public repositories |
+| TanStack Source (beta) | `tanstack_source` | reads of public repositories |
+| Cursor Origin (beta) | `cursor_origin` | error answers only, as everything needs a login |
+
+Everything else is tested against a mock server. For Azure DevOps, Bitbucket Cloud, TanStack Source, and
+Cursor Origin that is all there is: their **writes** (creating, commenting, reviewing, merging, ...) and
+whatever needs a login follow the API documentation and have never run against the real service. Try
+them on a test repository first, and please report what does not work.
 
 ## Workspace layout
 
