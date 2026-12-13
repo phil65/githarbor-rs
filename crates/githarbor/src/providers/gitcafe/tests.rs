@@ -1676,6 +1676,7 @@ async fn pull_request_comments_and_review_threads() {
             commit_id: OID_B.into(),
             path: "src/lib.rs".into(),
             line: 3,
+            ..Default::default()
         })
         .await
         .unwrap();

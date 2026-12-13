@@ -752,6 +752,7 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
             commit_id: "deadbeef".into(),
             path: "src/lib.rs".into(),
             line: 5,
+            ..Default::default()
         })
         .await
         .unwrap();

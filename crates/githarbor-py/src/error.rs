@@ -48,6 +48,15 @@ create_exception!(
      unknown) name both commits."
 );
 
+create_exception!(
+    githarbor_rs,
+    PartialReviewError,
+    GitHarborError,
+    "A review was written only in part. `posted` has the ids of the line comments that exist, \
+     `total` is the number of them in the request, `summary` and `verdict` say whether the text and \
+     the verdict are there, `unpublished` whether the comments are still drafts."
+);
+
 /// Set attributes on an exception.
 fn with_attrs(err: PyErr, set: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<()>) -> PyErr {
     Python::attach(|py| match set(err.value(py).as_any()) {
@@ -63,6 +72,24 @@ pub fn err_to_py(err: Error) -> PyErr {
             with_attrs(HeadMovedError::new_err(message), |e| {
                 e.setattr("expected", expected)?;
                 e.setattr("actual", actual)
+            })
+        }
+        Error::PartialReview {
+            posted,
+            total,
+            summary,
+            verdict,
+            unpublished,
+            source,
+        } => {
+            let cause = err_to_py(*source);
+            with_attrs(PartialReviewError::new_err(message), |e| {
+                e.setattr("posted", posted)?;
+                e.setattr("total", total)?;
+                e.setattr("summary", summary)?;
+                e.setattr("verdict", verdict)?;
+                e.setattr("unpublished", unpublished)?;
+                e.setattr("__cause__", cause.into_value(e.py()))
             })
         }
         Error::Auth(msg) => AuthError::new_err(msg),
@@ -87,5 +114,6 @@ pub fn register_exceptions(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NotSupportedError", py.get_type::<NotSupportedError>())?;
     m.add("ValidationError", py.get_type::<ValidationError>())?;
     m.add("HeadMovedError", py.get_type::<HeadMovedError>())?;
+    m.add("PartialReviewError", py.get_type::<PartialReviewError>())?;
     Ok(())
 }

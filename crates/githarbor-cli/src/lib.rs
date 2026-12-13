@@ -403,6 +403,10 @@ pub enum Command {
         /// Refuse when the PR's head is not this commit (full SHA or at least 7 characters).
         #[arg(long)]
         expected_head_sha: Option<String>,
+        /// JSON file with line comments, `-` for stdin:
+        /// `[{"path", "line", "body", "start_line"?, "side"?: "new"|"old"}]`.
+        #[arg(long, value_name = "FILE")]
+        comments: Option<String>,
     },
     /// Create a new release for a tag.
     CreateRelease {

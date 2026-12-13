@@ -19,6 +19,11 @@ pub mod owner;
 mod pinning_tests;
 pub mod providers;
 pub mod repository;
+// Every forge but Gitly uses a part of it.
+#[cfg_attr(not(feature = "all"), allow(dead_code))]
+mod review;
+#[cfg(all(test, feature = "all"))]
+mod review_tests;
 pub mod traits;
 pub mod url;
 #[cfg(feature = "local")]

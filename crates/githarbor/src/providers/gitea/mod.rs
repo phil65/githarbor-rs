@@ -18,11 +18,12 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
-    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
+use crate::review::Written;
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -95,6 +96,104 @@ impl GiteaRepository {
             ids.push(id);
         }
         Ok(ids)
+    }
+}
+
+/// A comment of a review. Its two line fields are named like GitHub's diff positions, but hold line
+/// numbers.
+fn line_comment(comment: &ReviewLineComment) -> serde_json::Value {
+    let first = comment.range_start().unwrap_or(comment.line);
+    let position = if comment.is_old_side() {
+        "old_position"
+    } else {
+        "new_position"
+    };
+    let mut body = serde_json::json!({
+        "path": comment.path,
+        position: first,
+        "body": comment.body,
+    });
+    if first < comment.line {
+        body["extra_lines_count"] = serde_json::json!(comment.line - first);
+    }
+    body
+}
+
+/// Whether a server of this version has comments on several lines: Forgejo since 16.0. Its versions
+/// look like `16.0.1+gitea-1.22.0`; Gitea would ignore the field and comment on the first line.
+fn has_line_ranges(version: &str) -> bool {
+    version.contains("+gitea-")
+        && version
+            .split('.')
+            .next()
+            .and_then(|major| major.parse::<u32>().ok())
+            .is_some_and(|major| major >= 16)
+}
+
+impl GiteaRepository {
+    async fn check_ranges(&self, comments: &[ReviewLineComment]) -> Result<()> {
+        if comments.iter().all(|c| c.range_start().is_none()) {
+            return Ok(());
+        }
+        #[derive(Deserialize)]
+        struct Version {
+            version: String,
+        }
+        let server: Version = self.http.get_json("/version", &[]).await?;
+        if has_line_ranges(&server.version) {
+            return Ok(());
+        }
+        Err(Error::NotSupported {
+            feature: "review comments on a range of lines (only Forgejo 16 or newer)",
+            forge: ForgeKind::Gitea,
+        })
+    }
+
+    /// The forge saves the comments of a review one by one as pending ones and then publishes them
+    /// together. After a failure, say which of `comments` it has kept.
+    async fn explain_pending(
+        &self,
+        number: u64,
+        comments: &[ReviewLineComment],
+        error: Error,
+    ) -> Error {
+        #[derive(Deserialize)]
+        struct Review {
+            id: u64,
+            state: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Pending {
+            id: u64,
+            path: Option<String>,
+            body: Option<String>,
+        }
+        let mut written = Written::of(comments);
+        if comments.is_empty() {
+            return error;
+        }
+        let path = self.repo_path(&format!("/pulls/{number}/reviews"));
+        // Newest last; a pending one is only listed for its author.
+        let reviews: Result<Vec<Review>> = self.http.paginate_link(&path, &[], None).await;
+        let pending = reviews
+            .unwrap_or_default()
+            .into_iter()
+            .rfind(|r| r.state.as_deref() == Some("PENDING"));
+        if let Some(review) = pending {
+            let path = format!("{path}/{}/comments", review.id);
+            let mut found: Vec<Pending> = self.http.get_json(&path, &[]).await.unwrap_or_default();
+            for comment in comments {
+                let same = |p: &Pending| {
+                    p.path.as_deref() == Some(comment.path.as_str())
+                        && p.body.as_deref() == Some(comment.body.as_str())
+                };
+                if let Some(i) = found.iter().position(same) {
+                    written.posted.push(found.remove(i).id.to_string());
+                }
+            }
+        }
+        written.unpublished = true;
+        written.fail(error)
     }
 }
 
@@ -856,16 +955,10 @@ impl ForgeRepository for GiteaRepository {
 
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment> {
         #[derive(Serialize)]
-        struct ReviewLine<'a> {
-            body: &'a str,
-            path: &'a str,
-            new_position: u64,
-        }
-        #[derive(Serialize)]
         struct Body<'a> {
             commit_id: &'a str,
             event: &'static str,
-            comments: Vec<ReviewLine<'a>>,
+            comments: [serde_json::Value; 1],
         }
         #[derive(Deserialize)]
         struct ReviewResp {
@@ -875,15 +968,13 @@ impl ForgeRepository for GiteaRepository {
             submitted_at: Option<DateTime<Utc>>,
             html_url: Option<String>,
         }
+        let comment = req.line_comment();
+        self.check_ranges(std::slice::from_ref(&comment)).await?;
         let path = self.repo_path(&format!("/pulls/{}/reviews", req.number));
         let body = Body {
             commit_id: &req.commit_id,
             event: "COMMENT",
-            comments: vec![ReviewLine {
-                body: &req.body,
-                path: &req.path,
-                new_position: req.line,
-            }],
+            comments: [line_comment(&comment)],
         };
         let resp: ReviewResp = self.http.post_json(&path, &body).await?;
         Ok(Comment {
@@ -902,6 +993,8 @@ impl ForgeRepository for GiteaRepository {
 
     /// The forge does not refuse a review of an older commit (it marks an approval as stale), so
     /// the head is read right before the write.
+    ///
+    /// The forge publishes the author's other pending comments together with the review.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         #[derive(Serialize)]
         struct Body<'a> {
@@ -909,6 +1002,8 @@ impl ForgeRepository for GiteaRepository {
             body: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             commit_id: Option<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            comments: Vec<serde_json::Value>,
         }
         #[derive(Deserialize)]
         struct ReviewResp {
@@ -923,14 +1018,17 @@ impl ForgeRepository for GiteaRepository {
             ReviewEvent::RequestChanges => "REQUEST_CHANGES",
             ReviewEvent::Comment => "COMMENT",
         };
-        let commit_id = confirm_if_expected(
-            req.expected_head_sha.as_deref(),
-            number,
-            self.get_pr_head_sha(number),
-        )
-        .await?;
+        self.check_ranges(&req.comments).await?;
+        let commit_id = match req.expected_head_sha {
+            // The lines count in one commit, so name it.
+            None if !req.comments.is_empty() => self.get_pr_head_sha(number).await?,
+            ref expected => {
+                let head = self.get_pr_head_sha(number);
+                confirm_if_expected(expected.as_deref(), number, head).await?
+            }
+        };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        let resp: ReviewResp = self
+        let sent: Result<ReviewResp> = self
             .http
             .post_json(
                 &path,
@@ -938,9 +1036,14 @@ impl ForgeRepository for GiteaRepository {
                     event,
                     body: &req.body,
                     commit_id,
+                    comments: req.comments.iter().map(line_comment).collect(),
                 },
             )
-            .await?;
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => return Err(self.explain_pending(number, &req.comments, e).await),
+        };
         Ok(Comment {
             id: resp.id.to_string(),
             body: resp.body.unwrap_or_else(|| req.body.clone()),

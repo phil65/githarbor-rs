@@ -9,6 +9,9 @@ import githarbor_rs
 
 class _MockHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
+        if self.path.startswith("/repositories/acme/app/pullrequests/5/diffstat"):
+            self._send_json(200, {"values": [{"new": {"path": "a.rs"}}]})
+            return
         if self.path == "/repos/phil65/githarbor":
             payload = {
                 "name": "githarbor",
@@ -323,13 +326,21 @@ class _MockHandler(BaseHTTPRequestHandler):
                 201,
                 {"number": 42, "title": data["title"], "body": data.get("body", ""), "state": "open"},
             )
+        elif self.path == "/repositories/acme/app/pullrequests/5/comments":
+            if json.loads(body)["inline"]["to"] == 2:
+                self._send_json(403, {"error": {"message": "no"}})
+            else:
+                created = "2026-01-03T00:00:00+00:00"
+                self._send_json(201, {"id": 101, "created_on": created})
         elif self.path == "/repos/phil65/githarbor/pulls/5/reviews":
             data = json.loads(body)
             self._send_json(
                 200,
                 {
                     "id": 77,
-                    "body": data.get("body", ""),
+                    "body": json.dumps(data["comments"])
+                    if data.get("body") == "ECHO"
+                    else data.get("body", ""),
                     "user": {"login": "reviewer"},
                     "submitted_at": "2026-12-06T12:00:00Z",
                 },
@@ -657,6 +668,35 @@ async def test_multi_forge_owner_and_write_mutations(mock_server: str) -> None:
     assert moved.value.actual is None
     with pytest.raises(githarbor_rs.ValidationError):
         await gh.submit_pr_review(5, "approve", expected_head_sha="main")
+
+    comments = [
+        githarbor_rs.ReviewLineComment("src/lib.rs", 3, "range", start_line=1),
+        githarbor_rs.ReviewLineComment("src/lib.rs", 2, "gone", side="old"),
+    ]
+    review = await gh.submit_pr_review(5, "comment", "ECHO", comments=comments)
+    assert json.loads(review.body) == [
+        {
+            "path": "src/lib.rs", "line": 3, "side": "RIGHT", "body": "range",
+            "start_line": 1, "start_side": "RIGHT",
+        },
+        {"path": "src/lib.rs", "line": 2, "side": "LEFT", "body": "gone"},
+    ]
+    with pytest.raises(githarbor_rs.ValidationError, match="diff side"):
+        githarbor_rs.ReviewLineComment("a", 1, "x", side="left")  # type: ignore[arg-type]
+    with pytest.raises(githarbor_rs.ValidationError, match="line comment 1"):
+        bad = githarbor_rs.ReviewLineComment("a", 1, "x", start_line=2)
+        await gh.submit_pr_review(5, "comment", comments=[bad])
+
+    bb = githarbor_rs.open(
+        "https://bitbucket.org/acme/app", base_url=mock_server, token="test-tok"
+    )
+    comments = [githarbor_rs.ReviewLineComment("a.rs", n, f"line {n}") for n in (1, 2)]
+    with pytest.raises(githarbor_rs.PartialReviewError, match="1 of 2") as partial:
+        await bb.submit_pr_review(5, "approve", comments=comments)
+    assert partial.value.posted == ["101"]
+    assert (partial.value.total, partial.value.verdict) == (2, False)
+    assert (partial.value.summary, partial.value.unpublished) == (False, False)
+    assert isinstance(partial.value.__cause__, githarbor_rs.AuthError)
 
     owner = githarbor_rs.open_owner(
         "https://github.com/phil65", base_url=mock_server, token="test-tok"

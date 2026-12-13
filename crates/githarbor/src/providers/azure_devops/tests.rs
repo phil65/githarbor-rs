@@ -1526,6 +1526,7 @@ async fn review_comments_name_the_iteration_of_the_commit() {
         commit_id: SHA_B.into(),
         path: "src/a.rs".into(),
         line: 5,
+        ..Default::default()
     };
     assert_eq!(repo.add_pr_review_comment(&req).await.unwrap().id, "150:1");
     req.path = "src/untouched.rs".into();

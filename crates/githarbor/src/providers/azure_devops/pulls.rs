@@ -1,6 +1,6 @@
 //! Pull request helpers: models, diffs, threads, completion and branch policies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -12,8 +12,9 @@ use super::types::*;
 use crate::error::{Error, Result};
 use crate::model::{
     Comment, CommitStatusState, CreatePullRequestReviewComment, PullRequest, PullRequestState,
-    ReviewThread, StatusCheck,
+    ReviewLineComment, ReviewThread, StatusCheck, SubmitReview,
 };
+use crate::review::Written;
 
 /// Lists cut descriptions at this many UTF-16 units; only a single pull request has all of it.
 const LIST_DESCRIPTION_LIMIT: usize = 400;
@@ -388,64 +389,127 @@ impl AzureDevOpsRepository {
         &self,
         req: &CreatePullRequestReviewComment,
     ) -> Result<Comment> {
-        let iterations = self.raw_iterations(req.number).await?;
+        let comment = req.line_comment();
+        let contexts = self
+            .thread_contexts(req.number, &req.commit_id, std::slice::from_ref(&comment))
+            .await?;
+        self.create_thread(req.number, &req.body, contexts.into_iter().next())
+            .await
+    }
+
+    /// Where each comment goes in the diff of the iteration (push) whose head is `commit`, or of
+    /// the latest one. Fails if one of them has no place, before anything is written.
+    async fn thread_contexts(
+        &self,
+        number: u64,
+        commit: &str,
+        comments: &[ReviewLineComment],
+    ) -> Result<Vec<(Value, Value)>> {
+        let iterations = self.raw_iterations(number).await?;
         let latest = iterations.iter().max_by_key(|i| i.id);
-        let iteration = if req.commit_id.is_empty() {
+        let iteration = if commit.is_empty() {
             latest
         } else {
             iterations.iter().rev().find(|i| {
                 i.source_ref_commit
                     .as_ref()
-                    .is_some_and(|c| c.commit_id.eq_ignore_ascii_case(&req.commit_id))
+                    .is_some_and(|c| c.commit_id.eq_ignore_ascii_case(commit))
             })
         };
         let iteration = iteration.map(|i| i.id).ok_or_else(|| {
             Error::Validation(format!(
-                "commit '{}' is not the head of an iteration (push) of pull request #{}",
-                req.commit_id, req.number
+                "commit '{commit}' is not the head of an iteration (push) of pull request #{number}"
             ))
         })?;
 
-        let file_path = format!("/{}", trim_slash(&req.path));
-        let changes_path = self.pull_path(req.number, &format!("/iterations/{iteration}/changes"));
+        let file_path = |c: &ReviewLineComment| format!("/{}", trim_slash(&c.path));
+        let mut wanted: HashSet<String> = comments.iter().map(file_path).collect();
+        let mut tracking_ids = HashMap::new();
+        let changes_path = self.pull_path(number, &format!("/iterations/{iteration}/changes"));
         let mut skip = 0;
-        let tracking_id = loop {
+        while !wanted.is_empty() {
             let query = [("$top", "2000".to_string()), ("$skip", skip.to_string())];
             let page: AzIterationChanges = self.http.get_json(&changes_path, &query).await?;
-            if let Some(change) = page
-                .change_entries
-                .iter()
-                .find(|c| c.item.path.as_deref() == Some(file_path.as_str()))
-            {
-                break change.change_tracking_id;
+            for change in page.change_entries {
+                if let Some(path) = change.item.path.and_then(|p| wanted.take(&p)) {
+                    tracking_ids.insert(path, change.change_tracking_id);
+                }
             }
             match page.next_skip {
                 Some(next) if next > skip => skip = next,
-                _ => {
-                    return Err(Error::Validation(format!(
-                        "pull request #{} does not change '{}'",
-                        req.number, req.path
-                    )));
-                }
+                _ => break,
             }
-        };
-        let position = json!({ "line": req.line, "offset": 1 });
-        let thread = json!({
-            "filePath": file_path,
-            "rightFileStart": position,
-            "rightFileEnd": position,
-        });
-        // Equal iterations mean: compared with the common commit of source and target ("Pull Request
-        // Threads - Create", `CommentIterationContext`), like the change list read above.
-        let pull = json!({
-            "changeTrackingId": tracking_id,
-            "iterationContext": {
-                "firstComparingIteration": iteration,
-                "secondComparingIteration": iteration,
-            },
-        });
-        self.create_thread(req.number, &req.body, Some((thread, pull)))
-            .await
+        }
+        comments
+            .iter()
+            .map(|comment| {
+                let path = file_path(comment);
+                let Some(tracking_id) = tracking_ids.get(&path) else {
+                    return Err(Error::Validation(format!(
+                        "pull request #{number} does not change '{}'",
+                        comment.path
+                    )));
+                };
+                let (start, end) = if comment.is_old_side() {
+                    ("leftFileStart", "leftFileEnd")
+                } else {
+                    ("rightFileStart", "rightFileEnd")
+                };
+                let first = comment.range_start().unwrap_or(comment.line);
+                let thread = json!({
+                    "filePath": path,
+                    start: { "line": first, "offset": 1 },
+                    end: { "line": comment.line, "offset": 1 },
+                });
+                // Equal iterations mean: compared with the common commit of source and target
+                // ("Pull Request Threads - Create", `CommentIterationContext`), like the change
+                // list read above.
+                let pull = json!({
+                    "changeTrackingId": tracking_id,
+                    "iterationContext": {
+                        "firstComparingIteration": iteration,
+                        "secondComparingIteration": iteration,
+                    },
+                });
+                Ok((thread, pull))
+            })
+            .collect()
+    }
+
+    /// Post the line comments of a review and then its text, but not the vote. Returns the comment
+    /// to report (the text, else the first line comment) and what is written.
+    pub(super) async fn post_review(
+        &self,
+        number: u64,
+        req: &SubmitReview,
+        head: Option<&str>,
+    ) -> Result<(Comment, Written)> {
+        let contexts = self
+            .thread_contexts(number, head.unwrap_or_default(), &req.comments)
+            .await?;
+        let mut written = Written::of(&req.comments);
+        let mut main = None;
+        for (comment, context) in req.comments.iter().zip(contexts) {
+            match self
+                .create_thread(number, &comment.body, Some(context))
+                .await
+            {
+                Ok(posted) => {
+                    written.posted.push(posted.id.clone());
+                    main.get_or_insert(posted);
+                }
+                Err(e) => return Err(written.fail(e)),
+            }
+        }
+        if !req.body.trim().is_empty() {
+            match self.create_thread(number, &req.body, None).await {
+                Ok(posted) => main = Some(posted),
+                Err(e) => return Err(written.fail(e)),
+            }
+            written.summary = true;
+        }
+        let main = main.ok_or_else(|| Error::Validation("an empty review".into()))?;
+        Ok((main, written))
     }
 
     /// Identity of the token's user, needed to vote.

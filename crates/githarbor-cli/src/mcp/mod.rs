@@ -42,6 +42,7 @@ use crate::{is_failed_run, is_terminal_run_status};
 use heads::{HeadCheck, SeenHeads};
 
 const MAX_CACHED_HANDLES: usize = 64;
+const MAX_REVIEW_COMMENTS: usize = 50;
 const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
 const DEFAULT_MAX_TREE_ENTRIES: usize = 500;
 
@@ -985,7 +986,8 @@ impl GitHarborMcp {
         to_tool_json(&issue)
     }
 
-    /// Submit a review (approve, request_changes, or comment) on a pull / merge request.
+    /// Submit a review (approve, request_changes, or comment) on a pull / merge request, with
+    /// optional line comments.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,
@@ -1001,14 +1003,21 @@ impl GitHarborMcp {
             .event
             .parse()
             .map_err(|e: githarbor::Error| ToolError::new(e.to_string()))?;
+        let comments = p.comments.unwrap_or_default();
+        if comments.len() > MAX_REVIEW_COMMENTS {
+            return Err(ToolError::new(format!(
+                "at most {MAX_REVIEW_COMMENTS} line comments per review, not {}",
+                comments.len()
+            )));
+        }
         let expected_head_sha = self.seen_heads.expected(
             &repo,
             p.number,
             HeadCheck {
                 expected: p.expected_head_sha,
                 check: p.check_head,
-                // A plain comment approves nothing.
-                required: event == ReviewEvent::Approve,
+                // A plain comment approves nothing and has no lines that could be others by now.
+                required: event == ReviewEvent::Approve || !comments.is_empty(),
             },
         )?;
         let comment = repo
@@ -1018,6 +1027,7 @@ impl GitHarborMcp {
                     event,
                     body: p.body,
                     expected_head_sha,
+                    comments,
                 },
             )
             .await
@@ -2056,6 +2066,8 @@ impl GitHarborMcp {
                 commit_id: p.commit_id,
                 path: p.path,
                 line: p.line,
+                start_line: p.start_line,
+                side: p.side.unwrap_or_default(),
             })
             .await
             .map_err(map_err)?;

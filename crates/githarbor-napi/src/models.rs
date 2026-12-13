@@ -749,7 +749,43 @@ pub struct JsCreateReviewCommentInput {
     pub body: String,
     pub commit_id: String,
     pub path: String,
+    /// Line, or last line of a range.
     pub line: u32,
+    /// First line of a range.
+    pub start_line: Option<u32>,
+    /// "new" (default), or "old" for removed lines, with line numbers of the old file.
+    pub side: Option<String>,
+}
+
+/// Comment on a line, or on the lines `startLine` to `line`, as part of a review.
+#[napi(object)]
+pub struct JsReviewLineComment {
+    pub path: String,
+    /// Line, or last line of a range.
+    pub line: u32,
+    /// First line of a range.
+    pub start_line: Option<u32>,
+    /// "new" (default), or "old" for removed lines, with line numbers of the old file.
+    pub side: Option<String>,
+    pub body: String,
+}
+
+pub(crate) fn diff_side(side: Option<&str>) -> napi::Result<DiffSide> {
+    side.map_or(Ok(DiffSide::default()), |s| {
+        s.parse().map_err(crate::to_napi_err)
+    })
+}
+
+impl JsReviewLineComment {
+    pub(crate) fn into_core(self) -> napi::Result<ReviewLineComment> {
+        Ok(ReviewLineComment {
+            side: diff_side(self.side.as_deref())?,
+            path: self.path,
+            line: u64::from(self.line),
+            start_line: self.start_line.map(u64::from),
+            body: self.body,
+        })
+    }
 }
 
 #[napi(object)]
@@ -859,6 +895,8 @@ pub struct JsMergePullRequestInput {
 #[napi(object)]
 #[derive(Default)]
 pub struct JsSubmitReviewOptions {
+    /// Comments on lines of the diff, posted together with the review.
+    pub comments: Option<Vec<JsReviewLineComment>>,
     /// Review only this head commit (full SHA or at least 7 characters); another head rejects with
     /// the `code` `Cancelled`.
     pub expected_head_sha: Option<String>,

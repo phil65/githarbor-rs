@@ -321,3 +321,56 @@ async fn the_resolved_repository_counts_not_its_spelling() {
         .unwrap_err();
     assert!(error.0.contains("was not shown"), "{error}");
 }
+
+fn line_comments(count: usize) -> Value {
+    let comment = json!({ "path": "a.rs", "line": 3, "start_line": 2, "side": "old", "body": "x" });
+    json!({ "comments": vec![comment; count] })
+}
+
+#[tokio::test]
+async fn line_comments_need_a_head_that_was_seen() {
+    let session = Session::start(REPO).await;
+    for event in ["comment", "request_changes"] {
+        let error = session.review(event, line_comments(1)).await.unwrap_err();
+        assert!(error.0.contains("was not shown"), "{error}");
+    }
+    session.read_with("get_pr_diff").await;
+    session.review("comment", line_comments(1)).await.unwrap();
+    let sent = session.forge.lock().unwrap().reviews[0].clone();
+    assert_eq!(sent["commit_id"], json!(OLD));
+    assert_eq!(
+        sent["comments"],
+        json!([{
+            "path": "a.rs", "line": 3, "side": "LEFT", "body": "x",
+            "start_line": 2, "start_side": "LEFT"
+        }])
+    );
+    session.set(|f| f.head = NEW);
+    let error = session
+        .review("comment", line_comments(1))
+        .await
+        .unwrap_err();
+    assert!(error.0.contains(NEW), "{error}");
+    let mut unchecked = line_comments(1);
+    unchecked["check_head"] = json!(false);
+    session.review("comment", unchecked).await.unwrap();
+    assert_eq!(session.writes(), (0, 2));
+}
+
+#[tokio::test]
+async fn line_comments_are_limited_and_strict() {
+    let session = Session::start(REPO).await;
+    session.read_with("get_pr_diff").await;
+    session.review("comment", line_comments(50)).await.unwrap();
+    let error = session
+        .review("comment", line_comments(51))
+        .await
+        .unwrap_err();
+    assert!(error.0.contains("at most 50"), "{error}");
+    // A misspelled range would otherwise become a comment on one line.
+    let misspelled = json!({
+        "number": 7, "event": "comment", "body": "",
+        "comments": [{ "path": "a.rs", "line": 3, "startLine": 2, "body": "x" }]
+    });
+    assert!(serde_json::from_value::<SubmitReviewParam>(misspelled).is_err());
+}

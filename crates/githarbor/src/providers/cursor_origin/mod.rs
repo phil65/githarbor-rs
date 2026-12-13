@@ -26,11 +26,12 @@ use crate::model::{
     IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
     MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Reaction, Release, RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
 use crate::repository::Repository;
+use crate::review::check_count;
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -556,6 +557,19 @@ impl CursorOriginRepository {
             verified: false,
         }
     }
+}
+
+/// A comment on lines of a version's diff. Origin takes any line of a changed file.
+fn line_comment(comment: &ReviewLineComment) -> Value {
+    let mut inline = json!({
+        "path": comment.path,
+        "side": if comment.is_old_side() { "left" } else { "right" },
+        "startLine": comment.range_start().unwrap_or(comment.line),
+    });
+    if comment.range_start().is_some() {
+        inline["endLine"] = json!(comment.line);
+    }
+    json!({ "body": comment.body, "inline": inline })
 }
 
 #[async_trait]
@@ -1418,10 +1432,7 @@ impl ForgeRepository for CursorOriginRepository {
     }
 
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment> {
-        let mut body = json!({
-            "body": req.body,
-            "inline": { "path": req.path, "side": "right", "startLine": req.line },
-        });
+        let mut body = line_comment(&req.line_comment());
         // Only the latest version is readable, so a commit id must name the current head.
         let commit = req.commit_id.trim();
         if !commit.is_empty() {
@@ -1453,6 +1464,12 @@ impl ForgeRepository for CursorOriginRepository {
             let head = confirm_head(expected, pull.head_sha(), number)?;
             body["versionNumber"] = json!(self.version_of(&pull, &head)?.to_string());
             pinned = Some(head);
+        }
+        // Without a version they are about the latest one. Either none of them is written or all.
+        if !req.comments.is_empty() {
+            check_count(&req.comments, 50, ForgeKind::CursorOrigin)?;
+            let comments: Vec<_> = req.comments.iter().map(line_comment).collect();
+            body["comments"] = json!(comments);
         }
         let result: Result<OriginReview> = self
             .http

@@ -20,9 +20,9 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
-    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -131,6 +131,26 @@ impl GitHubRepository {
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
+}
+
+/// A review comment without its commit. GitHub refuses lines that are not in the diff.
+fn line_comment(comment: &ReviewLineComment) -> serde_json::Value {
+    let side = if comment.is_old_side() {
+        "LEFT"
+    } else {
+        "RIGHT"
+    };
+    let mut body = serde_json::json!({
+        "path": comment.path,
+        "line": comment.line,
+        "side": side,
+        "body": comment.body,
+    });
+    if let Some(start) = comment.range_start() {
+        body["start_line"] = serde_json::json!(start);
+        body["start_side"] = serde_json::json!(side);
+    }
+    body
 }
 
 #[async_trait]
@@ -974,22 +994,9 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment> {
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-            commit_id: &'a str,
-            path: &'a str,
-            line: u64,
-            side: &'static str,
-        }
         let path = self.repo_path(&format!("/pulls/{}/comments", req.number));
-        let body = Body {
-            body: &req.body,
-            commit_id: &req.commit_id,
-            path: &req.path,
-            line: req.line,
-            side: "RIGHT",
-        };
+        let mut body = line_comment(&req.line_comment());
+        body["commit_id"] = serde_json::json!(req.commit_id);
         let raw: GhComment = self.http.post_json(&path, &body).await?;
         Ok(raw.into_model())
     }
@@ -1003,6 +1010,8 @@ impl ForgeRepository for GitHubRepository {
             body: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             commit_id: Option<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            comments: Vec<serde_json::Value>,
         }
         #[derive(Deserialize)]
         struct ReviewResp {
@@ -1017,12 +1026,14 @@ impl ForgeRepository for GitHubRepository {
             ReviewEvent::RequestChanges => "REQUEST_CHANGES",
             ReviewEvent::Comment => "COMMENT",
         };
-        let commit_id = confirm_if_expected(
-            req.expected_head_sha.as_deref(),
-            number,
-            self.get_pr_head_sha(number),
-        )
-        .await?;
+        let commit_id = match req.expected_head_sha {
+            // The lines count in one commit, so name it.
+            None if !req.comments.is_empty() => self.get_pr_head_sha(number).await?,
+            ref expected => {
+                let head = self.get_pr_head_sha(number);
+                confirm_if_expected(expected.as_deref(), number, head).await?
+            }
+        };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
         let resp: ReviewResp = self
             .http
@@ -1032,6 +1043,7 @@ impl ForgeRepository for GitHubRepository {
                     event,
                     body: &req.body,
                     commit_id,
+                    comments: req.comments.iter().map(line_comment).collect(),
                 },
             )
             .await?;

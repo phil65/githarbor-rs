@@ -1180,6 +1180,36 @@ pub(super) struct CafeReviewReceipt {
     pub(super) author: Option<CafeAuthor>,
 }
 
+/// Both commits of the diff that `/changes` shows; only the base is of interest.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CafePullBase {
+    pub(super) base_oid: String,
+}
+
+/// A review draft as later requests name it: every change makes a new version.
+#[derive(serde::Serialize, Deserialize)]
+pub(super) struct CafeDraftVersion {
+    pub(super) id: String,
+    pub(super) version: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CafeDraft {
+    pub(super) draft: Option<CafeDraftVersion>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CafeDraftComment {
+    pub(super) draft: CafeDraftVersion,
+    pub(super) comment: CafeId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CafeId {
+    pub(super) id: String,
+}
+
 // --- Releases ---------------------------------------------------------------
 
 #[derive(Deserialize)]

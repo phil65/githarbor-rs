@@ -32,11 +32,12 @@ use crate::model::{
     Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
     MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Reaction, Release, RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
 use crate::repository::Repository;
+use crate::review::Written;
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -552,6 +553,34 @@ impl BitbucketRepository {
         Ok(raw.into_model())
     }
 
+    /// Refuse comments on files that the pull request does not change: each comment takes its own
+    /// request, so a wrong path must be found before the first one.
+    async fn check_changed(&self, number: u64, comments: &[ReviewLineComment]) -> Result<()> {
+        if comments.is_empty() {
+            return Ok(());
+        }
+        let query = [("pagelen", DIFFSTAT_PAGE.to_string())];
+        let path = self.pr_path(number, "/diffstat");
+        let stats: Vec<BbDiffStat> = paginate(&self.http, &path, &query, None, |_| true).await?;
+        let has = |file: &Option<BbDiffFile>, path: &str| {
+            file.as_ref()
+                .is_some_and(|f| f.path.as_deref() == Some(path))
+        };
+        for comment in comments {
+            // A removed line can also be named by the old path of the file.
+            let found = stats.iter().any(|s| {
+                has(&s.new, &comment.path) || (comment.is_old_side() && has(&s.old, &comment.path))
+            });
+            if !found {
+                return Err(Error::Validation(format!(
+                    "pull request #{number} does not change '{}'",
+                    comment.path
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Wait for a merge that Bitbucket continues in the background.
     async fn wait_merge(&self, number: u64, headers: &HeaderMap) -> Result<()> {
         let location = headers
@@ -636,6 +665,20 @@ impl BitbucketRepository {
             "commit": { "type": "commit", "hash": hash },
         }))
     }
+}
+
+/// A comment on lines of the diff: `to` counts in the new file, `from` in the old one.
+fn line_comment(comment: &ReviewLineComment) -> Value {
+    let (line, start) = if comment.is_old_side() {
+        ("from", "start_from")
+    } else {
+        ("to", "start_to")
+    };
+    let mut inline = json!({ "path": comment.path, line: comment.line });
+    if let Some(first) = comment.range_start() {
+        inline[start] = json!(first);
+    }
+    json!({ "content": { "raw": comment.body }, "inline": inline })
 }
 
 #[async_trait]
@@ -1456,14 +1499,8 @@ impl ForgeRepository for BitbucketRepository {
 
     /// Comments anchor to the current head of the pull request; `commit_id` has no equivalent.
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment> {
-        self.post_comment(
-            req.number,
-            &json!({
-                "content": { "raw": req.body },
-                "inline": { "path": req.path, "to": req.line },
-            }),
-        )
-        .await
+        self.post_comment(req.number, &line_comment(&req.line_comment()))
+            .await
     }
 
     /// A review is a vote plus a separate comment. The comment goes first, so that a failure in
@@ -1472,31 +1509,63 @@ impl ForgeRepository for BitbucketRepository {
     ///
     /// Bitbucket has no check of the head commit: it is read right before the write, and a push in
     /// between is not noticed.
+    ///
+    /// Line comments take a request each. They come first and the vote last, with the head read
+    /// again in between, so that a failure never leaves a vote without what belongs to it.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let vote = match req.event {
             ReviewEvent::Approve => Some("approve"),
             ReviewEvent::RequestChanges => Some("request-changes"),
             ReviewEvent::Comment => None,
         };
-        confirm_if_expected(
-            req.expected_head_sha.as_deref(),
-            number,
-            self.get_pr_head_sha(number),
-        )
-        .await?;
-        let comment = if req.body.trim().is_empty() {
-            None
-        } else {
-            Some(self.add_pr_comment(number, &req.body).await?)
+        let confirm = || {
+            confirm_if_expected(
+                req.expected_head_sha.as_deref(),
+                number,
+                self.get_pr_head_sha(number),
+            )
         };
+        if vote.is_none() && req.comments.is_empty() && req.body.trim().is_empty() {
+            return Err(Error::Validation("a comment review needs a body".into()));
+        }
+        self.check_changed(number, &req.comments).await?;
+        confirm().await?;
+        let mut written = Written::of(&req.comments);
+        let mut comment = None;
+        for line in &req.comments {
+            match self.post_comment(number, &line_comment(line)).await {
+                Ok(posted) => {
+                    written.posted.push(posted.id.clone());
+                    comment.get_or_insert(posted);
+                }
+                Err(e) => return Err(written.fail(e)),
+            }
+        }
+        if !req.body.trim().is_empty() {
+            match self.add_pr_comment(number, &req.body).await {
+                Ok(posted) => comment = Some(posted),
+                Err(e) => return Err(written.fail(e)),
+            }
+            written.summary = true;
+        }
         let Some(vote) = vote else {
             return comment
                 .ok_or_else(|| Error::Validation("a comment review needs a body".to_string()));
         };
-        let participant: BbParticipant = self
+        if !req.comments.is_empty()
+            && let Err(e) = confirm().await
+        {
+            return Err(written.fail(e));
+        }
+        let voted: Result<BbParticipant> = self
             .http
             .post_json(&self.pr_path(number, &format!("/{vote}")), &json!({}))
-            .await?;
+            .await;
+        let participant = match voted {
+            Ok(participant) => participant,
+            Err(e) if req.comments.is_empty() => return Err(e),
+            Err(e) => return Err(written.fail(e)),
+        };
         Ok(comment.unwrap_or_else(|| Comment {
             id: format!("{vote}-{number}"),
             body: String::new(),

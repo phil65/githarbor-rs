@@ -1381,6 +1381,7 @@ async fn comment_ids_round_trip_through_every_write() {
             commit_id: SHA_B.into(),
             path: "src/lib.rs".into(),
             line: 7,
+            ..Default::default()
         })
         .await
         .unwrap();

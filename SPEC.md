@@ -201,6 +201,7 @@ methods) instead of long positional argument lists.
 | **Files & downloads** | `get_file(path, git_ref)`, `list_tree(path, git_ref, recursive)`, `download(path, dest, opts)` |
 | **Issues** | `get_issue(number)`, `list_issues(opts)`, `create_issue(req)`, `update_issue(number, req)`, `list_issue_comments(number)`, `add_issue_comment(number, body)` |
 | **Pull / Merge Requests** | `get_pull_request(number)`, `list_pull_requests(opts)`, `create_pull_request(req)`, `update_pull_request(number, req)`, `create_pull_request_from_diff(req)`, `list_pr_files(number)`, `get_pr_diff(number)`, `list_pr_comments(number)`, `add_pr_comment(number, body)`, `add_pr_review_comment(req)`, `submit_pr_review(number, req)`, `merge_pull_request(number, req)` |
+| **Line comments** | `comments: Vec<ReviewLineComment>` (`path`, `line`, `start_line`, `side: New \| Old`, `body`) in `submit_pr_review`; `start_line` and `side` in `add_pr_review_comment`. Checked completely before the first write; `Error::PartialReview` when a forge that takes several requests fails in between |
 | **Pinning** | `get_pr_head_sha(number)`; `expected_head_sha` in `submit_pr_review` and `merge_pull_request`: nothing is written unless the head is that commit, else `Error::HeadMoved { expected, actual }` |
 | **Releases** | `get_release(tag)`, `get_latest_release(opts)`, `list_releases(opts)`, `create_release(req)` |
 | **CI / Workflows** | `list_workflows()`, `get_workflow(id)`, `get_workflow_run(id)` |
@@ -270,6 +271,7 @@ Works identically on GitHub, GitLab, and Gitea/Forgejo.
 | **Issues** | `/issues` (filter out PRs!) | `/issues` | `/issues?type=issues` |
 | **PRs / MRs** | `/pulls` | `/merge_requests` | `/pulls` |
 | **Review comment** | `/pulls/{n}/comments` | `/merge_requests/{n}/discussions` | `/pulls/{n}/reviews` |
+| **Review with line comments** | `/pulls/{n}/reviews` `comments` (`line`, `side`, `start_line`, `start_side`) | `draft_notes` per comment, `approve`, then `draft_notes/bulk_publish` (`ids`, `note`, `reviewer_state`) | `/pulls/{n}/reviews` `comments` (`new_position`, `old_position`; Forgejo 16+ `extra_lines_count`) |
 | **Merge / approve pinned to a head** | merge `sha` (409); review `commit_id` only anchors, so read before | merge and approve `sha` (409) | merge `head_commit_id` (409); review `commit_id` only marks it stale, so read before |
 | **Releases** | `/releases` | `/releases` | `/releases` |
 | **Languages** | `/languages` (bytes) | `/languages` (% → normalized or preserved) | `/languages` (bytes) |
@@ -293,7 +295,8 @@ about units!)*
 - All model types exposed as lightweight `#[pyclass(frozen, get_all)]` with `__repr__`, `__eq__`,
   and `.to_dict()` — **zero Pydantic import** on startup.
 - Dedicated exception hierarchy (`GitHarborError`, `NotFoundError`, `AuthError`, `RateLimitError`,
-  `NotSupportedError`, `ValidationError`, `HeadMovedError` with `expected` and `actual`).
+  `NotSupportedError`, `ValidationError`, `HeadMovedError` with `expected` and `actual`,
+  `PartialReviewError` with what is already written).
 
 ### `githarbor-napi` (TypeScript / Bun / Node — `napi-rs`)
 

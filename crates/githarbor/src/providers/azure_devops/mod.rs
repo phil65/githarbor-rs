@@ -1198,12 +1198,15 @@ impl ForgeRepository for AzureDevOpsRepository {
     /// A review is a vote (approve: 10, request changes: -5 "wait for author") plus, when there is
     /// a text, a comment thread. Neither has a check of the head commit: it is read right before
     /// the write, and a push in between is not noticed.
+    ///
+    /// Each line comment is a thread of its own. They come first and the vote last, with the head
+    /// read again in between.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let has_body = !req.body.trim().is_empty();
-        let (vote, label) = match req.event {
-            ReviewEvent::Approve => (10, "Approved"),
-            ReviewEvent::RequestChanges => (-5, "Waiting for author"),
-            ReviewEvent::Comment if has_body => (0, ""),
+        let vote = match req.event {
+            ReviewEvent::Approve => Some((10, "Approved")),
+            ReviewEvent::RequestChanges => Some((-5, "Waiting for author")),
+            ReviewEvent::Comment if has_body || !req.comments.is_empty() => None,
             ReviewEvent::Comment => {
                 return Err(Error::Validation("a comment review needs a body".into()));
             }
@@ -1215,20 +1218,35 @@ impl ForgeRepository for AzureDevOpsRepository {
                 self.get_pr_head_sha(number),
             )
         };
-        if req.event == ReviewEvent::Comment {
-            confirm().await?;
-            return self.add_pr_comment(number, &req.body).await;
-        }
+        let Some((vote, label)) = vote else {
+            let head = confirm().await?;
+            if req.comments.is_empty() {
+                return self.add_pr_comment(number, &req.body).await;
+            }
+            let (first, _) = self.post_review(number, req, head.as_deref()).await?;
+            return Ok(first);
+        };
+        // Everything that can be refused without writing anything comes first.
         let viewer = self.viewer().await?;
-        confirm().await?;
+        let head = confirm().await?;
         let path = self.pull_path(
             number,
             &format!("/reviewers/{}", encode_segment(&viewer.id)),
         );
-        let _: Value = self
-            .http
-            .put_json(&path, &json!({ "id": viewer.id, "vote": vote }))
-            .await?;
+        let ballot = json!({ "id": viewer.id, "vote": vote });
+        let cast = async || -> Result<Value> { self.http.put_json(&path, &ballot).await };
+        if !req.comments.is_empty() {
+            let (first, written) = self.post_review(number, req, head.as_deref()).await?;
+            let voted = match confirm().await {
+                Ok(_) => cast().await,
+                Err(e) => Err(e),
+            };
+            return match voted {
+                Ok(_) => Ok(first),
+                Err(e) => Err(written.fail(e)),
+            };
+        }
+        cast().await?;
         if has_body {
             return self.add_pr_comment(number, &req.body).await;
         }

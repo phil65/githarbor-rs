@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use githarbor::{DiffSide, ReviewLineComment};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -134,6 +135,8 @@ pub struct SubmitReviewParam {
     /// "approve", "request_changes", or "comment"
     pub event: String,
     pub body: String,
+    /// Line comments posted with the review (at most 50).
+    pub comments: Option<Vec<ReviewLineComment>>,
     /// Head SHA you reviewed (default: the one last shown here); refused if the PR moved on.
     pub expected_head_sha: Option<String>,
     /// false: skip the head check.
@@ -480,8 +483,12 @@ pub struct AddPrReviewCommentParam {
     pub commit_id: String,
     /// Relative file path in the diff.
     pub path: String,
-    /// Line number in the new file.
+    /// Line, or last line of a range.
     pub line: u64,
+    /// First line of a range.
+    pub start_line: Option<u64>,
+    /// "new" (default), or "old" for removed lines, with line numbers of the old file.
+    pub side: Option<DiffSide>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

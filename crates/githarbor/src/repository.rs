@@ -13,6 +13,7 @@ use crate::model::{
     SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
     UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
+use crate::review::check_comments;
 use crate::traits::ForgeRepository;
 
 /// Unified handle to a remote Git repository across GitHub, GitLab, and Gitea/Forgejo.
@@ -291,10 +292,12 @@ impl Repository {
         &self,
         req: &CreatePullRequestReviewComment,
     ) -> Result<Comment> {
+        check_comments(&[req.line_comment()])?;
         self.inner.add_pr_review_comment(req).await
     }
 
     pub async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        check_comments(&req.comments)?;
         self.inner.submit_pr_review(number, req).await
     }
 

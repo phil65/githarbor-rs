@@ -30,11 +30,13 @@ use crate::model::{
     IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
     MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Reaction, Release, RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    normalize_reaction_content,
 };
 use crate::repository::Repository;
+use crate::review::check_count;
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -829,6 +831,21 @@ async fn contents(
         .collect();
     let path = format!("{base}/{}", encode_file_path(path));
     http.get_json(&path, &query).await
+}
+
+/// A line comment about `commit`, which must be the head.
+fn line_comment(comment: &ReviewLineComment, commit: &str) -> Value {
+    let mut body = json!({
+        "path": comment.path,
+        "side": if comment.is_old_side() { "old" } else { "new" },
+        "line": comment.line,
+        "commitId": commit,
+        "body": comment.body,
+    });
+    if let Some(start) = comment.range_start() {
+        body["startLine"] = json!(start);
+    }
+    body
 }
 
 #[async_trait]
@@ -1668,20 +1685,15 @@ impl ForgeRepository for TanStackSourceRepository {
         } else {
             req.commit_id.clone()
         };
-        let body = json!({
-            "path": req.path,
-            "side": "new",
-            "line": req.line,
-            "commitId": commit,
-            "body": req.body,
-        });
+        let body = line_comment(&req.line_comment(), &commit);
         self.review_comment(req.number, &body, &req.body, None)
             .await
     }
 
     /// Submitting a review also publishes the caller's pending review comments, if there are any.
     ///
-    /// The forge checks the head only for line comments, so it is read right before the write.
+    /// The forge refuses line comments about another commit than the head, and with them the
+    /// review. It has no such check for a review without any, so the head is read right before.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
         let verdict = match req.event {
             ReviewEvent::Approve => "approved",
@@ -1689,14 +1701,37 @@ impl ForgeRepository for TanStackSourceRepository {
             ReviewEvent::Comment => "commented",
         };
         let path = self.repo_path(&format!("/pulls/{number}/reviews"));
-        let body = json!({ "verdict": verdict, "body": req.body });
-        confirm_if_expected(
+        let mut body = json!({ "verdict": verdict, "body": req.body });
+        let pinned = confirm_if_expected(
             req.expected_head_sha.as_deref(),
             number,
             self.get_pr_head_sha(number),
         )
         .await?;
-        let created: SrcCreatedComment = self.create(&path, &body).await?;
+        if !req.comments.is_empty() {
+            check_count(&req.comments, 100, ForgeKind::TanStackSource)?;
+            let head = match pinned {
+                Some(ref head) => head.clone(),
+                None => self.get_pr_head_sha(number).await?.ok_or_else(|| {
+                    Error::Validation(format!(
+                        "pull request #{number} has no head commit to comment on"
+                    ))
+                })?,
+            };
+            let comments: Vec<_> = req
+                .comments
+                .iter()
+                .map(|c| line_comment(c, &head))
+                .collect();
+            body["comments"] = json!(comments);
+        }
+        let created: SrcCreatedComment = explain_refusal(
+            self.create(&path, &body).await,
+            pinned.as_deref(),
+            None,
+            self.get_pr_head_sha(number),
+        )
+        .await?;
         Ok(self
             .posted_comment(number, true, created.id, &req.body, None)
             .await)

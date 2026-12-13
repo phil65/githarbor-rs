@@ -14,13 +14,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing is written and the call fails with the new `Error::HeadMoved { expected, actual }` (Python
   `HeadMovedError`, TypeScript `code: "Cancelled"`, CLI exit code 3). The forge's own check is used
   where it has one, see the README.
+- **Reviews with line comments**: `SubmitReview::comments` (`ReviewLineComment { path, line, start_line,
+  side, body }`; CLI `review-pr --comments <file.json|->`, MCP `submit_pr_review.comments` with at most
+  50, Python `comments=[ReviewLineComment(...)]`, TypeScript `comments`). Ranges and the old side (removed
+  lines) work where the forge has them, see the README; what it cannot express is `NotSupported` before
+  anything is written. `CreatePullRequestReviewComment` has the same `start_line` and `side`.
+- `Error::PartialReview` (Python `PartialReviewError`) for the forges that take several requests: it
+  names the line comments that are already there, so that nobody posts them twice.
 - `Repository::get_pr_head_sha` and `Repository::web_base_url`; `SubmitReview::new`.
 
 ### Changed
 - **MCP: `merge_pull_request` and approvals through `submit_pr_review` need a head commit that was
   seen.** The server remembers the head it last showed for each pull request and refuses to merge or
   approve another one, or one it never showed. `expected_head_sha` names a head explicitly,
-  `check_head: false` switches the check off.
+  `check_head: false` switches the check off. Reviews with line comments are checked the same way.
+- `Repository::add_pr_review_comment` refuses an empty path or text and the line 0 itself.
+
+### Fixed
+- **GitLab: `add_pr_review_comment` on an unchanged line was refused**, because GitLab wants its number
+  in both files. It now comes from the diff, like the old path of a renamed file.
 
 ## [0.10.0] - 2026-12-13
 

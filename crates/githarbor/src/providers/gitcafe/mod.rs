@@ -29,10 +29,11 @@ use crate::model::{
     IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
     MergePullRequest, Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release,
-    RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
+use crate::review::{Written, check_count};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
@@ -727,6 +728,103 @@ impl GitCafeRepository {
             },
         )
         .await
+    }
+}
+
+/// A comment on lines of the diff of `commit`.
+fn line_comment(comment: &ReviewLineComment, commit: &str) -> Value {
+    let side = if comment.is_old_side() {
+        "left"
+    } else {
+        "right"
+    };
+    let mut body = json!({
+        "body": comment.body,
+        "path": comment.path,
+        "line": comment.line,
+        "side": side,
+        "commitOid": commit,
+    });
+    if let Some(start) = comment.range_start() {
+        body["startLine"] = json!(start);
+        body["startSide"] = json!(side);
+    }
+    body
+}
+
+impl GitCafeRepository {
+    /// Submit `review` (the body of a review without draft) together with line comments.
+    async fn submit_draft(
+        &self,
+        number: u64,
+        mut review: Value,
+        comments: &[ReviewLineComment],
+    ) -> Result<CafeReviewReceipt> {
+        let pull = self.repo_path(&format!("/pulls/{number}"));
+        let at = format!("{pull}/review-draft/");
+        let changes: CafePullBase = self
+            .http
+            .get_json(&format!("{pull}/changes"), &[("limit", "1".to_string())])
+            .await?;
+        // `expected: null`: only when there is no draft yet.
+        let created: Result<CafeDraftVersion> = self
+            .http
+            .put_json(
+                &at,
+                &json!({
+                    "expected": null,
+                    "verdict": review["verdict"],
+                    "body": review["body"],
+                    "commitOid": review["commitOid"],
+                    "baseOid": changes.base_oid,
+                    "expectedPullVersion": review["expectedVersion"],
+                }),
+            )
+            .await;
+        let mut draft = match created {
+            Ok(draft) => draft,
+            Err(e @ Error::Validation(_)) => {
+                let existing: Result<CafeDraft> = self.http.get_json(&at, &[]).await;
+                return Err(match existing {
+                    Ok(CafeDraft { draft: Some(_) }) => Error::Validation(format!(
+                        "you have an unfinished review of pull request #{number}, and GitCafe \
+                         keeps only one; submit or discard it first"
+                    )),
+                    _ => e,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let mut written = Written::of(comments);
+        let commit = review["commitOid"].as_str().unwrap_or_default().to_string();
+        let sent = async {
+            for comment in comments {
+                let mut body = line_comment(comment, &commit);
+                body["expected"] = json!(draft);
+                let added: CafeDraftComment =
+                    self.http.post_json(&format!("{at}comments"), &body).await?;
+                draft = added.draft;
+                written.posted.push(added.comment.id);
+            }
+            review["draft"] = json!(draft);
+            self.http
+                .post_json(&format!("{pull}/reviews"), &review)
+                .await
+        }
+        .await;
+        match sent {
+            Ok(receipt) => Ok(receipt),
+            Err(e) => {
+                let discard = json!({ "expected": draft });
+                match self.http.delete_with_body(&at, Some(&discard)).await {
+                    Ok(()) => return Err(e),
+                    // Without the draft, the review was submitted after all.
+                    Err(Error::NotFound(_)) => {}
+                    Err(_) => written.unpublished = true,
+                }
+                Err(written.fail(e))
+            }
+        }
     }
 }
 
@@ -1762,13 +1860,7 @@ impl ForgeRepository for GitCafeRepository {
         } else {
             req.commit_id.clone()
         };
-        let body = json!({
-            "body": req.body,
-            "path": req.path,
-            "line": req.line,
-            "side": "right",
-            "commitOid": commit,
-        });
+        let body = line_comment(&req.line_comment(), &commit);
         let raw: CafePullComment = self
             .http
             .post_json(
@@ -1779,7 +1871,10 @@ impl ForgeRepository for GitCafeRepository {
         Ok(self.pull_comment_model(req.number, raw))
     }
 
+    /// Line comments are collected in a private review draft first, so that all of it is published
+    /// at once or not at all.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        check_count(&req.comments, 100, ForgeKind::GitCafe)?;
         let pull = self.raw_pull(number).await?;
         let head = pull
             .head_oid
@@ -1803,11 +1898,14 @@ impl ForgeRepository for GitCafeRepository {
         if !req.body.is_empty() {
             body["body"] = json!(req.body);
         }
-        let receipt: Result<CafeReviewReceipt> = self
-            .http
-            .post_json(&self.repo_path(&format!("/pulls/{number}/reviews")), &body)
-            .await;
-        let receipt = explain_refusal(
+        let receipt = if req.comments.is_empty() {
+            self.http
+                .post_json(&self.repo_path(&format!("/pulls/{number}/reviews")), &body)
+                .await
+        } else {
+            self.submit_draft(number, body, &req.comments).await
+        };
+        let receipt: CafeReviewReceipt = explain_refusal(
             receipt,
             pinned.as_deref(),
             None,

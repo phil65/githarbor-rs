@@ -187,8 +187,8 @@ githarbor merge-pr 42 --expected-head-sha 9a41f0c3
 Over **MCP** the check is on by default: the server remembers the head it last showed for each pull
 request (`get_pull_request`, `get_pr_context`, `get_pr_diff`, `list_pr_files`, `workspace_current_pr`,
 `get_workspace_brief`) and merges or approves only that one. An agent that never looked at the pull
-request is refused until it reads it, passes `expected_head_sha`, or passes `check_head: false`. Plain
-comments and change requests are only checked when a SHA is passed.
+request is refused until it reads it, passes `expected_head_sha`, or passes `check_head: false`. Comments
+and change requests are checked when they have line comments or a SHA is passed.
 
 Where the forge compares the head itself, a push cannot slip in. Elsewhere githarbor reads the head right
 before the write, and a push within that moment (one or two requests) goes unnoticed:
@@ -201,9 +201,48 @@ before the write, and a push within that moment (one or two requests) goes unnot
 | GitCafe | checked by the forge | checked by the forge |
 | Azure DevOps | checked by the forge | read before |
 | Cursor Origin | checked by the forge | filed on exactly the version that was read |
-| TanStack Source | checked by the forge | read before |
+| TanStack Source | checked by the forge | read before; with line comments checked by the forge |
 | Bitbucket Cloud | read before | read before |
 | Gitly | no merges | `NotSupported`: it reports no head commit |
+
+### Reviews with line comments
+
+`submit_pr_review` takes comments on lines of the diff and posts them together with the verdict. `line`
+counts in the new file; with `"side": "old"` (removed lines) in the old one; `start_line` makes it a range.
+
+```bash
+githarbor review-pr 42 request_changes --body "Two things" --expected-head-sha 9a41f0c3 --comments - <<'JSON'
+[{"path": "src/a.rs", "line": 12, "body": "Off by one?"},
+ {"path": "src/a.rs", "start_line": 20, "line": 24, "side": "old", "body": "Why is this gone?"}]
+JSON
+```
+
+The comments are about the expected head, or else the current one. A forge that cannot express one of them
+answers `NotSupported`, and nothing is written; no comment moves to another line. Over MCP, a review has at
+most 50 line comments.
+
+| Forge | Published | Ranges | Old side | At most |
+|---|---|---|---|---|
+| GitHub | at once | yes | yes | |
+| GitLab | at once, from draft notes | yes | yes | |
+| Gitea | at once | no | yes | |
+| Forgejo | at once | since 16.0 | yes | |
+| GitCafe | at once, from a review draft | yes | yes | 100 |
+| Cursor Origin | at once | yes | yes | 50 |
+| TanStack Source | at once | yes | yes | 100 |
+| Azure DevOps | one by one, the vote last | yes | yes | |
+| Bitbucket Cloud | one by one, the vote last | yes | yes | |
+| Gitly | no line comments | | | |
+
+When a review fails after a part of it was written, the error is `Error::PartialReview` (Python
+`PartialReviewError`) with the ids of the comments that are there: send only the rest again. That includes
+a push between the comments and the vote on Azure DevOps and Bitbucket, where no vote is cast then. Drafts
+are deleted after a failure. On GitLab the approval comes before the drafts are published, so a refused
+approval leaves nothing behind.
+
+Comments that you have pending on the same pull request are published along on Gitea, Forgejo and TanStack
+Source. With an unfinished review of yours, Cursor Origin and GitCafe refuse another one, and on GitLab
+before 19.7 githarbor does, as it would publish your drafts too.
 
 ### GitCafe (`gitcafe` feature)
 

@@ -737,6 +737,7 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
             commit_id: "h1".into(),
             path: "lib.rs".into(),
             line: 1,
+            ..Default::default()
         })
         .await
         .unwrap()

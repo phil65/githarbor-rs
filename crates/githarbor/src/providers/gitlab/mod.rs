@@ -199,6 +199,47 @@ impl GitLabRepository {
     }
 }
 
+/// The note that a review leaves. A user who cannot request changes (it takes a license) still says
+/// so in the text.
+fn review_text(req: &SubmitReview) -> String {
+    let asks = matches!(req.event, ReviewEvent::RequestChanges);
+    if !asks || req.body.starts_with("Changes requested:") {
+        req.body.clone()
+    } else if req.body.trim().is_empty() {
+        "Changes requested".to_string()
+    } else {
+        format!("Changes requested: {}", req.body)
+    }
+}
+
+/// What to return for a review that has no comment of its own. The id is not a comment id.
+fn review_record(id: String, body: &str) -> Comment {
+    Comment {
+        id,
+        body: body.to_string(),
+        author: User {
+            username: String::new(),
+            name: None,
+            email: None,
+            avatar_url: None,
+            bio: None,
+            location: None,
+            company: None,
+            blog: None,
+            url: None,
+            is_admin: None,
+            followers: None,
+            following: None,
+            public_repos: None,
+            created_at: None,
+        },
+        created_at: Utc::now(),
+        updated_at: None,
+        reply_to: None,
+        url: None,
+    }
+}
+
 #[async_trait]
 impl ForgeRepository for GitLabRepository {
     fn forge(&self) -> ForgeKind {
@@ -901,48 +942,17 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn add_pr_review_comment(&self, req: &CreatePullRequestReviewComment) -> Result<Comment> {
-        // Fetch MR diff_refs so GitLab accepts the positioned discussion note
-        let mr_path = self.project_path(&format!("/merge_requests/{}", req.number));
-        let mr: GlMergeRequest = self.http.get_json(&mr_path, &[]).await?;
-        let diff_refs = mr.diff_refs.unwrap_or_default();
-
-        #[derive(Serialize)]
-        struct Position<'a> {
-            position_type: &'static str,
-            base_sha: String,
-            start_sha: String,
-            head_sha: String,
-            old_path: &'a str,
-            new_path: &'a str,
-            new_line: u64,
-        }
-        #[derive(Serialize)]
-        struct Body<'a> {
-            body: &'a str,
-            position: Position<'a>,
-        }
         #[derive(Deserialize)]
         struct DiscussionResp {
             notes: Vec<GlNote>,
         }
-
-        let head_sha = if req.commit_id.trim().is_empty() {
-            diff_refs.head_sha.unwrap_or_default()
-        } else {
-            req.commit_id.clone()
-        };
-        let body = Body {
-            body: &req.body,
-            position: Position {
-                position_type: "text",
-                base_sha: diff_refs.base_sha.unwrap_or_else(|| head_sha.clone()),
-                start_sha: diff_refs.start_sha.unwrap_or_else(|| head_sha.clone()),
-                head_sha,
-                old_path: &req.path,
-                new_path: &req.path,
-                new_line: req.line,
-            },
-        };
+        let mr = self.raw_merge_request(req.number).await?;
+        let comment = req.line_comment();
+        let position = self
+            .positions(&mr, &req.commit_id, std::slice::from_ref(&comment))
+            .await?
+            .pop();
+        let body = serde_json::json!({ "body": req.body, "position": position });
         let disc_path = self.project_path(&format!("/merge_requests/{}/discussions", req.number));
         let resp: DiscussionResp = self.http.post_json(&disc_path, &body).await?;
         resp.notes
@@ -957,57 +967,23 @@ impl ForgeRepository for GitLabRepository {
 
     /// An approval names the expected head, which GitLab checks itself. Other reviews are notes,
     /// where the head is read right before the write.
+    ///
+    /// Line comments are collected as drafts first, so that they are published at once. The
+    /// approval comes before that: when it is refused, nothing was visible yet.
     async fn submit_pr_review(&self, number: u64, req: &SubmitReview) -> Result<Comment> {
+        if !req.comments.is_empty() {
+            return self.submit_drafts(number, req).await;
+        }
         let expected = req.expected_head_sha.as_deref();
         if matches!(req.event, ReviewEvent::Approve) {
-            let sha = sha_to_send(expected, number, self.get_pr_head_sha(number)).await?;
-            let body = sha.as_ref().map(|sha| serde_json::json!({ "sha": sha }));
-            let approve_path = self.project_path(&format!("/merge_requests/{number}/approve"));
-            let approved = self.http.post_empty(&approve_path, body.as_ref()).await;
-            explain_refusal(
-                approved,
-                sha.as_deref(),
-                Some(SHA_MISMATCH),
-                self.get_pr_head_sha(number),
-            )
-            .await?;
+            self.approve(number, expected).await?;
             if req.body.trim().is_empty() {
-                return Ok(Comment {
-                    id: format!("approve-{number}"),
-                    body: "Approved".to_string(),
-                    author: User {
-                        username: String::new(),
-                        name: None,
-                        email: None,
-                        avatar_url: None,
-                        bio: None,
-                        location: None,
-                        company: None,
-                        blog: None,
-                        url: None,
-                        is_admin: None,
-                        followers: None,
-                        following: None,
-                        public_repos: None,
-                        created_at: None,
-                    },
-                    created_at: Utc::now(),
-                    updated_at: None,
-                    reply_to: None,
-                    url: None,
-                });
+                return Ok(review_record(format!("approve-{number}"), "Approved"));
             }
         } else {
             confirm_if_expected(expected, number, self.get_pr_head_sha(number)).await?;
         }
-        let body_text = if matches!(req.event, ReviewEvent::RequestChanges)
-            && !req.body.starts_with("Changes requested:")
-        {
-            format!("Changes requested: {}", req.body)
-        } else {
-            req.body.clone()
-        };
-        self.add_pr_comment(number, &body_text).await
+        self.add_pr_comment(number, &review_text(req)).await
     }
 
     async fn merge_pull_request(&self, number: u64, req: &MergePullRequest) -> Result<()> {
@@ -2241,6 +2217,7 @@ fn count_diff_lines(patch: &str) -> (u64, u64) {
     (adds, dels)
 }
 
+mod review;
 #[cfg(test)]
 mod tests;
 mod types;

@@ -684,15 +684,90 @@ pub struct CreatePullRequest {
     pub draft: bool,
 }
 
+/// Side of a diff that a line number counts on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DiffSide {
+    /// The changed file: added and unchanged lines.
+    #[default]
+    New,
+    /// The file before the change: removed lines.
+    Old,
+}
+
+impl FromStr for DiffSide {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "new" => Ok(Self::New),
+            "old" => Ok(Self::Old),
+            other => Err(Error::Validation(format!(
+                "invalid diff side: '{other}' (expected new or old)"
+            ))),
+        }
+    }
+}
+
+/// Comment on a line, or on the lines `start_line..=line`, as part of a review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+// A misspelled `start_line` or `side` must not silently put the comment somewhere else.
+#[serde(deny_unknown_fields)]
+pub struct ReviewLineComment {
+    pub path: String,
+    /// Line, or last line of a range.
+    pub line: u64,
+    /// First line of a range.
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    /// "new" (default), or "old" for removed lines, with line numbers of the old file.
+    #[serde(default)]
+    pub side: DiffSide,
+    pub body: String,
+}
+
+impl ReviewLineComment {
+    /// Comment on one line of the new side.
+    pub fn new(path: impl Into<String>, line: u64, body: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            line,
+            body: body.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Comment on the range from `start_line`.
+    pub fn from_line(mut self, start_line: u64) -> Self {
+        self.start_line = Some(start_line);
+        self
+    }
+
+    /// Comment on removed lines, with line numbers of the old file.
+    pub fn on_old_side(mut self) -> Self {
+        self.side = DiffSide::Old;
+        self
+    }
+}
+
 /// Request to add a line-level review comment on a pull / merge request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreatePullRequestReviewComment {
     pub number: u64,
     pub body: String,
     pub commit_id: String,
     pub path: String,
+    /// Line, or last line of a range.
     pub line: u64,
+    /// First line of a range.
+    #[serde(default)]
+    pub start_line: Option<u64>,
+    /// Which file the lines count in: the new one, or the old one for removed lines.
+    #[serde(default)]
+    pub side: DiffSide,
 }
 
 /// Request to create a pull / merge request directly from a unified diff.
@@ -880,6 +955,13 @@ pub struct SubmitReview {
     /// ([`Error::HeadMoved`](crate::Error::HeadMoved)).
     #[serde(default)]
     pub expected_head_sha: Option<String>,
+    /// Comments on lines of the diff, posted together with the review. They are about
+    /// `expected_head_sha`, or else the head at the time of the call. What the forge cannot express
+    /// is [`Error::NotSupported`](crate::Error::NotSupported) before anything is written; a forge
+    /// that needs several requests can fail in between
+    /// ([`Error::PartialReview`](crate::Error::PartialReview)).
+    #[serde(default)]
+    pub comments: Vec<ReviewLineComment>,
 }
 
 impl SubmitReview {
@@ -888,7 +970,14 @@ impl SubmitReview {
             event,
             body: body.into(),
             expected_head_sha: None,
+            comments: Vec::new(),
         }
+    }
+
+    /// Add comments on lines of the diff, see [`SubmitReview::comments`].
+    pub fn with_comments(mut self, comments: impl IntoIterator<Item = ReviewLineComment>) -> Self {
+        self.comments.extend(comments);
+        self
     }
 
     /// Review only this head commit, see [`SubmitReview::expected_head_sha`].

@@ -628,6 +628,9 @@ impl ForgeRepository for GitlyRepository {
                 "submit_pr_review (only approve is supported)",
             ));
         }
+        if !req.comments.is_empty() {
+            return Err(not_supported("review_comments"));
+        }
         if req.expected_head_sha.is_some() {
             return Err(not_supported(
                 "expected_head_sha (pull requests report no head commit)",

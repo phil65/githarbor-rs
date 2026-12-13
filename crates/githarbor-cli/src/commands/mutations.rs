@@ -1,6 +1,6 @@
 use githarbor::{
-    CreateIssue, CreatePullRequest, CreateRelease, IssueState, SubmitReview, UpdateIssue,
-    UpdatePullRequest,
+    CreateIssue, CreatePullRequest, CreateRelease, IssueState, ReviewLineComment, SubmitReview,
+    UpdateIssue, UpdatePullRequest,
 };
 
 use crate::{Cli, Command, open_repo, print_json};
@@ -353,7 +353,12 @@ pub(crate) async fn run_comment_and_mutation_commands(
             body,
             repo,
             expected_head_sha,
+            comments,
         } => {
+            let comments = match comments.as_deref() {
+                Some(source) => read_comments(source)?,
+                None => Vec::new(),
+            };
             let r = open_repo(repo, cli).await?;
             let c = r
                 .submit_pr_review(
@@ -362,6 +367,7 @@ pub(crate) async fn run_comment_and_mutation_commands(
                         event: *event,
                         body: body.clone(),
                         expected_head_sha: expected_head_sha.clone(),
+                        comments,
                     },
                 )
                 .await?;
@@ -404,4 +410,14 @@ pub(crate) async fn run_comment_and_mutation_commands(
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// Line comments from a JSON file, or from stdin for `-`.
+fn read_comments(source: &str) -> Result<Vec<ReviewLineComment>, Box<dyn std::error::Error>> {
+    let text = if source == "-" {
+        std::io::read_to_string(std::io::stdin())?
+    } else {
+        std::fs::read_to_string(source).map_err(|e| format!("cannot read '{source}': {e}"))?
+    };
+    serde_json::from_str(&text).map_err(|e| format!("invalid line comments: {e}").into())
 }

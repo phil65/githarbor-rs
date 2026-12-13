@@ -402,6 +402,8 @@ impl JsRepository {
                 commit_id: input.commit_id,
                 path: input.path,
                 line: u64::from(input.line),
+                start_line: input.start_line.map(u64::from),
+                side: diff_side(input.side.as_deref())?,
             })
             .await
             .map(Into::into)
@@ -964,6 +966,12 @@ impl JsRepository {
     ) -> napi::Result<JsComment> {
         let event: ReviewEvent = event.parse().map_err(to_napi_err)?;
         let options = options.unwrap_or_default();
+        let comments = options
+            .comments
+            .unwrap_or_default()
+            .into_iter()
+            .map(JsReviewLineComment::into_core)
+            .collect::<napi::Result<_>>()?;
         self.inner
             .submit_pr_review(
                 u64::from(number),
@@ -971,6 +979,7 @@ impl JsRepository {
                     event,
                     body: body.unwrap_or_default(),
                     expected_head_sha: options.expected_head_sha,
+                    comments,
                 },
             )
             .await

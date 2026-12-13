@@ -14,7 +14,7 @@ repository.workspace = true
 [features]
 default = ["github", "gitlab", "gitea", "diff"]
 github = ["dep:base64"]
-gitlab = ["dep:base64"]
+gitlab = ["dep:base64", "dep:sha1"]
 gitea = ["dep:base64"]
 gitly = []
 gitcafe = ["dep:base64", "dep:sha2"]

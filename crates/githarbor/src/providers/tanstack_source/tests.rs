@@ -2321,6 +2321,7 @@ async fn review_threads_round_trip() {
             commit_id: String::new(),
             path: "a.ts".into(),
             line: 3,
+            ..Default::default()
         })
         .await
         .unwrap();

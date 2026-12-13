@@ -318,7 +318,12 @@ export interface JsCreateReviewCommentInput {
   body: string
   commitId: string
   path: string
+  /** Line, or last line of a range. */
   line: number
+  /** First line of a range. */
+  startLine?: number
+  /** "new" (default), or "old" for removed lines, with line numbers of the old file. */
+  side?: string
 }
 
 export interface JsDiffFile {
@@ -612,6 +617,18 @@ export interface JsRepoSummary {
   warnings: Array<string>
 }
 
+/** Comment on a line, or on the lines `startLine` to `line`, as part of a review. */
+export interface JsReviewLineComment {
+  path: string
+  /** Line, or last line of a range. */
+  line: number
+  /** First line of a range. */
+  startLine?: number
+  /** "new" (default), or "old" for removed lines, with line numbers of the old file. */
+  side?: string
+  body: string
+}
+
 export interface JsReviewThread {
   id: string
   path?: string
@@ -644,6 +661,8 @@ export interface JsStatusCheck {
 }
 
 export interface JsSubmitReviewOptions {
+  /** Comments on lines of the diff, posted together with the review. */
+  comments?: Array<JsReviewLineComment>
   /**
    * Review only this head commit (full SHA or at least 7 characters); another head rejects with
    * the `code` `Cancelled`.

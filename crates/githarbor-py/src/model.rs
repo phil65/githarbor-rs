@@ -2,12 +2,13 @@ use std::collections::HashMap;
 
 use githarbor::{
     Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitBrief,
-    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, FailedJobSummary,
-    FileContent, FileEntry, FileKind, Issue, IssueBrief, IssueState, Label, LanguageStats,
-    LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief, PullRequestState, RateLimit,
-    Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary, ReviewThread, StatusCheck, Tag, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief,
-    WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
+    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide,
+    FailedJobSummary, FileContent, FileEntry, FileKind, Issue, IssueBrief, IssueState, Label,
+    LanguageStats, LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief,
+    PullRequestState, RateLimit, Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary,
+    ReviewLineComment, ReviewThread, StatusCheck, Tag, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind,
+    WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1134,6 +1135,62 @@ impl From<ReviewThread> for PyReviewThread {
     }
 }
 
+/// Comment on a line, or on the lines `start_line` to `line`, as part of a review.
+#[pyclass(name = "ReviewLineComment", frozen, get_all, from_py_object)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyReviewLineComment {
+    pub path: String,
+    pub line: u64,
+    pub body: String,
+    pub start_line: Option<u64>,
+    pub side: String,
+}
+
+#[pymethods]
+impl PyReviewLineComment {
+    #[new]
+    #[pyo3(signature = (path, line, body, *, start_line = None, side = "new"))]
+    fn new(
+        path: String,
+        line: u64,
+        body: String,
+        start_line: Option<u64>,
+        side: &str,
+    ) -> PyResult<Self> {
+        side.parse::<DiffSide>().map_err(crate::error::err_to_py)?;
+        Ok(Self {
+            path,
+            line,
+            body,
+            start_line,
+            side: side.trim().to_ascii_lowercase(),
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ReviewLineComment(path={:?}, line={}, side={:?})",
+            self.path, self.line, self.side
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl PyReviewLineComment {
+    pub fn into_core(self) -> githarbor::Result<ReviewLineComment> {
+        Ok(ReviewLineComment {
+            side: self.side.parse()?,
+            path: self.path,
+            line: self.line,
+            start_line: self.start_line,
+            body: self.body,
+        })
+    }
+}
+
 #[pyclass(name = "WorkflowArtifact", frozen, get_all)]
 #[derive(Clone, serde::Serialize)]
 pub struct PyWorkflowArtifact {
@@ -1466,6 +1523,7 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMilestone>()?;
     m.add_class::<PyReaction>()?;
     m.add_class::<PyReviewThread>()?;
+    m.add_class::<PyReviewLineComment>()?;
     m.add_class::<PyWorkflowArtifact>()?;
     m.add_class::<PyComment>()?;
     m.add_class::<PyBranch>()?;

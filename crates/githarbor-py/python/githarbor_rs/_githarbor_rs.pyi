@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,6 +20,20 @@ class HeadMovedError(GitHarborError):
 
     expected: str
     actual: str | None
+
+class PartialReviewError(GitHarborError):
+    """A review was written only in part: do not send all of it again."""
+
+    posted: list[str]
+    """Ids of the line comments that are on the forge now."""
+    total: int
+    """Number of line comments in the request."""
+    summary: bool
+    """Whether the text of the review was posted."""
+    verdict: bool
+    """Whether the approval or the request for changes was recorded."""
+    unpublished: bool
+    """Whether the line comments are still drafts that only their author sees."""
 
 class Capabilities:
     workflows: bool
@@ -293,6 +308,28 @@ class Reaction:
     created_at: str | None
     def to_dict(self) -> dict[str, Any]: ...
 
+class ReviewLineComment:
+    """Comment on a line, or on the lines `start_line` to `line`, as part of a review.
+
+    With the side "old", for removed lines, the numbers count in the old file.
+    """
+
+    path: str
+    line: int
+    body: str
+    start_line: int | None
+    side: Literal["new", "old"]
+    def __init__(
+        self,
+        path: str,
+        line: int,
+        body: str,
+        *,
+        start_line: int | None = None,
+        side: Literal["new", "old"] = "new",
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
 class ReviewThread:
     id: str
     path: str | None
@@ -449,7 +486,15 @@ class Repository:
     ) -> PullRequest: ...
     async def add_pr_comment(self, number: int, body: str) -> Comment: ...
     async def add_pr_review_comment(
-        self, number: int, body: str, commit_id: str, path: str, line: int
+        self,
+        number: int,
+        body: str,
+        commit_id: str,
+        path: str,
+        line: int,
+        *,
+        start_line: int | None = None,
+        side: Literal["new", "old"] = "new",
     ) -> Comment: ...
     async def get_release(self, tag: str) -> Release: ...
     async def get_latest_release(
@@ -565,6 +610,7 @@ class Repository:
         body: str = "",
         *,
         expected_head_sha: str | None = None,
+        comments: Sequence[ReviewLineComment] = (),
     ) -> Comment: ...
     async def merge_pull_request(
         self,

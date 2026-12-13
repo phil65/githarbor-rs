@@ -1453,6 +1453,7 @@ async fn inline_comment_is_pinned_to_the_version_of_its_commit() {
         commit_id: HEAD.into(),
         path: "src/telemetry/retry.ts".into(),
         line: 42,
+        ..Default::default()
     };
     assert_eq!(repo.add_pr_review_comment(&req).await.unwrap().id, "cmt_7");
     req.commit_id = PARENT.into();

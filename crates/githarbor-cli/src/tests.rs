@@ -530,3 +530,52 @@ async fn cli_merge_and_review_take_the_expected_head() {
         assert_eq!(crate::exit_code(error.as_ref()), 1);
     }
 }
+
+#[tokio::test]
+async fn cli_review_reads_line_comments_from_a_file() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/pulls/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 7, "title": "T", "state": "open",
+            "head": { "ref": "feat", "sha": "abc" }, "base": { "ref": "main" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/phil65/githarbor/pulls/7/reviews"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "event": "COMMENT", "body": "", "commit_id": "abc",
+            "comments": [{ "path": "a.rs", "line": 3, "side": "RIGHT", "body": "x" }]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("comments.json");
+    let uri = server.uri();
+    let review = async || {
+        let args = [
+            "githarbor",
+            "review-pr",
+            "7",
+            "comment",
+            "--repo",
+            "https://github.com/phil65/githarbor",
+            "--base-url",
+            &uri,
+            "--no-cli-credentials",
+            "--comments",
+            file.to_str().unwrap(),
+        ];
+        crate::run(Cli::parse_from(args)).await
+    };
+    let error = review().await.unwrap_err().to_string();
+    assert!(error.contains("cannot read"), "{error}");
+    std::fs::write(&file, r#"[{"path": "a.rs", "line": 3, "body": "x"}]"#).unwrap();
+    review().await.unwrap();
+    std::fs::write(&file, r#"[{"path": "a.rs", "body": "x"}]"#).unwrap();
+    let error = review().await.unwrap_err().to_string();
+    assert!(error.contains("invalid line comments"), "{error}");
+}

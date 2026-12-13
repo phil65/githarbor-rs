@@ -1749,7 +1749,20 @@ async fn map_error_response(resp: Response) -> Error {
 fn extract_error_message(body: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(body).ok()?;
     if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-        return Some(msg.to_string());
+        // GitHub says only here which line of a review it did not find.
+        let details: Vec<&str> = val
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().or_else(|| e.get("message")?.as_str()))
+            .filter(|detail| !msg.contains(detail))
+            .collect();
+        return Some(if details.is_empty() {
+            msg.to_string()
+        } else {
+            format!("{msg}: {}", details.join("; "))
+        });
     }
     if let Some(msg) = val.get("error_description").and_then(|v| v.as_str()) {
         return Some(msg.to_string());

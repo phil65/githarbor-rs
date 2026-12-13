@@ -284,7 +284,7 @@ beforeAll(() => {
           Response.json(
             {
               id: 303,
-              body: body.body ?? "",
+              body: body.body === "ECHO" ? JSON.stringify(body.comments) : (body.body ?? ""),
               user: { login: "phil65" },
               submitted_at: "2026-01-02T00:00:00Z",
               html_url: "https://github.com/phil65/githarbor/pull/7#pullrequestreview-303",
@@ -694,6 +694,22 @@ describe("githarbor-napi", () => {
     await expect(
       gh.submitPrReview(7, "approve", "", { expectedHeadSha: "main" }),
     ).rejects.toThrow(/expected_head_sha/);
+
+    const echoed = await gh.submitPrReview(7, "comment", "ECHO", {
+      comments: [
+        { path: "a.ts", line: 3, startLine: 1, body: "range" },
+        { path: "a.ts", line: 2, side: "old", body: "gone" },
+      ],
+    });
+    expect(JSON.parse(echoed.body)).toEqual([
+      { path: "a.ts", line: 3, side: "RIGHT", body: "range", start_line: 1, start_side: "RIGHT" },
+      { path: "a.ts", line: 2, side: "LEFT", body: "gone" },
+    ]);
+    await expect(
+      gh.submitPrReview(7, "comment", "", {
+        comments: [{ path: "a.ts", line: 2, side: "left", body: "x" }],
+      }),
+    ).rejects.toThrow(/diff side/);
 
     // Async API errors must reject the JS Promise rather than resolving to an Error.
     await expect(gh.getIssue(401)).rejects.toThrow(/Bad credentials|auth/i);

@@ -280,6 +280,9 @@ pub(super) struct GlDiff {
     pub(super) new_file: Option<bool>,
     pub(super) deleted_file: Option<bool>,
     pub(super) renamed_file: Option<bool>,
+    /// The diff is left out because of its size (since GitLab 18.4).
+    pub(super) collapsed: Option<bool>,
+    pub(super) too_large: Option<bool>,
 }
 
 #[derive(Deserialize)]

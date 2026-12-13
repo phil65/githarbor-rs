@@ -18,8 +18,8 @@ use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCiTriage, PyCodeSearchResult, PyComment, PyCommit,
     PyCommitStatus, PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel,
     PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction, PyRelease,
-    PyRepoInfo, PyRepoSummary, PyReviewThread, PyTag, PyUser, PyWorkflow, PyWorkflowArtifact,
-    PyWorkflowJob, PyWorkflowRun, json_to_py,
+    PyRepoInfo, PyRepoSummary, PyReviewLineComment, PyReviewThread, PyTag, PyUser, PyWorkflow,
+    PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
 };
 
 #[pyclass(name = "Repository")]
@@ -791,6 +791,7 @@ impl PyRepository {
         })
     }
 
+    #[pyo3(signature = (number, body, commit_id, path, line, *, start_line = None, side = "new"))]
     #[allow(clippy::too_many_arguments)]
     fn add_pr_review_comment<'py>(
         &self,
@@ -800,6 +801,8 @@ impl PyRepository {
         commit_id: String,
         path: String,
         line: u64,
+        start_line: Option<u64>,
+        side: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repo = self.inner.clone();
         let req = CreatePullRequestReviewComment {
@@ -808,6 +811,8 @@ impl PyRepository {
             commit_id,
             path,
             line,
+            start_line,
+            side: side.parse().map_err(err_to_py)?,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.add_pr_review_comment(&req)
@@ -1186,7 +1191,7 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (number, event, body = "", *, expected_head_sha = None))]
+    #[pyo3(signature = (number, event, body = "", *, expected_head_sha = None, comments = Vec::new()))]
     fn submit_pr_review<'py>(
         &self,
         py: Python<'py>,
@@ -1194,6 +1199,7 @@ impl PyRepository {
         event: &str,
         body: &str,
         expected_head_sha: Option<String>,
+        comments: Vec<PyReviewLineComment>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let event: ReviewEvent = event.parse().map_err(err_to_py)?;
         let repo = self.inner.clone();
@@ -1201,6 +1207,11 @@ impl PyRepository {
             event,
             body: body.to_string(),
             expected_head_sha,
+            comments: comments
+                .into_iter()
+                .map(PyReviewLineComment::into_core)
+                .collect::<githarbor::Result<_>>()
+                .map_err(err_to_py)?,
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             repo.submit_pr_review(number, &req)
