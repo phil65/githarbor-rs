@@ -530,6 +530,19 @@ async fn directories_are_not_files() {
     assert!(matches!(err, Error::Validation(_)), "{err:?}");
     let err = repo(&server).get_file("/", None).await.unwrap_err();
     assert!(matches!(err, Error::Validation(_)), "{err:?}");
+
+    // Listing a file answers with its content, here a JSON document.
+    get(
+        &server,
+        &format!("{R}/src/HEAD/package.json/"),
+        json!({ "name": "demo" }),
+    )
+    .await;
+    let err = repo(&server)
+        .list_tree("package.json", None, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Decode { .. }), "{err:?}");
 }
 
 fn entry(path: &str, kind: &str, attributes: Value) -> Value {

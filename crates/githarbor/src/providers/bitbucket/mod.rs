@@ -117,7 +117,7 @@ where
     let mut page: BbPage<T> = http.get_json(path, query).await?;
     let mut seen = HashSet::new();
     loop {
-        if visit(page.values.unwrap_or_default()).is_break() {
+        if visit(page.values).is_break() {
             return Ok(());
         }
         let Some(next) = page.next.filter(|n| !n.is_empty()) else {
@@ -488,7 +488,7 @@ impl BitbucketRepository {
                 .http
                 .get_json(&self.pr_path(number, "/conflicts"), &[])
                 .await;
-            Some(page.ok()?.values?.is_empty())
+            Some(page.ok()?.values.is_empty())
         };
         let (head, mergeable) = tokio::join!(head, conflicts);
         if head.is_some() {

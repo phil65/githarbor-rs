@@ -11,11 +11,12 @@ fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.trim().is_empty())
 }
 
-/// Paginated collection. Only `values` and `next` are guaranteed by the API.
+/// Paginated collection. Only `values` and `next` are guaranteed by the API. `values` is required
+/// here too: listing the path of a JSON file returns its content, which must not read as empty.
 #[derive(Deserialize)]
 #[serde(bound = "T: Deserialize<'de>")]
 pub(super) struct BbPage<T> {
-    pub(super) values: Option<Vec<T>>,
+    pub(super) values: Vec<T>,
     pub(super) next: Option<String>,
 }
 
