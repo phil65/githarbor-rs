@@ -74,6 +74,9 @@ pub enum AuthScheme {
     PrivateToken,
     /// `Authorization: token <token>` (Gitea / Forgejo)
     Token,
+    /// `Authorization: Basic <token>`, where the token is the already base64-encoded
+    /// `user:password` pair (Azure DevOps personal access tokens)
+    Basic,
 }
 
 /// Resolve an API token from explicit options, default-host environment variables,
@@ -250,6 +253,7 @@ pub struct HttpClient {
     base_backoff: Duration,
     last_rate_limit: Arc<RwLock<Option<RateLimit>>>,
     etag_cache: Option<Arc<RwLock<EtagCache>>>,
+    sign_in_detection: bool,
 }
 
 impl HttpClient {
@@ -273,6 +277,11 @@ impl HttpClient {
         let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
+            }
+            // Azure DevOps answers unauthenticated API calls with a redirect to its sign-in page;
+            // stop there so `is_sign_in_response` can report the missing credentials.
+            if is_azure_devops_sign_in(attempt.url()) {
+                return attempt.stop();
             }
             if has_custom_auth_header
                 && let Some(prev) = attempt.previous().last()
@@ -312,7 +321,40 @@ impl HttpClient {
                     MAX_ETAG_ENTRY_BYTES,
                 )))
             }),
+            sign_in_detection: false,
         })
+    }
+
+    /// Report a redirect to an Azure DevOps sign-in page, or a `203` HTML page, as [`Error::Auth`].
+    ///
+    /// Azure DevOps answers calls without (valid) credentials this way instead of with a `401`.
+    #[must_use]
+    pub fn with_sign_in_detection(mut self) -> Self {
+        self.sign_in_detection = true;
+        self
+    }
+
+    /// The same client (credentials, caches, retries) for another base URL.
+    ///
+    /// This deliberately sends the credentials to `base_url`: only use it for a fixed, trusted
+    /// origin of the same service, never for a URL taken from a response without checking it.
+    #[must_use]
+    pub fn for_base_url(&self, base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            ..self.clone()
+        }
+    }
+
+    fn check_sign_in(&self, resp: &Response) -> Result<()> {
+        if self.sign_in_detection && is_sign_in_response(resp.status(), resp.headers()) {
+            return Err(Error::Auth(
+                "the server asked for a sign-in: the token is missing, invalid or expired, or the \
+                 resource does not exist for anonymous users"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn no_redirect_client(&self) -> Result<&reqwest::Client> {
@@ -389,6 +431,7 @@ impl HttpClient {
                 AuthScheme::Bearer => ("Authorization", format!("Bearer {raw}")),
                 AuthScheme::PrivateToken => ("PRIVATE-TOKEN", raw.to_string()),
                 AuthScheme::Token => ("Authorization", format!("token {raw}")),
+                AuthScheme::Basic => ("Authorization", format!("Basic {raw}")),
             };
             if let Ok(mut hv) = HeaderValue::from_str(&header_val) {
                 hv.set_sensitive(true);
@@ -448,6 +491,7 @@ impl HttpClient {
             };
 
             self.record_rate_limit(resp.headers());
+            self.check_sign_in(&resp)?;
             let status = resp.status();
 
             if status.is_success() || status == StatusCode::NOT_MODIFIED {
@@ -710,6 +754,18 @@ impl HttpClient {
             .await
     }
 
+    /// Execute a `PATCH` request with a raw binary body and explicit `Content-Type`.
+    pub async fn patch_bytes<T: DeserializeOwned>(
+        &self,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        self.send_bytes(Method::PATCH, path_or_url, query, content_type, bytes)
+            .await
+    }
+
     /// Execute a non-retried request with a raw binary body and explicit `Content-Type`.
     async fn send_bytes<T: DeserializeOwned>(
         &self,
@@ -730,6 +786,7 @@ impl HttpClient {
 
         let resp = req.send().await.map_err(Error::Http)?;
         self.record_rate_limit(resp.headers());
+        self.check_sign_in(&resp)?;
         if !resp.status().is_success() {
             return Err(map_error_response(resp).await);
         }
@@ -1257,6 +1314,24 @@ fn truncate_preview(s: &str, max: usize) -> &str {
     }
 }
 
+fn is_azure_devops_sign_in(url: &url::Url) -> bool {
+    url.path().ends_with("/_signin")
+        && url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".visualstudio.com") || h.ends_with("dev.azure.com"))
+}
+
+fn is_sign_in_response(status: StatusCode, headers: &HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    if status.is_redirection() {
+        return header(reqwest::header::LOCATION)
+            .and_then(|loc| url::Url::parse(loc).ok())
+            .is_some_and(|url| is_azure_devops_sign_in(&url));
+    }
+    status == StatusCode::NON_AUTHORITATIVE_INFORMATION
+        && header(reqwest::header::CONTENT_TYPE).is_some_and(|ct| ct.starts_with("text/html"))
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(
         status,
@@ -1509,6 +1584,11 @@ async fn map_error_response(resp: Response) -> Error {
             .and_then(|r| r.reset_at)
             .or_else(|| retry_at_from_headers(&headers));
         return Error::RateLimited { reset_at, message };
+    }
+
+    // Azure DevOps' search service reports a missing permission as HTTP 500.
+    if body.contains("\"typeKey\":\"VssUnauthorizedException\"") {
+        return Error::Auth(message);
     }
 
     match status {
@@ -2434,6 +2514,45 @@ mod tests {
             parse_next_link(&headers).as_deref(),
             Some("https://example.com/issues?labels=bug,urgent&page=3")
         );
+    }
+
+    #[tokio::test]
+    async fn sign_in_pages_are_auth_errors_only_where_enabled() {
+        let server = MockServer::start().await;
+        Mock::given(path("/redirect"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                "https://spsprodcus4.vssps.visualstudio.com/_signin?realm=dev.azure.com",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/page"))
+            .respond_with(
+                ResponseTemplate::new(203).set_body_raw("<html>", "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/json"))
+            .respond_with(ResponseTemplate::new(203).set_body_json(serde_json::json!({"id": 7})))
+            .mount(&server)
+            .await;
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Basic,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+        assert_eq!(http.get_bytes("/page", &[]).await.unwrap(), b"<html>");
+
+        let http = http.with_sign_in_detection();
+        for at in ["/redirect", "/page"] {
+            let err = http.get_bytes(at, &[]).await.unwrap_err();
+            assert!(matches!(err, Error::Auth(_)), "{at}: {err:?}");
+        }
+        let item: Item = http.get_json("/json", &[]).await.unwrap();
+        assert_eq!(item.id, 7);
     }
 
     #[tokio::test]
