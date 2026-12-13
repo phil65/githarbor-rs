@@ -52,6 +52,15 @@ pin_sha256 = "98a238452a6cfb2f83d522ffdbb466c3b200c83bef5aa36c7cadefb0b6486aa7"
 code = ["crates/githarbor/src/providers/cursor_origin/"]
 
 [[watch]]
+name = "TanStack Source API"
+type = "http-schema"
+url = "https://source.tanstack.com/llms.txt"
+format = "raw"
+normalize_json = false
+pin_sha256 = "c7f1fc9f799b74162453527803ff63748f3ba141397a25b9972f7b696c829b1d"
+code = ["crates/githarbor/src/providers/tanstack_source/"]
+
+[[watch]]
 name = "MCP specification"
 type = "github-release"
 repo = "modelcontextprotocol/modelcontextprotocol"

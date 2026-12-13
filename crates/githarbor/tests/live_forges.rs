@@ -603,3 +603,129 @@ async fn live_azure_devops_public_project() {
     let repos = owner.list_repositories(&Default::default()).await.unwrap();
     assert!(repos.iter().any(|r| r.name == "PSGallery-Cache-Repo"));
 }
+
+/// Anonymous read-only smoke test against public TanStack Source repositories. The explicit
+/// `base_url` marks the host as non-default, so `SRC_TOKEN` is never sent.
+#[cfg(feature = "tanstack_source")]
+#[tokio::test]
+#[ignore = "hits live TanStack Source API (anonymous)"]
+async fn live_tanstack_source_public_repos() {
+    use githarbor::{
+        GetLatestReleaseOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListWorkflowRunsOpts,
+        PullRequestStateFilter, open_owner,
+    };
+
+    let opts = ClientOptions::default()
+        .with_base_url("https://source.tanstack.com/api/v1")
+        .with_cli_credentials(false);
+    let repo = open("https://source.tanstack.com/@TanStack/ai", opts.clone()).unwrap();
+    assert_eq!(repo.forge(), ForgeKind::TanStackSource);
+
+    let info = repo.get_info().await.unwrap();
+    assert_eq!(info.full_name, "TanStack/ai");
+    assert!(!info.private && !info.default_branch.is_empty());
+    assert_eq!(repo.get_owner_user().await.unwrap().username, "TanStack");
+
+    let branches = repo.list_branches().await.unwrap();
+    let default = branches.iter().find(|b| b.default).unwrap();
+    assert_eq!(default.sha.len(), 40);
+    let tip = repo.get_branch(&default.name).await.unwrap();
+    assert!(tip.last_commit_date.is_some());
+    let tags = repo.list_tags().await.unwrap();
+    let tag = repo.get_tag(&tags[0].name).await.unwrap();
+    // The list peels annotated tags to their commit, as the API does.
+    assert_eq!(tag.sha, tags[0].sha);
+
+    // More than the 100 commits that one answer holds.
+    let commits = repo
+        .list_commits(&ListCommitsOpts {
+            limit: Some(150),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(commits.len(), 150);
+    let commit = repo.get_commit(&commits[0].sha).await.unwrap();
+    assert!(commit.stats.is_some());
+
+    let tree = repo.list_tree("", None, false).await.unwrap();
+    assert!(tree.iter().any(|e| e.kind == githarbor::FileKind::Dir));
+    let readme = repo.get_file("README.md", None).await.unwrap();
+    assert!(!readme.text().unwrap().is_empty());
+
+    let issues = repo
+        .list_issues(&ListIssuesOpts {
+            state: githarbor::IssueStateFilter::All,
+            limit: Some(120),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(issues.len(), 120);
+    let issue = repo.get_issue(issues[0].number).await.unwrap();
+    assert_eq!(issue.title, issues[0].title);
+    repo.list_issue_comments(issue.number).await.unwrap();
+    repo.list_issue_reactions(issue.number).await.unwrap();
+    repo.search_issues("agent", &SearchIssuesOpts::default())
+        .await
+        .unwrap();
+    repo.list_labels().await.unwrap();
+
+    let prs = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::All,
+            limit: Some(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pr = repo.get_pull_request(prs[0].number).await.unwrap();
+    assert_eq!(pr.head_sha, prs[0].head_sha);
+    assert!(pr.updated_at.is_some());
+    assert!(!repo.list_pr_files(pr.number).await.unwrap().is_empty());
+    repo.list_pr_comments(pr.number).await.unwrap();
+    repo.list_pr_review_threads(pr.number).await.unwrap();
+    let head = pr.head_sha.unwrap();
+    let status = repo.get_commit_status(&head).await.unwrap();
+    assert_eq!(status.sha, head);
+
+    assert!(!repo.list_workflows().await.unwrap().is_empty());
+    let runs = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            status: Some("failure".into()),
+            limit: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let run = repo.get_workflow_run(&runs[0].id).await.unwrap();
+    assert_eq!(run.conclusion.as_deref(), Some("failure"));
+    let jobs = repo.list_workflow_jobs(&run.id).await.unwrap();
+    if let Some(job) = jobs.iter().find(|j| !j.steps.is_empty()) {
+        assert!(!repo.get_job_logs(&job.id).await.unwrap().is_empty());
+    }
+    repo.list_workflow_artifacts(&run.id).await.unwrap();
+
+    let showcase = open(
+        "https://source.tanstack.com/TanStack/showcase",
+        opts.clone(),
+    )
+    .unwrap();
+    let release = showcase
+        .get_latest_release(&GetLatestReleaseOpts::default())
+        .await
+        .unwrap();
+    assert!(!release.assets.is_empty());
+    let releases = showcase
+        .list_releases(&ListReleasesOpts::default())
+        .await
+        .unwrap();
+    assert!(releases.iter().any(|r| r.assets == release.assets));
+
+    let owner = open_owner("https://source.tanstack.com/@TanStack", opts).unwrap();
+    let repos = owner
+        .list_repositories(&ListOwnerReposOpts::default())
+        .await
+        .unwrap();
+    assert!(repos.iter().any(|r| r.name == "ai"));
+}

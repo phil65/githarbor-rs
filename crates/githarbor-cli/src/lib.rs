@@ -25,7 +25,7 @@ pub struct Cli {
     pub token: Option<String>,
 
     /// Explicit forge override for self-hosted hosts (github, gitlab, gitea, gitly, gitcafe,
-    /// azure-devops, cursor-origin).
+    /// azure-devops, cursor-origin, tanstack-source).
     #[arg(long, global = true)]
     pub forge: Option<ForgeKind>,
 
@@ -33,7 +33,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub base_url: Option<String>,
 
-    /// Disable automatic token discovery from gh / glab / tea CLI config files.
+    /// Disable automatic token discovery from gh / glab / tea / src CLI config files.
     #[arg(long, global = true)]
     pub no_cli_credentials: bool,
 

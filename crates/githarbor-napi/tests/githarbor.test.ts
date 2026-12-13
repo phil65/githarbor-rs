@@ -760,5 +760,16 @@ describe("githarbor-napi", () => {
     expect(origin.name).toBe("demo");
     expect(origin.capabilities.releases).toBe(false);
     await expect(origin.listIssues()).rejects.toThrow(/not supported/i);
+
+    // TanStack Source (optional `tanstack_source` feature, enabled via `all`)
+    const source = open("https://source.tanstack.com/@alice/demo/pull/3", {
+      baseUrl,
+      token: "src-bun",
+    });
+    expect(source.forge).toBe("tanstack-source");
+    expect(source.owner).toBe("alice");
+    expect(source.name).toBe("demo");
+    expect(source.capabilities.languages).toBe(false);
+    await expect(source.getLanguages()).rejects.toThrow(/not supported/i);
   });
 });

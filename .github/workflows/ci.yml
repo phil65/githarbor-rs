@@ -40,6 +40,7 @@ jobs:
           - "--no-default-features --features gitcafe"
           - "--no-default-features --features azure_devops"
           - "--no-default-features --features cursor_origin"
+          - "--no-default-features --features tanstack_source"
           - "--no-default-features --features diff"
           - "--no-default-features --features local"
           - "--no-default-features --features schema"

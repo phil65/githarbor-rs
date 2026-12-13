@@ -35,12 +35,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on GitHub instead of returning an empty list or a bare 403 / 404.
   - Git and web (`cursor.com/codebase/...`) URL detection, `CURSOR_AUTH_TOKEN` on the default host
     only, CLI `--forge cursor-origin`, Python `ForgeKind` literal, and CI feature-matrix coverage.
+- **Optional TanStack Source provider (`feature = "tanstack_source"`, included in `all`)**:
+  - Adds `ForgeKind::TanStackSource` (`tanstack-source`), `TanStackSourceRepository` and
+    `TanStackSourceOwner` for `https://source.tanstack.com` (REST `/api/v1`, beta, docs of
+    `2026-12-13`, Bearer auth, `cursor` / `next` pagination).
+  - Repository info, owners, branches & tags (with commits, from the Git server), branch creation,
+    commits beyond the API's limit of 100, commit & code search, files, recursive trees, commit
+    status, issues, comments, reactions, labels, pull requests (files with patches, diff, review
+    threads, reviews, merge), releases & asset uploads, CI workflows / runs / jobs with steps /
+    logs / artifacts / dispatch / rerun / cancel, `request_json`, repository create / delete, and
+    `create_pull_request_from_diff`.
+  - `@owner` and plain `owner` URLs, `SRC_TOKEN` on the default host only, the login of the `src`
+    CLI (`hosts.json`, strictly by host), CLI `--forge tanstack-source`, and the Python
+    `ForgeKind` stub literal.
 - **`RepoSummary.warnings`**: says what could not be read (rate limit, missing permission, pull
   requests of a mirror, ...), instead of showing it as "none". Covers the REST forges and partial
   GraphQL answers of GitHub and GitLab.
 - **`visibility` on `Issue`, `PullRequest`, and their summary briefs** (`public` / `private`, or `None`
   when the forge does not say): marks one that not every reader of the repository may see. GitLab
-  fills it from confidential issues.
+  fills it from confidential issues, TanStack Source from private issues and pull requests.
+- `HttpClient::put_bytes_with_headers` for uploads that carry a checksum header.
 
 ### Fixed
 - GitHub `list_repository_summaries` returned an empty list for an owner that does not exist or

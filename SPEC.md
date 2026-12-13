@@ -74,9 +74,10 @@ githarbor-rs/
 | `gitcafe` | GitCafe (`git.cafe`) REST provider | no |
 | `azure_devops` | Azure DevOps REST 7.1 provider (`dev.azure.com`, Azure DevOps Server) | no |
 | `cursor_origin` | Cursor Origin (`origin.cursor.com`) REST provider | no |
+| `tanstack_source` | TanStack Source (`source.tanstack.com`) REST v1 provider (beta API) | no |
 | `diff` | Unified diff parsing + `create_pull_request_from_diff` orchestration | yes |
 | `schema` | `schemars::JsonSchema` derives on public models and options | no |
-| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `diff`, `local`, `schema` | — |
+| `all` | `github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `diff`, `local`, `schema` | — |
 
 ### Evaluated and Left Out (v0.1)
 

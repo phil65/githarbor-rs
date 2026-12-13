@@ -1,7 +1,7 @@
 # `githarbor-rs`
 
 Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codeberg**, and optional
-**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`) and **Cursor Origin** (`origin.cursor.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
+**Gitly**, **GitCafe** (`git.cafe`), **Azure DevOps** (`dev.azure.com`), **Cursor Origin** (`origin.cursor.com`) and **TanStack Source** (`source.tanstack.com`), with native bindings for **Python** (`pyo3`, async-only) and **TypeScript / Bun / Node**
 (`napi-rs`), plus a single-binary **CLI & MCP server**.
 
 ## Highlights
@@ -13,9 +13,9 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Zero-config authentication**: resolves explicit tokens first, then default-host environment
   variables (`GITHUB_TOKEN`/`GH_TOKEN`, `GITLAB_TOKEN`, `CODEBERG_TOKEN`/`FORGEJO_TOKEN`/`GITEA_TOKEN`,
   `GITCAFE_TOKEN`/`CAFE_TOKEN` for `git.cafe`, `AZURE_DEVOPS_EXT_PAT` for `dev.azure.com`, `CURSOR_AUTH_TOKEN` for
-  `origin.cursor.com`),
-  then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), and `tea`
-  (`config.yml`)—strictly keyed by destination host so tokens never leak across hosts.
+  `origin.cursor.com`, `SRC_TOKEN` for `source.tanstack.com`),
+  then **host-scoped CLI credentials** from `gh` (`hosts.yml`, or `gh auth token` for keyring logins), `glab` (`config.yml`), `tea`
+  (`config.yml`), and `src` (`hosts.json`)—strictly keyed by destination host so tokens never leak across hosts.
 - **Self-hosted & subgroup first-class**: GitHub Enterprise, self-hosted GitLab (including nested
   subgroups `org/team/repo`), Codeberg, and self-hosted Gitea/Forgejo—with `open_auto()` probing
   unknown hosts automatically and an in-memory ETag (`304 Not Modified`) cache.
@@ -51,14 +51,14 @@ Unified async Rust client for **GitHub**, **GitLab**, **Gitea / Forgejo / Codebe
 - **Rust**:
   ```toml
   [dependencies]
-  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "local", "schema"
+  githarbor = "0.8" # optional features: "gitly", "gitcafe", "azure_devops", "cursor_origin", "tanstack_source", "local", "schema"
   ```
 
 ## Workspace layout
 
 | Crate | Purpose |
 |---|---|
-| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `diff`, `local`, `schema` features) |
+| `crates/githarbor` | Core async Rust library (`github`, `gitlab`, `gitea`, `gitly`, `gitcafe`, `azure_devops`, `cursor_origin`, `tanstack_source`, `diff`, `local`, `schema` features) |
 | `crates/githarbor-cli` | `githarbor` CLI (`--json`) + stdio MCP server (`githarbor mcp` via `rmcp`) |
 | `crates/githarbor-py` | Async-only PyO3 Python bindings (`_githarbor_rs` + `.pyi` stubs, Python >= 3.14) |
 | `crates/githarbor-napi` | `napi-rs` native bindings for Bun / Node with auto-generated `index.d.ts` |
@@ -150,7 +150,7 @@ githarbor mcp --toolset review --read-only       # scope exposed MCP tools (full
 ```
 
 Pass `--no-cli-credentials` (or `cli_credentials=False` / `cliCredentials: false`) to opt out of
-automatic `gh`/`glab`/`tea` config token discovery.
+automatic `gh`/`glab`/`tea`/`src` config token discovery.
 
 ### GitCafe (`gitcafe` feature)
 
@@ -233,6 +233,28 @@ one, since Origin would merge both. Rebase merges, custom merge messages, issues
 workflow runs, milestones, languages, contributors, reactions on a pull request itself (comments
 have them), public repositories and repository descriptions do not exist there and return `NotSupported`.
 
+### TanStack Source (`tanstack_source` feature)
+
+`https://source.tanstack.com/@<owner>/<repo>` URLs (with or without the `@`, also `.../pull/<n>`,
+`.../issues/<n>`) open the TanStack Source provider when the `tanstack_source` feature is enabled
+(it is part of `all`). Public repositories need no token; otherwise it comes from `SRC_TOKEN`
+(default host only, and only if `SRC_HOST` is unset or names that host), the login of the `src` CLI
+or an explicit token. The API is in beta, so unknown and missing fields are tolerated. Good to know:
+
+- Issue and pull request lists come without the description (`body` is empty), because the forge
+  leaves it out; `get_issue` / `get_pull_request` have it.
+- A public repository can have private pull requests and issues. Who may read them gets them in the
+  same lists, marked by `visibility`: check it before you publish such a list. A private pull
+  request names its companion repository as `head_repo` (single read only). `create_pull_request`
+  always opens a public one.
+- A commit's status has its check runs, the checks synced from GitHub, and every CI run on it that
+  is not green, so a run that waits for an approval counts as pending.
+- The id of a CI job is `<run id>/<job key>`.
+- `stars` and `open_issues_count` are always 0, `forks` is 0 in lists: the API does not tell.
+
+Languages, contributors, milestones, branch comparison and changing the base of a pull request are
+not available in the API and return `NotSupported`.
+
 ## Development
 
 ```bash
@@ -241,8 +263,8 @@ mbx fmt --all --check
 mbx clippy --workspace --all-targets -- -D warnings
 mbx test --workspace
 
-# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe, Azure DevOps;
-# Cursor Origin only its anonymous error answers)
+# Live public forge smoke tests (GitHub, GitLab, Codeberg, Blender; GitCafe, Azure DevOps and
+# TanStack Source with their features; Cursor Origin only its anonymous error answers)
 mbx test -p githarbor --all-features --test live_forges -- --ignored --nocapture
 
 # Python bindings
