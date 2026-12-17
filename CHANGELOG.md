@@ -5,6 +5,14 @@ All notable changes to `githarbor-rs` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] - 2026-12-17
+
+### Changed
+- Upgraded `base64` from `0.22` to `0.23` and refreshed workspace dependencies (`rmcp` `3.12.1` → `3.15.0`
+  with stdio buffer release, cancellation, and MCP `2026-07-28` fixes; `aws-lc-rs` `1.20.0`, `rustls`
+  `0.23.49`, `tokio` `1.54.2`, `napi` `3.17.0`, `@napi-rs/cli` `3.12.0`).
+- Added `server.json` and MCP Registry metadata in `README.md`, plus a published docs site.
+
 ## [0.11.0] - 2026-12-13
 
 ### Added
