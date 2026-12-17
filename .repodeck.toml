@@ -81,7 +81,7 @@ code = ["crates/githarbor-cli/src/mcp/"]
 name = "rmcp crate"
 type = "crate"
 package = "rmcp"
-pin = "3.12.1"
+pin = "3.15.0"
 code = ["crates/githarbor-cli/src/mcp/"]
 
 [[watch]]
