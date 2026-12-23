@@ -139,23 +139,89 @@ fn has_line_ranges(version: &str) -> bool {
             .is_some_and(|major| major >= 16)
 }
 
+/// Whether a server of this version has a route that came with Forgejo 18 and Gitea `gitea`
+/// (major, minor). Forgejo versions look like `17.0.4+gitea-1.22.0`.
+fn has_thread_route(version: &str, gitea: (u32, u32)) -> bool {
+    let mut parts = version
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    let found = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if version.contains("+gitea-") {
+        found >= (18, 0)
+    } else {
+        found >= gitea
+    }
+}
+
+#[derive(Deserialize)]
+struct GtReviewComment {
+    id: u64,
+    body: String,
+    path: Option<String>,
+    position: Option<u64>,
+    original_position: Option<u64>,
+    user: Option<GtUser>,
+    created_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+    html_url: Option<String>,
+    resolver: Option<serde_json::Value>,
+}
+
+impl GtReviewComment {
+    fn into_model(self, reply_to: Option<String>) -> Comment {
+        Comment {
+            id: self.id.to_string(),
+            body: self.body,
+            author: self.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
+            created_at: self.created_at.unwrap_or_else(Utc::now),
+            updated_at: self.updated_at,
+            reply_to,
+            url: self.html_url,
+        }
+    }
+}
+
 impl GiteaRepository {
     async fn check_ranges(&self, comments: &[ReviewLineComment]) -> Result<()> {
         if comments.iter().all(|c| c.range_start().is_none()) {
             return Ok(());
         }
-        #[derive(Deserialize)]
-        struct Version {
-            version: String,
-        }
-        let server: Version = self.http.get_json("/version", &[]).await?;
-        if has_line_ranges(&server.version) {
+        if has_line_ranges(&self.server_version().await?) {
             return Ok(());
         }
         Err(Error::NotSupported {
             feature: "review comments on a range of lines (only Forgejo 16 or newer)",
             forge: ForgeKind::Gitea,
         })
+    }
+
+    async fn server_version(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Version {
+            version: String,
+        }
+        let server: Version = self.http.get_json("/version", &[]).await?;
+        Ok(server.version)
+    }
+
+    /// An older server answers 404 for a route it does not have, as for an unknown comment.
+    async fn explain_missing_route(
+        &self,
+        error: Error,
+        gitea: (u32, u32),
+        feature: &'static str,
+    ) -> Error {
+        if matches!(error, Error::NotFound(_))
+            && let Ok(version) = self.server_version().await
+            && !has_thread_route(&version, gitea)
+        {
+            return Error::NotSupported {
+                feature,
+                forge: ForgeKind::Gitea,
+            };
+        }
+        error
     }
 
     async fn raw_pull(&self, number: u64) -> Result<GtPullRequest> {
@@ -1728,19 +1794,6 @@ impl ForgeRepository for GiteaRepository {
         struct GtReview {
             id: u64,
         }
-        #[derive(Deserialize)]
-        struct GtReviewComment {
-            id: u64,
-            body: String,
-            path: Option<String>,
-            position: Option<u64>,
-            original_position: Option<u64>,
-            user: Option<GtUser>,
-            created_at: Option<DateTime<Utc>>,
-            updated_at: Option<DateTime<Utc>>,
-            html_url: Option<String>,
-            resolver: Option<serde_json::Value>,
-        }
         let reviews_path = self.repo_path(&format!("/pulls/{number}/reviews"));
         let reviews: Vec<GtReview> = self
             .http
@@ -1764,15 +1817,9 @@ impl ForgeRepository for GiteaRepository {
                     .or_else(|| item.original_position.filter(|&n| n > 0));
                 let key = (item.path.clone(), line);
                 let is_resolved = item.resolver.is_some();
-                let comment = Comment {
-                    id: item.id.to_string(),
-                    body: item.body,
-                    author: item.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
-                    created_at: item.created_at.unwrap_or_else(Utc::now),
-                    updated_at: item.updated_at,
-                    reply_to: None,
-                    url: item.html_url,
-                };
+                let id = item.id.to_string();
+                let path = item.path.clone();
+                let comment = item.into_model(None);
                 grouped
                     .entry(key)
                     .and_modify(|t| {
@@ -1780,8 +1827,8 @@ impl ForgeRepository for GiteaRepository {
                         t.comments.push(comment.clone());
                     })
                     .or_insert_with(|| ReviewThread {
-                        id: item.id.to_string(),
-                        path: item.path,
+                        id,
+                        path,
                         line,
                         is_resolved,
                         is_outdated: false,
@@ -1794,26 +1841,45 @@ impl ForgeRepository for GiteaRepository {
 
     async fn reply_pr_review_thread(
         &self,
-        _number: u64,
-        _thread_id: &str,
-        _body: &str,
+        number: u64,
+        thread_id: &str,
+        body: &str,
     ) -> Result<Comment> {
-        Err(Error::NotSupported {
-            feature: "reply_pr_review_thread",
-            forge: ForgeKind::Gitea,
-        })
+        let path = self.repo_path(&format!(
+            "/pulls/{number}/comments/{}/replies",
+            encode_segment(thread_id)
+        ));
+        let sent: Result<GtReviewComment> = self
+            .http
+            .post_json(&path, &serde_json::json!({ "body": body }))
+            .await;
+        match sent {
+            Ok(comment) => Ok(comment.into_model(Some(thread_id.to_string()))),
+            Err(e) => {
+                let feature = "reply_pr_review_thread (only Gitea 1.27, Forgejo 18 or newer)";
+                Err(self.explain_missing_route(e, (1, 27), feature).await)
+            }
+        }
     }
 
     async fn resolve_pr_review_thread(
         &self,
         _number: u64,
-        _thread_id: &str,
-        _resolved: bool,
+        thread_id: &str,
+        resolved: bool,
     ) -> Result<()> {
-        Err(Error::NotSupported {
-            feature: "resolve_pr_review_thread",
-            forge: ForgeKind::Gitea,
-        })
+        let action = if resolved { "resolve" } else { "unresolve" };
+        let path = self.repo_path(&format!(
+            "/pulls/comments/{}/{action}",
+            encode_segment(thread_id)
+        ));
+        match self.http.post_empty(&path, None).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let feature = "resolve_pr_review_thread (only Gitea 1.26, Forgejo 18 or newer)";
+                Err(self.explain_missing_route(e, (1, 26), feature).await)
+            }
+        }
     }
 
     async fn request_json(

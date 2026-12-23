@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -722,10 +722,88 @@ async fn gitea_comment_lifecycle_and_review_threads() {
     let threads = repo.list_pr_review_threads(2).await.unwrap();
     assert_eq!(threads.len(), 1);
     assert_eq!(threads[0].path.as_deref(), Some("src/lib.rs"));
-    assert!(matches!(
-        repo.resolve_pr_review_thread(2, "99", true).await,
-        Err(Error::NotSupported { .. })
-    ));
+}
+
+fn thread_repo(server: &MockServer) -> crate::Repository {
+    crate::open(
+        "https://codeberg.org/phil65/repo",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v1", server.uri()))
+            .with_token("gtok"),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_threads_are_answered_and_resolved() {
+    let server = MockServer::start().await;
+    let api = "/api/v1/repos/phil65/repo/pulls";
+    Mock::given(method("POST"))
+        .and(path(format!("{api}/2/comments/99/replies")))
+        .and(body_json(serde_json::json!({ "body": "done" })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 100, "body": "done", "path": "src/lib.rs", "position": 12,
+            "pull_request_review_id": 10, "resolver": null,
+            "user": { "login": "phil65" }, "created_at": "2026-01-01T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Gitea answers 204, Forgejo 200 with the comment.
+    for (action, answer) in [
+        ("resolve", ResponseTemplate::new(204)),
+        (
+            "unresolve",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 99 })),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("{api}/comments/99/{action}")))
+            .respond_with(answer)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let repo = thread_repo(&server);
+    let reply = repo.reply_pr_review_thread(2, "99", "done").await.unwrap();
+    assert_eq!((reply.id.as_str(), reply.body.as_str()), ("100", "done"));
+    assert_eq!(reply.reply_to.as_deref(), Some("99"));
+    repo.resolve_pr_review_thread(2, "99", true).await.unwrap();
+    repo.resolve_pr_review_thread(2, "99", false).await.unwrap();
+}
+
+#[tokio::test]
+async fn servers_without_the_thread_routes_are_told_from_unknown_threads() {
+    // version, whether it can resolve, whether it can reply
+    for (version, resolves, replies) in [
+        ("1.25.3", false, false),
+        ("1.26.4", true, false),
+        ("1.27.0", true, true),
+        ("28.5.0", true, true),
+        ("29.0.0+dev-661-gf2968818eb", true, true),
+        ("17.0.0-178-4e13368+gitea-1.22.0", false, false),
+        ("18.0.0+gitea-1.22.0", true, true),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/version"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "version": version })),
+            )
+            .mount(&server)
+            .await;
+        let repo = thread_repo(&server);
+        // Everything else is a 404.
+        let resolved = repo.resolve_pr_review_thread(2, "99", true).await;
+        let replied = repo.reply_pr_review_thread(2, "99", "x").await.map(|_| ());
+        for (result, has_route) in [(resolved, resolves), (replied, replies)] {
+            match result.unwrap_err() {
+                Error::NotFound(_) => assert!(has_route, "{version}"),
+                Error::NotSupported { .. } => assert!(!has_route, "{version}"),
+                other => panic!("{version}: {other}"),
+            }
+        }
+    }
 }
 
 #[tokio::test]
