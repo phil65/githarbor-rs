@@ -59,6 +59,8 @@ export declare class Repository {
   listWorkflows(): Promise<Array<JsWorkflow>>
   getWorkflow(workflowId: string): Promise<JsWorkflow>
   getWorkflowRun(runId: string): Promise<JsWorkflowRun>
+  get eventKinds(): Array<string>
+  pollEvents(options?: JsPollEventsOptions | undefined | null): Promise<JsEventPage>
   listWorkflowRuns(options?: JsListWorkflowRunsOptions | undefined | null): Promise<Array<JsWorkflowRun>>
   listWorkflowJobs(runId: string): Promise<Array<JsWorkflowJob>>
   getJobLogs(jobId: string): Promise<string>
@@ -345,6 +347,14 @@ export interface JsDownloadOptions {
   recursive?: boolean
 }
 
+export interface JsEventPage {
+  events: Array<JsForgeEvent>
+  cursor: string
+  hasMore: boolean
+  truncated: boolean
+  nextPollSecs: number
+}
+
 export interface JsFailedJobSummary {
   job: JsWorkflowJob
   failedSteps: Array<string>
@@ -368,6 +378,15 @@ export interface JsFileEntry {
   sha?: string
   size?: number
   downloadUrl?: string
+}
+
+export interface JsForgeEvent {
+  /** The same event always has the same id, also when it is delivered twice. */
+  id: string
+  kind: 'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed'
+  timestamp: string
+  pullRequest?: JsPullRequest
+  workflowRun?: JsWorkflowRun
 }
 
 export interface JsIssue {
@@ -479,6 +498,14 @@ export interface JsMilestone {
   closedIssues?: number
   dueOn?: string
   url?: string
+}
+
+export interface JsPollEventsOptions {
+  /** Empty: all that the forge supports (`eventKinds`). */
+  kinds?: Array<string>
+  /** Cursor of the previous page. Without one, the first page only has the cursor to start from. */
+  cursor?: string
+  limit?: number
 }
 
 export interface JsPrContext {
