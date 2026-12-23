@@ -560,7 +560,7 @@ describe("githarbor-napi", () => {
     // A cursor from when the repository had no runs yet.
     const page = await repo.pollEvents({
       kinds: ["workflow_run.completed"],
-      cursor: '{"v":1,"repo":"phil65/githarbor","runs":{}}',
+      cursor: JSON.stringify({ ...JSON.parse(start.cursor), runs: {} }),
     });
     expect(page.events.map((e) => e.kind)).toEqual(["workflow_run.completed"]);
     expect(page.events[0]!.workflowRun!.conclusion).toBe("failure");

@@ -897,7 +897,7 @@ async fn live_events() {
             ..Default::default()
         };
         let repo = open(url, opts).unwrap();
-        let name = format!("{}/{}", repo.owner(), repo.name());
+        let name = url.to_lowercase();
         let start = repo.poll_events(&PollEventsOpts::default()).await;
         let kinds = match start {
             Ok(start) => {

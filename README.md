@@ -327,7 +327,8 @@ while True:
 - The first page, without a cursor, has no events: it is the point to start from.
 - Nothing is stored in the library. Keep the `cursor` to go on after a restart, for the same
   repository. After an error, use the same cursor again.
-- An event can come twice, always with the same `id`. Skip the ids you have handled.
+- An event can come twice, always with the same `id`. Skip the ids you have handled. On GitLab, a
+  retried pipeline that ends the same way again has the same `id` too.
 - `limit` (default 100) loses nothing: with `has_more`, the next page has the rest.
 - `truncated` means that more changed than one call reads (300 pull requests or runs), so older events
   are missing.

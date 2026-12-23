@@ -564,7 +564,7 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     page = await repo.poll_events(["workflow_run.completed"], cursor=start.cursor)
     assert page.events == []
     # A cursor from when the repository had no runs yet.
-    empty = '{"v":1,"repo":"phil65/githarbor","runs":{}}'
+    empty = json.dumps(json.loads(start.cursor) | {"runs": {}})
     page = await repo.poll_events(["workflow_run.completed"], cursor=empty)
     assert [e.kind for e in page.events] == ["workflow_run.completed"]
     assert page.events[0].workflow_run is not None

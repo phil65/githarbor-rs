@@ -280,7 +280,7 @@ async fn gitlab_asks_for_changes_since_the_cursor() {
     let start = repo.poll_events(&opts(&[], None)).await.unwrap();
     assert!(start.events.is_empty());
     mocks(
-        Some("2026-12-23T08:29:00.500Z"),
+        Some("2026-12-23T08:30:00.500Z"),
         json!([pipeline(1, "success", "08:40:00.000")]),
         json!([mr(2, "08:35:00.000")]),
     )
@@ -449,6 +449,19 @@ async fn wrong_cursors_kinds_and_limits_are_errors() {
             "{cursor}: {got:?}"
         );
     }
+    // Same name on another host.
+    let other = MockServer::start().await;
+    serve(&other, GH_PULLS, json!([])).await;
+    let opts_there = ClientOptions {
+        forge: Some(ForgeKind::GitHub),
+        base_url: Some(other.uri()),
+        cli_credentials: false,
+        ..Default::default()
+    };
+    let there = crate::open_url("https://other.example.com/o/r", opts_there).unwrap();
+    let page = there.poll_events(&opts(&PULLS, None)).await.unwrap();
+    let got = repo.poll_events(&opts(&PULLS, Some(&page))).await;
+    assert!(matches!(got, Err(Error::Validation(_))), "{got:?}");
     let mut o = opts(&PULLS, None);
     o.limit = Some(0);
     assert!(matches!(
@@ -460,6 +473,132 @@ async fn wrong_cursors_kinds_and_limits_are_errors() {
         assert_eq!(kind.as_str().parse::<EventKind>().unwrap(), kind);
         assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
     }
+}
+
+#[tokio::test]
+async fn a_backlog_of_runs_loses_neither_runs_nor_the_unfinished_ones() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let slow: Vec<Value> = (1..=20)
+        .map(|id| gh_run(id, "in_progress", "08:00:00", "08:00:00"))
+        .collect();
+    serve(&server, GH_RUNS, json!({"workflow_runs": slow})).await;
+    let mut page = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+
+    // 260 runs in pages of 50, those created last end last.
+    let burst: Vec<Value> = (101..=360)
+        .rev()
+        .map(|id| match id {
+            ..=200 => gh_run(id, "completed", "09:00:00", "09:05:00"),
+            _ => gh_run(id, "completed", "09:01:00", "09:06:00"),
+        })
+        .collect();
+    let add_burst = async || {
+        for (i, runs) in burst.chunks(50).enumerate() {
+            let mock = Mock::given(method("GET")).and(path(GH_RUNS));
+            let mock = match i {
+                0 => mock.and(query_param_is_missing("page")),
+                _ => mock.and(query_param("page", i.to_string())),
+            };
+            let mut answer =
+                ResponseTemplate::new(200).set_body_json(json!({"workflow_runs": runs}));
+            if i < 5 {
+                let next = format!("<{}{GH_RUNS}?page={}>; rel=\"next\"", server.uri(), i + 1);
+                answer = answer.insert_header("link", next.as_str());
+            }
+            mock.respond_with(answer).mount(&server).await;
+        }
+    };
+    server.reset().await;
+    add_burst().await;
+    for id in 1..=20 {
+        let run = gh_run(id, "in_progress", "08:00:00", "08:00:00");
+        add(&server, &format!("{GH_RUNS}/{id}"), run).await;
+    }
+    let mut got = HashSet::new();
+    for has_more in [true, true, false] {
+        page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+        assert_eq!((page.has_more, page.truncated), (has_more, false));
+        for event in &page.events {
+            assert!(got.insert(event.id.clone()), "{} twice", event.id);
+        }
+    }
+    assert_eq!(got.len(), 260);
+
+    // Now the slow ones end, 10 are read per poll.
+    server.reset().await;
+    add_burst().await;
+    for id in 1..=20 {
+        let run = gh_run(id, "completed", "08:00:00", "09:10:00");
+        add(&server, &format!("{GH_RUNS}/{id}"), run).await;
+    }
+    for _ in 0..2 {
+        page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+        assert_eq!(page.events.len(), 10);
+    }
+    let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty());
+}
+
+#[tokio::test]
+async fn a_list_that_is_not_asked_for_keeps_its_position() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let both = async |pr: Value, run: Value| {
+        serve(&server, GH_PULLS, json!([pr])).await;
+        add(&server, GH_RUNS, json!({"workflow_runs": [run]})).await;
+    };
+    let pr = gh_pr(1, "08:00:00", "08:00:00");
+    both(pr.clone(), gh_run(1, "queued", "08:00:00", "08:00:00")).await;
+    let start = repo.poll_events(&opts(&[], None)).await.unwrap();
+    both(pr, gh_run(1, "completed", "08:00:00", "09:00:00")).await;
+    let page = repo.poll_events(&opts(&PULLS, Some(&start))).await.unwrap();
+    assert!(page.events.is_empty());
+    let page = repo.poll_events(&opts(&[], Some(&page))).await.unwrap();
+    assert_eq!(kinds(&page), RUNS);
+}
+
+#[tokio::test]
+async fn items_that_move_between_pages_and_those_before_the_start_do_not_count_twice() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let old = gh_pr(1, "08:00:00", "08:00:30");
+    serve(&server, GH_PULLS, json!([old])).await;
+    let start = repo.poll_events(&opts(&PULLS, None)).await.unwrap();
+    // The second one was there already, only not among those read for the first cursor.
+    let missed = gh_pr(2, "08:00:10", "08:00:10");
+    let new = gh_pr(3, "08:01:00", "08:01:00");
+    serve(&server, GH_PULLS, json!([new, new, old, missed])).await;
+    let page = repo.poll_events(&opts(&PULLS, Some(&start))).await.unwrap();
+    assert_eq!(ids(&page), ["pr:3:opened"]);
+}
+
+#[tokio::test]
+async fn a_touched_gitlab_pipeline_keeps_its_event_id_and_a_stuck_one_is_let_go() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitLab).await;
+    let pipelines = |list: &[(u64, &str, &str)]| {
+        let one = |(id, status, at): &(u64, &str, &str)| {
+            json!({"id": id, "status": status, "created_at": "2026-12-23T08:00:00Z",
+                   "updated_at": format!("2026-12-23T{at}Z")})
+        };
+        Value::from_iter(list.iter().map(one))
+    };
+    let at = "/projects/o%2Fr/pipelines";
+    serve(&server, at, pipelines(&[(9, "manual", "08:00:00")])).await;
+    let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+    assert_eq!(start.next_poll_secs, 30);
+    serve(&server, at, pipelines(&[(1, "success", "09:00:00")])).await;
+    let first = repo.poll_events(&opts(&RUNS, Some(&start))).await.unwrap();
+    assert_eq!(first.next_poll_secs, 60);
+    serve(&server, at, pipelines(&[(1, "success", "10:00:00")])).await;
+    let quiet = repo.poll_events(&opts(&RUNS, Some(&first))).await.unwrap();
+    assert!(quiet.events.is_empty());
+    // By now the cursor has forgotten it.
+    serve(&server, at, pipelines(&[(1, "success", "11:00:00")])).await;
+    let again = repo.poll_events(&opts(&RUNS, Some(&quiet))).await.unwrap();
+    assert_eq!(ids(&first), ["run:1:success"]);
+    assert_eq!(ids(&again), ids(&first));
 }
 
 #[cfg(feature = "bitbucket")]

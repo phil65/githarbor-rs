@@ -1500,8 +1500,12 @@ impl ForgeRepository for GiteaRepository {
                 },
                 // Older Gitea versions do not say when a run was created.
                 |page: &[WorkflowRun]| {
-                    page.last()
-                        .is_some_and(|run| run.created_at.or(run.started_at) >= since)
+                    let mut times = page
+                        .iter()
+                        .rev()
+                        .map(|run| run.created_at.or(run.started_at));
+                    let last = times.find(Option::is_some).flatten();
+                    last.is_none() || last >= since
                 },
                 |_| true,
             )

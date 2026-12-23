@@ -21,15 +21,19 @@ the extension is in Beta), and code can use the same from Rust, Python and TypeS
   - `newest`: the newest change seen, by the clock of the forge, never by the local one.
   - `seen`: ids of the events of the last 60 seconds before `newest`. That time is read again on
     every poll, for changes that a forge lists late and for equal timestamps.
-  - `pending`: ids of unfinished runs (at most 100). GitHub and Gitea sort runs by age and cannot
+  - `pending`: ids of unfinished runs (at most 300). GitHub and Gitea sort runs by age and cannot
     filter by change, so a long run can end after it left the list. Those are read one by one, at
     most 10 per poll in turn.
 - **At least once.** Ids are made from the item, not from the poll, so consumers can skip repeats.
-  A run has its start time in the id: a rerun keeps the run id but is a new event.
+  A run has its start time in the id: a rerun keeps the run id but is a new event. GitLab's list has
+  no start time, there it is the outcome: a retry with the same outcome comes with the id it had.
 - **One event per change.** Opening, merging and closing also change `updated_at`. That is no
   `pull_request.updated` on top.
-- **`limit` loses nothing**, the next page goes on where this one ended. `truncated` is only for more
-  than 300 changes of a list between two polls.
+- **`limit` loses nothing.** While events are left, the position of the list does not move and `seen`
+  has what was delivered, so the next poll finds the rest. `truncated` is only for more than 300
+  changes of a list between two polls, or as many unfinished runs.
+- **A cursor belongs to one repository on one host**, and keeps the position of a list that a poll
+  does not ask for.
 - **Cheap when nothing happens.** The URL stays the same on GitHub, so its answer is a `304` from the
   ETag cache, which does not count against the rate limit.
 - **Webhook delivery is out.** It needs a server on the internet with users; ours is stdio.

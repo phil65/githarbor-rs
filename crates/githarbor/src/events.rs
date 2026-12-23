@@ -20,10 +20,10 @@ use crate::traits::ForgeRepository;
 const OVERLAP: Duration = Duration::seconds(60);
 /// Most items read per list and poll. With more changes the page is marked as truncated.
 const MAX_ITEMS: usize = 300;
-/// Items read for the first cursor: one page.
-const FIRST_ITEMS: usize = 50;
+/// Items read for the first cursor, to know the runs that are unfinished.
+const FIRST_ITEMS: usize = 100;
 /// Most unfinished runs a cursor remembers.
-const MAX_PENDING: usize = 100;
+const MAX_PENDING: usize = 300;
 /// Most unfinished runs read one by one per poll, when the list does not have them any more.
 const MAX_PENDING_READS: usize = 10;
 const DEFAULT_LIMIT: usize = 100;
@@ -138,7 +138,7 @@ pub struct EventPage {
     pub cursor: String,
     /// There are more events: poll again at once.
     pub has_more: bool,
-    /// More changed than one poll reads, so older events are missing.
+    /// More changed than one poll reads (300 pull requests or runs), so older events can be missing.
     pub truncated: bool,
     /// How long to wait before the next poll, unless `has_more`.
     pub next_poll_secs: u64,
@@ -173,6 +173,9 @@ struct Cursor {
 /// Position in one list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    /// `newest` of the first poll. What is older happened before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<DateTime<Utc>>,
     /// Newest change seen, by the clock of the forge.
     #[serde(default)]
     newest: Option<DateTime<Utc>>,
@@ -186,7 +189,8 @@ struct State {
 
 impl State {
     fn since(&self) -> Option<DateTime<Utc>> {
-        self.newest.map(|t| t - OVERLAP)
+        self.newest
+            .map(|t| (t - OVERLAP).max(self.start.unwrap_or(DateTime::<Utc>::MIN_UTC)))
     }
 
     fn is_new(&self, id: &str, at: DateTime<Utc>) -> bool {
@@ -262,9 +266,12 @@ fn run_event(run: &WorkflowRun, state: &State) -> Option<Candidate> {
         return None;
     }
     let at = run.completed_at.or_else(|| last_change(run))?;
-    // A run that is started again keeps its id, but not its start time.
-    let attempt = run.started_at.unwrap_or(at).timestamp_millis();
-    let id = format!("run:{}:{attempt}", run.id);
+    // A run that is started again keeps its id, but not its start time. GitLab's list does not have
+    // that time. The one of the last change would not do: it moves when a finished run is touched.
+    let id = match (run.started_at, run.conclusion.as_deref()) {
+        (Some(start), _) => format!("run:{}:{}", run.id, start.timestamp_millis()),
+        (None, outcome) => format!("run:{}:{}", run.id, outcome.unwrap_or(&run.status)),
+    };
     let known_unfinished = state.pending.contains(&run.id);
     if !(state.is_new(&id, at) || known_unfinished && !state.seen.contains_key(&id)) {
         return None;
@@ -287,31 +294,29 @@ struct Source {
     before: State,
     newest: Option<DateTime<Utc>>,
     pending: Vec<String>,
+    known_unfinished: HashSet<String>,
     candidates: Vec<Candidate>,
     truncated: bool,
 }
 
 impl Source {
-    /// State after `returned` (ids) were delivered. `up_to` is the time of the last one when others
-    /// have to wait for the next page.
-    fn after(
-        self,
-        wanted: &HashSet<EventKind>,
-        returned: &HashSet<String>,
-        up_to: Option<DateTime<Utc>>,
-    ) -> State {
-        let mut newest = self.newest.max(self.before.newest);
-        if let Some(up_to) = up_to {
-            newest = newest.min(Some(up_to)).max(self.before.newest);
-        }
+    /// State after the events with the ids `returned` were delivered.
+    ///
+    /// While wanted events are left for the next page, the position stays where it was, so that the
+    /// next poll finds them again. `seen` has what was delivered meanwhile.
+    fn after(self, wanted: &HashSet<EventKind>, returned: &HashSet<String>) -> State {
         let mut state = State {
-            newest,
-            seen: self.before.seen,
             pending: self.pending,
+            ..self.before
         };
+        let mut left = false;
         for Candidate { event, implied } in self.candidates {
             if wanted.contains(&event.kind) && !returned.contains(&event.id) {
-                if let Some(run) = event.workflow_run {
+                left = true;
+                // Not in the list any more, or too old to be found again without this.
+                if let Some(run) = event.workflow_run
+                    && self.known_unfinished.contains(&run.id)
+                {
                     state.pending.insert(0, run.id);
                 }
                 continue;
@@ -319,22 +324,33 @@ impl Source {
             state.seen.insert(event.id, event.timestamp);
             state.seen.extend(implied);
         }
-        state.pending.truncate(MAX_PENDING);
-        if let Some(since) = state.since() {
-            state.seen.retain(|_, at| *at >= since);
+        if !left {
+            state.newest = self.newest.max(state.newest);
+            if let Some(since) = state.since() {
+                state.seen.retain(|_, at| *at >= since);
+            }
         }
+        state.pending.truncate(MAX_PENDING);
         state
     }
+}
+
+/// Keep the first of each. While pages are read, a change moves items to the next page.
+fn dedup<T>(items: &mut Vec<T>, id: impl Fn(&T) -> String) {
+    let mut ids = HashSet::new();
+    items.retain(|item| ids.insert(id(item)));
 }
 
 async fn read_pull_requests(repo: &dyn ForgeRepository, before: Option<State>) -> Result<Source> {
     let start = before.is_none();
     let before = before.unwrap_or_default();
-    let changes = repo
+    let mut changes = repo
         .changed_pull_requests(before.since(), if start { FIRST_ITEMS } else { MAX_ITEMS })
         .await?;
+    dedup(&mut changes.items, |pr| pr.number.to_string());
+    let newest = changes.items.iter().filter_map(|pr| pr.updated_at).max();
     Ok(Source {
-        newest: changes.items.iter().filter_map(|pr| pr.updated_at).max(),
+        newest,
         candidates: changes
             .items
             .iter()
@@ -342,6 +358,7 @@ async fn read_pull_requests(repo: &dyn ForgeRepository, before: Option<State>) -
             .collect(),
         truncated: changes.truncated && !start,
         pending: Vec::new(),
+        known_unfinished: HashSet::new(),
         before,
     })
 }
@@ -353,6 +370,7 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
         .changed_workflow_runs(before.since(), if start { FIRST_ITEMS } else { MAX_ITEMS })
         .await?;
     let mut runs = changes.items;
+    dedup(&mut runs, |run| run.id.clone());
     // Not advanced by runs read one by one: it says how far the list was read.
     let newest = runs.iter().filter_map(last_change).max();
     let listed: HashSet<String> = runs.iter().map(|run| run.id.clone()).collect();
@@ -368,7 +386,11 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
             }
         }
     }
-    let unread: Vec<String> = missing.cloned().collect();
+    // A complete list brings them back by itself when they end.
+    let unread: Vec<String> = match changes.complete {
+        true => Vec::new(),
+        false => missing.cloned().collect(),
+    };
     let unfinished = |runs: &[WorkflowRun]| -> Vec<String> {
         let open = runs.iter().filter(|run| !run.is_finished());
         open.map(|run| run.id.clone()).collect()
@@ -384,8 +406,9 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
             .iter()
             .filter_map(|run| run_event(run, &before))
             .collect(),
-        truncated: changes.truncated && !start,
+        truncated: changes.truncated && !start || pending.len() > MAX_PENDING,
         pending,
+        known_unfinished: before.pending.iter().cloned().collect(),
         before,
     })
 }
@@ -428,7 +451,8 @@ impl Repository {
         if limit == 0 {
             return Err(Error::Validation("limit must be at least 1".into()));
         }
-        let name = format!("{}/{}", repo.owner(), repo.name()).to_lowercase();
+        let host = repo.web_base_url().trim_end_matches('/');
+        let name = format!("{host}/{}/{}", repo.owner(), repo.name()).to_lowercase();
         let (pulls_before, runs_before) = match opts.cursor.as_deref() {
             None => (None, None),
             Some(raw) => {
@@ -450,13 +474,15 @@ impl Repository {
         let (pulls, runs) = tokio::try_join!(
             async {
                 match want_pulls {
-                    true => read_pull_requests(repo, pulls_before).await.map(Some),
+                    true => read_pull_requests(repo, pulls_before.clone())
+                        .await
+                        .map(Some),
                     false => Ok(None),
                 }
             },
             async {
                 match want_runs {
-                    true => read_runs(repo, runs_before).await.map(Some),
+                    true => read_runs(repo, runs_before.clone()).await.map(Some),
                     false => Ok(None),
                 }
             },
@@ -474,23 +500,28 @@ impl Repository {
         events.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
         let has_more = events.len() > limit;
         events.truncate(limit);
-        let up_to = events.last().filter(|_| has_more).map(|e| e.timestamp);
         let returned: HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
 
-        // A list that is read for the first time has only things of the past: all of it is handled.
-        let next = |source: Option<Source>, started: bool| {
-            source.map(|source| match started {
-                true => source.after(&wanted, &returned, up_to),
-                false => source.after(&HashSet::new(), &returned, None),
-            })
+        let next = |source: Option<Source>, started: bool, before: Option<State>| match source {
+            // Not asked for this time: its position stays good.
+            None => before,
+            Some(source) if started => Some(source.after(&wanted, &returned)),
+            // Read for the first time, it has only things of the past: all of it is handled.
+            Some(source) => {
+                let state = source.after(&HashSet::new(), &returned);
+                Some(State {
+                    start: state.newest,
+                    ..state
+                })
+            }
         };
         let cursor = Cursor {
             v: CURSOR_VERSION,
             repo: name,
-            pulls: next(pulls, started.0),
-            runs: next(runs, started.1),
+            pulls: next(pulls, started.0, pulls_before),
+            runs: next(runs, started.1, runs_before),
         };
-        let running = cursor.runs.as_ref().is_some_and(|s| !s.pending.is_empty());
+        let running = want_runs && cursor.runs.as_ref().is_some_and(|s| !s.pending.is_empty());
         Ok(EventPage {
             events,
             cursor: serde_json::to_string(&cursor).map_err(|e| Error::Decode {
