@@ -6,7 +6,7 @@ name = "Gitea API"
 type = "github-release"
 repo = "go-gitea/gitea"
 prefix = "v"
-pin = "v28.4.0"
+pin = "v28.5.0"
 url = "https://gitea.com/api/swagger"
 code = ["crates/githarbor/src/providers/gitea/"]
 
@@ -30,7 +30,7 @@ type = "http-schema"
 url = "https://git.cafe/api/openapi/json"
 format = "openapi"
 normalize_json = false
-pin_sha256 = "802c42ed165652a81181e15df7bd2ec6f6986c54f129d65676850d13b5c9f8c0"
+pin_sha256 = "1ac75243020aedbf8d927497fa5fa0f3101433da949558f6b0f100a8563dd41d"
 code = ["crates/githarbor/src/providers/gitcafe/"]
 
 [[watch]]
@@ -38,7 +38,7 @@ name = "Azure DevOps REST API"
 type = "manual"
 url = "https://learn.microsoft.com/en-us/rest/api/azure/devops/"
 pin = "7.1"
-last_checked = "2026-12-13"
+last_checked = "2026-12-23"
 cadence = "30d"
 code = ["crates/githarbor/src/providers/azure_devops/"]
 
@@ -57,7 +57,7 @@ type = "http-schema"
 url = "https://source.tanstack.com/llms.txt"
 format = "raw"
 normalize_json = false
-pin_sha256 = "c7f1fc9f799b74162453527803ff63748f3ba141397a25b9972f7b696c829b1d"
+pin_sha256 = "2d6e4a0ecd6e3de7122759944e5ee27e53cd83ededda5c78b30dfdc944c5985d"
 code = ["crates/githarbor/src/providers/tanstack_source/"]
 
 [[watch]]
@@ -66,7 +66,7 @@ type = "http-schema"
 url = "https://api.bitbucket.org/swagger.json"
 format = "openapi"
 normalize_json = false
-pin_sha256 = "b234eca23844d2f795d2582ae399a6e986ad0aa6a8667a2600be8404d895aafa"
+pin_sha256 = "d93bf2cecf5159b205974c178647fc03d5c22dac605fb477a9dd53c4ea82e04d"
 code = ["crates/githarbor/src/providers/bitbucket/"]
 
 [[watch]]
@@ -89,7 +89,7 @@ name = "GitHub REST API"
 type = "manual"
 url = "https://docs.github.com/en/rest/about-the-rest-api/api-versions"
 pin = "2022-11-28"
-last_checked = "2026-12-06"
+last_checked = "2026-12-23"
 cadence = "30d"
 code = ["crates/githarbor/src/providers/github/"]
 
@@ -98,7 +98,7 @@ name = "GitLab REST API"
 type = "manual"
 url = "https://docs.gitlab.com/api/rest/"
 pin = "v4"
-last_checked = "2026-12-06"
+last_checked = "2026-12-23"
 cadence = "30d"
 code = ["crates/githarbor/src/providers/gitlab/"]
 
