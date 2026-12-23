@@ -683,10 +683,28 @@ async fn github_comments_come_from_two_lists() {
         .unwrap();
     assert!(again.events.is_empty(), "{again:?}");
 
-    // Only issues: the list of the diffs is not needed.
+    // Started with issues only: a comment on a diff from before is no news when that kind is added.
     serve(&server, GH_COMMENTS, json!([old])).await;
+    let diff = json!([gh_diff_comment(3, 7, "10:00:00")]);
+    add(&server, GH_DIFF_COMMENTS, diff).await;
     let only = [EventKind::IssueCommented];
-    repo.poll_events(&opts(&only, None)).await.unwrap();
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+    let page = repo
+        .poll_events(&opts(&COMMENTS, Some(&start)))
+        .await
+        .unwrap();
+    assert!(page.events.is_empty(), "{page:?}");
+
+    // The repository can have the name of a page.
+    let mut comment = gh_comment(9, "issues", 5, "11:00:00");
+    comment["html_url"] = json!("https://git.example.com/o/pull/issues/5#issuecomment-9");
+    serve(&server, GH_COMMENTS, json!([comment])).await;
+    add(&server, GH_DIFF_COMMENTS, json!([])).await;
+    let page = repo
+        .poll_events(&opts(&COMMENTS, Some(&page)))
+        .await
+        .unwrap();
+    assert_eq!(kinds(&page), [EventKind::IssueCommented]);
 }
 
 #[tokio::test]
@@ -732,8 +750,9 @@ async fn github_reviews_are_read_from_the_changed_pull_requests() {
         let number = 100 + i;
         let time = if i < 30 { "10:00:00" } else { "10:30:00" };
         prs.insert(0, gh_pr(number, "08:00:00", time));
+        // One is from long before the last change of the pull request.
         let both = json!([
-            review(number * 10, "COMMENTED", Some(time)),
+            review(number * 10, "COMMENTED", Some("09:30:00")),
             review(number * 10 + 1, "CHANGES_REQUESTED", Some(time))
         ]);
         add(&server, &reviews_of(number), both).await;
@@ -835,7 +854,7 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
                "commit_from": "a", "commit_to": "b"})
     };
     let release = |tag: &str, time: &str| json!({"tag_name": tag, "created_at": at(time), "released_at": "2020-01-01T00:00:00Z"});
-    let feed = async |action: &str, pages: Vec<Value>| {
+    let feed = async |action: &str, after: Option<&'static str>, pages: Vec<Value>| {
         let count = pages.len();
         for (i, body) in pages.into_iter().enumerate() {
             let next = if i + 1 < count {
@@ -847,6 +866,11 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
                 .and(path(GL_EVENTS))
                 .and(query_param("action", action))
                 .and(query_param("page", (i + 1).to_string()))
+                .and(move |request: &wiremock::Request| {
+                    let mut query = request.url.query_pairs();
+                    let day = query.find(|(key, _)| key == "after").map(|(_, day)| day);
+                    day.as_deref() == after
+                })
                 .respond_with(
                     ResponseTemplate::new(200)
                         .insert_header("x-next-page", next.as_str())
@@ -862,8 +886,14 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
         EventKind::ReleasePublished,
         EventKind::BranchPushed,
     ];
-    feed("commented", vec![json!([note(1, "Issue", "09:00:00")])]).await;
-    feed("pushed", vec![json!([])]).await;
+    feed(
+        "commented",
+        None,
+        vec![json!([note(1, "Issue", "09:00:00")])],
+    )
+    .await;
+    let old = json!([push(10, branch("pushed"), "09:00:00")]);
+    feed("pushed", None, vec![old]).await;
     add(&server, releases, json!([release("v1", "09:00:00")])).await;
     let start = repo.poll_events(&opts(&only, None)).await.unwrap();
     assert!(start.events.is_empty());
@@ -879,7 +909,12 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
         note(2, "Issue", "09:02:00")
     ]);
     let third = json!([note(1, "Issue", "09:00:00"), note(0, "Issue", "08:00:00")]);
-    feed("commented", vec![first, second, third, json!([])]).await;
+    feed(
+        "commented",
+        Some("2026-12-21"),
+        vec![first, second, third, json!([])],
+    )
+    .await;
     let bulk = json!({"action": "pushed", "ref_type": "branch", "ref": null, "ref_count": 9});
     let tag = json!({"action": "created", "ref_type": "tag", "ref": "v2"});
     let pushes = json!([
@@ -888,7 +923,7 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
         push(12, branch("removed"), "09:12:00"),
         push(11, branch("pushed"), "09:11:00"),
     ]);
-    feed("pushed", vec![pushes]).await;
+    feed("pushed", Some("2026-12-21"), vec![pushes]).await;
     let list = json!([release("v2", "09:20:00"), release("v1", "09:00:00")]);
     add(&server, releases, list).await;
     let page = repo.poll_events(&opts(&only, Some(&start))).await.unwrap();
@@ -921,11 +956,15 @@ async fn gitlab_comments_and_pushes_are_in_its_feed() {
 }
 
 fn gt_comment(id: u64, pull: bool, created: &str) -> Value {
+    gt_edited_comment(id, pull, created, created)
+}
+
+fn gt_edited_comment(id: u64, pull: bool, created: &str, updated: &str) -> Value {
     let (issue, pr) = match pull {
         false => ("https://git.example.com/o/r/issues/5", ""),
         true => ("", "https://git.example.com/o/r/pulls/7"),
     };
-    json!({"id": id, "body": "hi", "created_at": at(created), "updated_at": at("23:00:00"),
+    json!({"id": id, "body": "hi", "created_at": at(created), "updated_at": at(updated),
            "issue_url": issue, "pull_request_url": pr})
 }
 
@@ -970,8 +1009,8 @@ async fn gitea_comments_start_at_the_end_of_the_list() {
     let start = repo.poll_events(&opts(&COMMENTS, None)).await.unwrap();
     assert!(start.events.is_empty());
 
-    // An old one was edited. No more than a page and a bit: 320 new ones over some minutes.
-    let mut all = vec![gt_comment(1, false, "01:00:00")];
+    // An old one was edited, and there are 320 new ones over some minutes.
+    let mut all = vec![gt_edited_comment(1, false, "01:00:00", "09:30:00")];
     all.extend(same_second);
     for i in 0..320u64 {
         let time = format!("09:{:02}:{:02}", 1 + i / 60, i % 60);
@@ -1000,7 +1039,9 @@ async fn gitea_comments_start_at_the_end_of_the_list() {
     }
     let expected: Vec<_> = (100..420).map(|id| format!("comment:{id}")).collect();
     assert_eq!(seen, expected);
-    assert_eq!(last.next_poll_secs, 60);
+    // The edit counts, so it is not read again and again.
+    let cursor: Value = serde_json::from_str(&last.cursor).unwrap();
+    assert_eq!(cursor["comments"]["newest"], at("09:30:00"));
 
     // A repository without any: all that come later are new.
     let page_of = |body: Value, total| get().respond_with(answer(body, total)).mount(&server);
@@ -1072,6 +1113,54 @@ async fn gitea_releases_are_known_by_id_and_reviews_by_their_last_change() {
     .await;
     let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
     assert!(page.events.is_empty() && !page.truncated, "{page:?}");
+    // Another one was deleted, and the oldest now is on the page, which has all there are.
+    list(
+        json!([
+            release(3, "09:00:00"),
+            release(2, "08:00:00"),
+            release(1, "07:00:00")
+        ]),
+        "3",
+    )
+    .await;
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty(), "{page:?}");
+    // All are known, so one with any time is new.
+    list(
+        json!([
+            release(3, "09:00:00"),
+            release(2, "08:00:00"),
+            release(1, "07:00:00"),
+            release(6, "06:00:00")
+        ]),
+        "4",
+    )
+    .await;
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert_eq!(ids(&page), ["release:6"]);
+    // Two of the same time, one per page, that push the oldest off.
+    let mut o = opts(&only, None);
+    o.cursor = Some(
+        json!({"v": 1, "repo": "https://git.example.com/o/r", "releases": {"partial": true,
+               "seen": {"release:1": at("07:00:00"), "release:3": at("09:00:00")}}})
+        .to_string(),
+    );
+    list(
+        json!([
+            release(3, "09:00:00"),
+            release(8, "08:00:00"),
+            release(7, "08:00:00")
+        ]),
+        "9",
+    )
+    .await;
+    o.limit = Some(1);
+    let first = repo.poll_events(&o).await.unwrap();
+    let second = repo.poll_events(&opts(&only, Some(&first))).await.unwrap();
+    assert_eq!(
+        (ids(&first), ids(&second)),
+        (vec!["release:7"], vec!["release:8"])
+    );
     // Nothing on the page is known.
     list(json!([release(9, "12:00:00")]), "9").await;
     let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
@@ -1126,6 +1215,7 @@ async fn an_old_cursor_starts_the_new_lists_now_and_no_kinds_means_the_first_one
 
     let talk = json!([gh_comment(1, "issues", 5, "08:59:00")]);
     add(&server, GH_COMMENTS, talk).await;
+    add(&server, GH_DIFF_COMMENTS, json!([])).await;
     let mixed = PollEventsOpts {
         kinds: vec![EventKind::PullRequestOpened, EventKind::IssueCommented],
         ..old
@@ -1138,6 +1228,7 @@ async fn an_old_cursor_starts_the_new_lists_now_and_no_kinds_means_the_first_one
         json!([gh_comment(2, "issues", 5, "09:30:00")]),
     )
     .await;
+    add(&server, GH_DIFF_COMMENTS, json!([])).await;
     let only = [EventKind::IssueCommented];
     let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
     assert_eq!(ids(&page), ["comment:2"]);

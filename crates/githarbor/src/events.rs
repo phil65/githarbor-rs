@@ -176,6 +176,10 @@ pub struct ForgeEvent {
     pub push: Option<Push>,
 }
 
+#[cfg_attr(
+    not(any(feature = "github", feature = "gitlab", feature = "gitea")),
+    allow(dead_code)
+)]
 impl ForgeEvent {
     pub(crate) fn new(id: String, kind: EventKind, timestamp: DateTime<Utc>) -> Self {
         Self {
@@ -276,10 +280,7 @@ pub struct EventSources {
 /// A list of things that only happen once, for [`ForgeRepository::event_log`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventLog {
-    /// `diff`: also those on the diff of a pull request, where that is another list.
-    Comments {
-        diff: bool,
-    },
+    Comments,
     Releases,
     Pushes,
 }
@@ -345,6 +346,9 @@ struct State {
     /// Ids of unfinished runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<String>,
+    /// Only for lists where the ids count: there are older entries that `seen` does not have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
 }
 
 impl State {
@@ -452,10 +456,10 @@ struct Source {
     known_unfinished: HashSet<String>,
     candidates: Vec<Candidate>,
     truncated: bool,
-    /// Not read to the end: the next poll goes on at `newest`.
+    /// Not read to the end: the next poll goes on.
     more: bool,
-    /// All ids of a list where only they count, not the times.
-    listed: Option<HashSet<String>>,
+    /// All entries of a list where only the ids count, not the times, and whether there are older ones.
+    listed: Option<(BTreeMap<String, DateTime<Utc>>, bool)>,
     /// Pull requests whose reviews were read.
     reads: Vec<ReviewRead>,
 }
@@ -501,11 +505,12 @@ impl Source {
         }
         if !left {
             state.newest = self.newest.max(state.newest);
-        }
-        if let Some(listed) = self.listed {
-            state.seen.retain(|id, _| listed.contains(id));
-        } else if !left && let Some(since) = state.since() {
-            state.seen.retain(|_, at| *at >= since);
+            if let Some((entries, partial)) = self.listed {
+                state.seen = entries;
+                state.partial = partial;
+            } else if let Some(since) = state.since() {
+                state.seen.retain(|_, at| *at >= since);
+            }
         }
         state.pending.truncate(MAX_PENDING);
         state
@@ -554,8 +559,10 @@ async fn read_log(
     // An entry was deleted, and an old one moved up into the page.
     let mut moved_up_to = None;
     if page.by_id {
-        listed = Some(page.events.iter().map(|event| event.id.clone()).collect());
-        if page.truncated {
+        let entries = page.events.iter();
+        let entries = entries.map(|event| (event.id.clone(), event.timestamp));
+        listed = Some((entries.collect(), page.truncated));
+        if before.partial {
             moved_up_to = before.seen.values().min().copied();
         }
         truncated &= !page.events.iter().any(known);
@@ -606,8 +613,10 @@ async fn read_reviews(repo: &dyn ForgeRepository, before: Option<State>) -> Resu
     due.sort_unstable();
     let later = due.split_off(due.len().min(MAX_REVIEW_READS));
     let unread = later.iter().find(|(read, ..)| !read);
-    if let Some((_, at, _)) = unread {
-        newest = Some(*at);
+    if unread.is_some() && !start {
+        // Their reviews can be much older than their last change, so the position stays until all
+        // are read. `seen` has those that were.
+        newest = None;
     }
     let mut source = Source {
         newest,
@@ -657,16 +666,13 @@ fn read_id(number: u64, updated: DateTime<Utc>) -> String {
 async fn read_list(
     repo: &dyn ForgeRepository,
     list: List,
-    wanted: &HashSet<EventKind>,
     before: Option<State>,
 ) -> Result<Source> {
     let log = match list {
         List::Pulls => return read_pull_requests(repo, before).await,
         List::Runs => return read_runs(repo, before).await,
         List::Reviews => return read_reviews(repo, before).await,
-        List::Comments => EventLog::Comments {
-            diff: wanted.contains(&EventKind::PullRequestCommented),
-        },
+        List::Comments => EventLog::Comments,
         List::Releases => EventLog::Releases,
         List::Pushes => EventLog::Pushes,
     };
@@ -791,7 +797,7 @@ impl Repository {
                     return Ok(None);
                 }
                 let started = before.is_some();
-                let source = read_list(repo, list, wanted, before).await?;
+                let source = read_list(repo, list, before).await?;
                 Ok::<_, Error>(Some((list, started, source)))
             }
         };

@@ -1308,7 +1308,7 @@ impl ForgeRepository for GitLabRepository {
     ) -> Result<LogPage> {
         let max = if start { 1 } else { MAX_ITEMS };
         let action = match log {
-            EventLog::Comments { .. } => "commented",
+            EventLog::Comments => "commented",
             EventLog::Pushes => "pushed",
             EventLog::Releases => {
                 // `released_at` can be set to any time.
@@ -1323,7 +1323,7 @@ impl ForgeRepository for GitLabRepository {
                         &self.project_path("/releases"),
                         &query,
                         max,
-                        |page: &[GlRelease]| page.last().is_some_and(|r| r.created_at >= since),
+                        |page: &[GlRelease], _| page.last().is_some_and(|r| r.created_at >= since),
                     )
                     .await?;
                 return Ok(LogPage {
@@ -1341,19 +1341,24 @@ impl ForgeRepository for GitLabRepository {
                 });
             }
         };
-        // The filter by time is only for whole days, but the newest come first.
-        let query = [
+        let mut query = vec![
             ("action", action.to_string()),
             ("sort", "desc".to_string()),
             ("per_page", "50".to_string()),
         ];
+        // Only whole days, so the end is found by the time of the entries. It keeps the server from
+        // searching all of a feed that has few of them.
+        if let Some(since) = since {
+            let day = since - chrono::Duration::days(2);
+            query.push(("after", day.format("%Y-%m-%d").to_string()));
+        }
         let (raw, truncated) = self
             .http
             .paginate_numbered_while(
                 &self.project_path("/events"),
                 &query,
                 max,
-                |page: &[GlEvent]| page.last().is_some_and(|e| Some(e.created_at) >= since),
+                |page: &[GlEvent], _| page.last().is_some_and(|e| Some(e.created_at) >= since),
             )
             .await?;
         let web = self.web_base_url().trim_end_matches('/');

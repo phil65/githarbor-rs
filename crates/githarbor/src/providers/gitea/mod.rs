@@ -114,12 +114,12 @@ impl GiteaRepository {
                 &self.repo_path("/issues/comments"),
                 &query,
                 usize::MAX,
-                |page: &[Listed]| {
+                |page: &[Listed], pages_left| {
                     found += page.iter().filter(|listed| is_new(listed)).count();
                     // The next poll goes on from the last one, so there has to be some progress.
                     let last = page.last().map(|listed| listed.comment.created_at);
                     let progress = since.is_none_or(|since| last > Some(since + OVERLAP * 2));
-                    more = found >= MAX_ITEMS && progress;
+                    more = pages_left && found >= MAX_ITEMS && progress;
                     !more
                 },
             )
@@ -140,11 +140,22 @@ impl GiteaRepository {
                 comment,
             ))
         };
+        // Edits count as well once all is read. Else edited old comments come again every time.
+        let time = |listed: &Listed| {
+            let comment = &listed.comment;
+            match more {
+                true => comment.created_at,
+                false => comment
+                    .updated_at
+                    .max(Some(comment.created_at))
+                    .unwrap_or(comment.created_at),
+            }
+        };
+        let newest = raw.iter().map(time).max();
         let new = raw.into_iter().filter(is_new);
-        let events: Vec<_> = new.filter_map(event).collect();
         Ok(LogPage {
-            newest: events.iter().map(|event| event.timestamp).max(),
-            events,
+            newest,
+            events: new.filter_map(event).collect(),
             more,
             ..Default::default()
         })
@@ -1622,8 +1633,8 @@ impl ForgeRepository for GiteaRepository {
         start: bool,
     ) -> Result<LogPage> {
         match log {
-            EventLog::Comments { .. } if start => self.newest_comments().await,
-            EventLog::Comments { .. } => self.new_comments(since).await,
+            EventLog::Comments if start => self.newest_comments().await,
+            EventLog::Comments => self.new_comments(since).await,
             EventLog::Releases => {
                 // Dated by the tag, which can be there long before the release. So all of the
                 // newest ones are compared with those known.
@@ -1670,7 +1681,7 @@ impl ForgeRepository for GiteaRepository {
                 &self.repo_path(&format!("/pulls/{number}/reviews")),
                 &[("limit", "50".to_string())],
                 usize::MAX,
-                |_: &[GtReview]| true,
+                |_: &[GtReview], _| true,
             )
             .await?;
         Ok(raw.into_iter().filter_map(GtReview::into_model).collect())

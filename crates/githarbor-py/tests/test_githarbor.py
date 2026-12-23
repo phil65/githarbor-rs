@@ -105,6 +105,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                     }
                 ],
             )
+        elif self.path.startswith("/repos/phil65/githarbor/pulls/comments?sort=created"):
+            self._send_json(200, [])
         elif self.path.startswith("/repos/phil65/githarbor/pulls?state=all&sort=updated"):
             self._send_json(
                 200,

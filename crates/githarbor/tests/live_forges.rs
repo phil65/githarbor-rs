@@ -932,7 +932,7 @@ async fn live_events() {
             let opts = PollEventsOpts {
                 kinds: kinds.clone(),
                 cursor: Some(cursor),
-                limit: Some(40),
+                limit: Some(150),
             };
             let page = repo.poll_events(&opts).await.unwrap();
             for event in &page.events {

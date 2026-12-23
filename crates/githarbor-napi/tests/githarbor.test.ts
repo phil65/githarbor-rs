@@ -155,6 +155,9 @@ beforeAll(() => {
       if (req.method === "GET" && item) {
         return Response.json([item]);
       }
+      if (url.pathname === "/repos/phil65/githarbor/pulls/comments" && req.method === "GET") {
+        return Response.json([]);
+      }
       if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/actions/runs") {
         return Response.json({
           workflow_runs: [

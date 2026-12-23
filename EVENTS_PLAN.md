@@ -56,16 +56,16 @@ older pages until it is back at the known position):
 |---|---|---|---|
 | `pull_request.opened`, `updated`, `merged`, `closed` | `pulls`, 1 | `merge_requests`, 1 | `pulls`, 1 |
 | `workflow_run.completed` | `actions/runs`, 1 + up to 10 unfinished ones | `pipelines`, 1 | `actions/runs`, 1 + up to 10 |
-| `issue.commented` | `issues/comments`, 1 | `events?action=commented`, 1 | `issues/comments`, 1 (3 at the start) |
-| `pull_request.commented` | the same and `pulls/comments`, 2 | the same | the same |
+| `issue.commented`, `pull_request.commented` | `issues/comments` and `pulls/comments`, 2 | `events?action=commented`, 1 | `issues/comments`, 1 (3 at the start) |
 | `pull_request.reviewed` | `pulls`, and `pulls/N/reviews` of those that changed, 1 + up to 20 | no | the same |
 | `release.published` | `releases`, 1 | `releases`, 1 | `releases`, 1 |
 | `branch.pushed` | `activity`, 1 | `events?action=pushed`, 1 | no |
 
 - **Reviews** have no list of a repository. Submitting one changes the pull request, which was so for
   all of the last 37 reviewed pull requests of `cli/cli`. More than 20 changed ones are read over
-  several polls, with `has_more`. On Gitea the time of a review is its last change: `submitted_at` is
-  when it was started. That time also moves when a review is dismissed, so dismissed ones are left out.
+  several polls, with `has_more`; the position stays until all are read, as a review can be much older
+  than the last change of its pull request. On Gitea the time of a review is its last change:
+  `submitted_at` is when it was started. That time also moves when a review is dismissed, so dismissed ones are left out.
 - **No reviews on GitLab**: approvals are in the feed, requested changes and the end of a review are
   not. It would be half of the kind.
 - **No pushes on Gitea / Forgejo**: the only log is the activity feed, and it leaves out all that users

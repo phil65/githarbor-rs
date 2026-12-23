@@ -1351,15 +1351,15 @@ impl HttpClient {
     }
 
     /// Read whole pages of an endpoint with page numbers (GitLab, and lists of Gitea without a `Link`
-    /// header) while the page passes `more`, until there are `max` items. The flag says whether it
-    /// stopped for that with pages left.
+    /// header) until there are `max` items, or `more` says no: it gets each page, and whether there
+    /// is another one. The flag says whether it stopped for `max` with pages left.
     #[cfg_attr(not(any(feature = "gitlab", feature = "gitea")), allow(dead_code))]
     pub(crate) async fn paginate_numbered_while<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
         max: usize,
-        mut more: impl FnMut(&[T]) -> bool,
+        mut more: impl FnMut(&[T], bool) -> bool,
     ) -> Result<(Vec<T>, bool)> {
         let mut results = Vec::new();
         for number in 1.. {
@@ -1367,15 +1367,16 @@ impl HttpClient {
             query.push(("page", number.to_string()));
             let (page, headers): (Vec<T>, HeaderMap) =
                 self.get_json_vec_with_headers(path, &query).await?;
-            let go_on = !page.is_empty() && more(&page);
-            results.extend(page);
+            let read = results.len() + page.len();
             let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
             let pages_left = match (header("x-next-page"), total_count(&headers)) {
                 (Some(next), _) => !next.is_empty(),
-                (None, Some(total)) => results.len() < total,
+                (None, Some(total)) => read < total,
                 (None, None) => parse_next_link(&headers).is_some(),
             };
-            if !go_on || !pages_left {
+            let go_on = more(&page, pages_left) && pages_left && !page.is_empty();
+            results.extend(page);
+            if !go_on {
                 break;
             }
             if results.len() >= max {

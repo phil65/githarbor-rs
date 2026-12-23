@@ -161,7 +161,10 @@ impl GitHubRepository {
             let url = listed.pull_request_url.or(listed.issue_url)?;
             let number = url.rsplit('/').next()?.parse().ok()?;
             let comment = listed.comment.into_model();
-            let on_pull = comment.url.as_deref().is_some_and(|u| u.contains("/pull/"));
+            let on_pull = comment.url.as_deref().is_some_and(|url| {
+                let page = url.split('#').next().unwrap_or_default();
+                page.rsplit('/').nth(1) == Some("pull")
+            });
             // The two lists count their ids apart.
             let id = format!(
                 "{}:{}",
@@ -1452,15 +1455,11 @@ impl ForgeRepository for GitHubRepository {
         // At the start the first page has all that is needed.
         let max = if start { 1 } else { MAX_ITEMS };
         match log {
-            EventLog::Comments { diff } => {
-                let on_diff = async {
-                    match diff {
-                        true => self.new_comments("/pulls/comments", since, max).await,
-                        false => Ok(LogPage::default()),
-                    }
-                };
-                let (talk, on_diff) =
-                    tokio::try_join!(self.new_comments("/issues/comments", since, max), on_diff)?;
+            EventLog::Comments => {
+                let (talk, on_diff) = tokio::try_join!(
+                    self.new_comments("/issues/comments", since, max),
+                    self.new_comments("/pulls/comments", since, max),
+                )?;
                 Ok(LogPage {
                     events: talk.events.into_iter().chain(on_diff.events).collect(),
                     newest: talk.newest.max(on_diff.newest),

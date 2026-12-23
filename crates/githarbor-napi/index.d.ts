@@ -383,10 +383,16 @@ export interface JsFileEntry {
 export interface JsForgeEvent {
   /** The same event always has the same id, also when it is delivered twice. */
   id: string
-  kind: 'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed'
+  kind: 'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed' | 'issue.commented' | 'pull_request.commented' | 'pull_request.reviewed' | 'release.published' | 'branch.pushed'
   timestamp: string
   pullRequest?: JsPullRequest
   workflowRun?: JsWorkflowRun
+  /** Of the issue or pull request. */
+  number?: number
+  comment?: JsComment
+  review?: JsReview
+  release?: JsRelease
+  push?: JsPush
 }
 
 export interface JsIssue {
@@ -501,7 +507,10 @@ export interface JsMilestone {
 }
 
 export interface JsPollEventsOptions {
-  /** Empty: all that the forge supports (`eventKinds`). */
+  /**
+   * Empty: the first four `pull_request` kinds and `workflow_run.completed`. The others have to be
+   * named. `eventKinds` is what the forge supports.
+   */
   kinds?: Array<string>
   /** Cursor of the previous page. Without one, the first page only has the cursor to start from. */
   cursor?: string
@@ -566,6 +575,16 @@ export interface JsPullRequestBrief {
   updatedAt?: string
   url?: string
   visibility?: string
+}
+
+export interface JsPush {
+  /** Not set for a push to more than three branches or tags at once on GitLab. */
+  branch?: string
+  /** Not set when the branch is new. */
+  before?: string
+  after?: string
+  forced?: boolean
+  author?: JsUser
 }
 
 export interface JsRateLimit {
@@ -644,6 +663,16 @@ export interface JsRepoSummary {
   unchanged: boolean
   /** What could not be read; the matching fields are then empty because of the error. */
   warnings: Array<string>
+}
+
+export interface JsReview {
+  id: string
+  state: 'approved' | 'changes_requested' | 'commented' | 'dismissed'
+  body: string
+  author: JsUser
+  submittedAt?: string
+  commitSha?: string
+  url?: string
 }
 
 /** Comment on a line, or on the lines `startLine` to `line`, as part of a review. */
