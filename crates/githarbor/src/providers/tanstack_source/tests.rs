@@ -8,8 +8,8 @@ use wiremock::matchers::{
 };
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use super::EMPTY_PACK;
 use super::types::{GitRef, parse_ref_advertisement, rule_matches, split_patch};
+use super::{EMPTY_PACK, EMPTY_PACK_SHA256};
 use crate::traits::ForgeRepository;
 use crate::{
     ClientOptions, CommitStatusState, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
@@ -600,9 +600,22 @@ fn empty_pack_is_what_git_writes() {
     let (header, sum) = EMPTY_PACK.split_at(12);
     assert_eq!(header, b"PACK\0\0\0\x02\0\0\0\0");
     assert_eq!(sum, Sha1::digest(header).as_slice());
+    let (header, sum) = EMPTY_PACK_SHA256.split_at(12);
+    assert_eq!(header, b"PACK\0\0\0\x02\0\0\0\0");
+    assert_eq!(sum, sha2::Sha256::digest(header).as_slice());
 }
 
 async fn mount_push(server: &MockServer, git_ref: &str, result: Value) {
+    mount_push_of(server, git_ref, result, SHA, EMPTY_PACK).await;
+}
+
+async fn mount_push_of(
+    server: &MockServer,
+    git_ref: &str,
+    result: Value,
+    sha: &str,
+    pack: &'static [u8],
+) {
     Mock::given(method("POST"))
         .and(path(format!("{REPO}/git/uploads")))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
@@ -613,15 +626,15 @@ async fn mount_push(server: &MockServer, git_ref: &str, result: Value) {
         .await;
     Mock::given(method("PUT"))
         .and(path(format!("{REPO}/git/uploads/up-1/parts/1")))
-        .and(body_bytes(EMPTY_PACK))
-        .respond_with(ok(json!({ "n": 1, "bytes": 32 })))
+        .and(body_bytes(pack))
+        .respond_with(ok(json!({ "n": 1, "bytes": pack.len() })))
         .mount(server)
         .await;
     Mock::given(method("POST"))
         .and(path(format!("{REPO}/git/uploads/up-1/finish")))
         .and(body_json(json!({
             "parts": 1,
-            "updates": [{ "ref": git_ref, "old": null, "new": SHA }]
+            "updates": [{ "ref": git_ref, "old": null, "new": sha }]
         })))
         .respond_with(ok(json!({ "refs": [result], "messages": [] })))
         .expect(1)
@@ -648,6 +661,31 @@ async fn create_branch_pushes_an_empty_pack() {
     .await;
     let branch = repo(&server).create_branch("feat/x", SHA).await.unwrap();
     assert_eq!((branch.name.as_str(), branch.sha.as_str()), ("feat/x", SHA));
+}
+
+#[tokio::test]
+async fn sha256_repositories_get_their_own_pack_and_blob_ids() {
+    let server = MockServer::start().await;
+    let sha = "ab".repeat(32);
+    let git_ref = "refs/heads/feat/x";
+    let result = json!({ "ref": git_ref, "ok": true });
+    mount_push_of(&server, git_ref, result, &sha, EMPTY_PACK_SHA256).await;
+    // The full id is taken as it is: nothing answers `GET /commits`.
+    let branch = repo(&server).create_branch("feat/x", &sha).await.unwrap();
+    assert_eq!(branch.sha, sha);
+
+    get(
+        &server,
+        &format!("{REPO}/contents/a.txt"),
+        json!({ "ref": "main", "sha": sha, "path": "a.txt", "size": 6, "content": "hello\n" }),
+    )
+    .await;
+    let file = repo(&server).get_file("a.txt", None).await.unwrap();
+    // `printf 'hello\n' | git hash-object --stdin` in a repository with SHA-256 ids.
+    assert_eq!(
+        file.sha.as_deref(),
+        Some("2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4")
+    );
 }
 
 #[tokio::test]

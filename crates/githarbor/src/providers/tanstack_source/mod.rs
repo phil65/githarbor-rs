@@ -59,6 +59,9 @@ const DETAILS_DELAY: Duration = Duration::from_millis(500);
 /// the header (`PACK`, version 2, 0 objects) and its SHA-1.
 const EMPTY_PACK: &[u8] =
     b"PACK\0\0\0\x02\0\0\0\0\x02\x9d\x08\x82\x3b\xd8\xa8\xea\xb5\x10\xad\x6a\xc7\x5c\x82\x3c\xfd\x3e\xd3\x1e";
+/// The same for a repository with SHA-256 object ids, where the checksum is a SHA-256.
+const EMPTY_PACK_SHA256: &[u8] =
+    b"PACK\0\0\0\x02\0\0\0\0\x7e\xd8\x90\xd8\xa4\x57\x60\xf3\xee\xcf\x73\x04\x5b\x1d\x10\x47\x08\x5a\xf4\x77\x6d\xc6\x83\xd7\x8e\xac\x82\x20\x3d\xf1\x99\x3f";
 
 fn not_supported(feature: &'static str) -> Error {
     Error::NotSupported {
@@ -67,20 +70,28 @@ fn not_supported(feature: &'static str) -> Error {
     }
 }
 
+/// SHA-1 (40) or SHA-256 (64) object id: a repository has one of the two formats for good.
 fn is_oid(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The id Git gives a file with these bytes.
-fn blob_id(bytes: &[u8]) -> String {
-    let mut hasher = Sha1::new();
-    hasher.update(format!("blob {}\0", bytes.len()));
-    hasher.update(bytes);
-    hex(&hasher.finalize())
+/// The id Git gives a file with these bytes in the repository of `commit`.
+fn blob_id(bytes: &[u8], commit: &str) -> String {
+    fn digest<D: Digest>(bytes: &[u8]) -> String {
+        let mut hasher = D::new();
+        hasher.update(format!("blob {}\0", bytes.len()));
+        hasher.update(bytes);
+        hex(&hasher.finalize())
+    }
+    if commit.len() == 64 {
+        digest::<Sha256>(bytes)
+    } else {
+        digest::<Sha1>(bytes)
+    }
 }
 
 /// Follows the `next` cursors of one listing and refuses to run in circles.
@@ -417,6 +428,11 @@ impl TanStackSourceRepository {
     /// Create `git_ref` at `sha`. No route makes a plain branch or tag, so this is a push: an
     /// upload in parts whose pack is empty, as the commit is in the repository already.
     async fn push_new_ref(&self, git_ref: &str, sha: &str) -> Result<()> {
+        let pack = if sha.len() == 64 {
+            EMPTY_PACK_SHA256
+        } else {
+            EMPTY_PACK
+        };
         let uploads = self.repo_path("/git/uploads");
         let upload: SrcUpload = self.http.post_json(&uploads, &json!({})).await?;
         let upload = format!("{uploads}/{}", encode_segment(&upload.id));
@@ -426,7 +442,7 @@ impl TanStackSourceRepository {
                 &format!("{upload}/parts/1"),
                 &[],
                 "application/octet-stream",
-                EMPTY_PACK.to_vec(),
+                pack.to_vec(),
             )
             .await;
         if let Err(e) = sent {
@@ -1164,7 +1180,7 @@ impl ForgeRepository for TanStackSourceRepository {
         Ok(FileContent {
             path: clean.to_string(),
             // The answer names the commit, not the blob.
-            sha: Some(blob_id(&bytes)),
+            sha: Some(blob_id(&bytes, &file.sha)),
             size: bytes.len() as u64,
             bytes,
         })
