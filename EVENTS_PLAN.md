@@ -10,13 +10,15 @@ the extension is in Beta), and code can use the same from Rust, Python and TypeS
 |---|---|
 | `Repository::poll_events` for pull requests and CI runs on GitHub, GitLab, Gitea / Forgejo, with bindings | done |
 | MCP: `events/list`, `events/poll`, `events/stream` in `githarbor mcp` | waits for `rmcp` ([rust-sdk#1489](https://github.com/modelcontextprotocol/rust-sdk/pull/1489)) |
-| More kinds: comments and reviews, releases, pushes to a branch | open |
+| More kinds: comments and reviews, releases, pushes to a branch | done, see [Lists](#lists) |
 | Other forges | open, see below |
 
 ## Decisions
 
 - **Lists, not activity feeds.** GitHub's feed is 30 s to 6 h late (its docs) and has no CI runs.
   GitLab's filters by day and does not mention pipelines. Lists have the current state too.
+  The exceptions are comments and pushes on GitLab: they have no list, and its feed has the entry at
+  once, newest first.
 - **No state in the library.** The cursor has it all, as `events/poll` wants it. Per list:
   - `newest`: the newest change seen, by the clock of the forge, never by the local one.
   - `seen`: ids of the events of the last 60 seconds before `newest`. That time is read again on
@@ -34,12 +36,50 @@ the extension is in Beta), and code can use the same from Rust, Python and TypeS
   changes of a list between two polls, or as many unfinished runs.
 - **A cursor belongs to one repository on one host**, and keeps the position of a list that a poll
   does not ask for.
+- **New kinds have to be named.** A poll without `kinds` has the pull request and CI kinds. The others
+  would more than double the requests, need more rights of a token, and report a comment twice (it
+  is a `pull_request.updated` too).
+- **Adding a kind to a running cursor starts that list now.** A cursor of an older version works.
 - **Cheap when nothing happens.** The URL stays the same on GitHub, so its answer is a `304` from the
   ETag cache, which does not count against the rate limit.
 - **Webhook delivery is out.** It needs a server on the internet with users; ours is stdio.
 
 Known gap: a run on GitHub or Gitea that ended before the last 50 runs and is started again *and* ends
 between two polls can be missed, as nothing in the list shows it.
+
+## Lists
+
+What each kind is read from, and the requests of a poll when little happens (each list goes on to
+older pages until it is back at the known position):
+
+| | GitHub | GitLab | Gitea / Forgejo |
+|---|---|---|---|
+| `pull_request.opened`, `updated`, `merged`, `closed` | `pulls`, 1 | `merge_requests`, 1 | `pulls`, 1 |
+| `workflow_run.completed` | `actions/runs`, 1 + up to 10 unfinished ones | `pipelines`, 1 | `actions/runs`, 1 + up to 10 |
+| `issue.commented` | `issues/comments`, 1 | `events?action=commented`, 1 | `issues/comments`, 1 (3 at the start) |
+| `pull_request.commented` | the same and `pulls/comments`, 2 | the same | the same |
+| `pull_request.reviewed` | `pulls`, and `pulls/N/reviews` of those that changed, 1 + up to 20 | no | the same |
+| `release.published` | `releases`, 1 | `releases`, 1 | `releases`, 1 |
+| `branch.pushed` | `activity`, 1 | `events?action=pushed`, 1 | no |
+
+- **Reviews** have no list of a repository. Submitting one changes the pull request, which was so for
+  all of the last 37 reviewed pull requests of `cli/cli`. More than 20 changed ones are read over
+  several polls, with `has_more`. On Gitea the time of a review is its last change: `submitted_at` is
+  when it was started. That time also moves when a review is dismissed, so dismissed ones are left out.
+- **No reviews on GitLab**: approvals are in the feed, requested changes and the end of a review are
+  not. It would be half of the kind.
+- **No pushes on Gitea / Forgejo**: the only log is the activity feed, and it leaves out all that users
+  do who keep their activity private, without a word. Branches have no list by change either.
+- **Releases on Gitea / Forgejo** can have the time of their tag, which is often there for long when CI
+  makes the release. So the ids of the newest 30 are compared with those of the poll before. A
+  release for a tag older than these is not seen.
+- **Releases on GitHub** are not in the order they were published. Pages are read as long as one has a
+  new release, so one that was a draft for 20 releases is not seen.
+- **GitLab**: one push to more than three branches or tags has one entry without names
+  (`push_event_activities_limit`). It is an event without a `branch`. `released_at` can be any
+  time, so a release counts from `created_at`.
+- Only new comments: an edit is a `pull_request.updated` at most. Comments on commits and snippets are
+  none of these kinds.
 
 ## MCP part
 

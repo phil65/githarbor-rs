@@ -899,24 +899,36 @@ async fn live_events() {
         let repo = open(url, opts).unwrap();
         let name = url.to_lowercase();
         let start = repo.poll_events(&PollEventsOpts::default()).await;
-        let kinds = match start {
-            Ok(start) => {
-                assert!(start.events.is_empty());
-                Vec::new()
-            }
+        let mut kinds = repo.event_kinds();
+        match start {
+            Ok(start) => assert!(start.events.is_empty()),
             // Codeberg often times out on the runs of a big repository.
             Err(e) if !runs => {
                 eprintln!("{url}: {e}");
-                vec![EventKind::PullRequestOpened, EventKind::PullRequestUpdated]
+                kinds.retain(|kind| *kind != EventKind::WorkflowRunCompleted);
             }
             Err(e) => panic!("{url}: {e}"),
+        }
+        // The lists that a poll without kinds does not have.
+        let start = PollEventsOpts {
+            kinds: kinds
+                .iter()
+                .copied()
+                .filter(|kind| *kind != EventKind::WorkflowRunCompleted)
+                .collect(),
+            ..Default::default()
         };
+        let start = repo.poll_events(&start).await.unwrap();
+        assert!(start.events.is_empty());
         let mut cursor = format!(
-            r#"{{"v":1,"repo":"{name}","pulls":{{"newest":"{0}"}},"runs":{{"newest":"{0}"}}}}"#,
-            since.to_rfc3339()
+            r#"{{"v":1,"repo":"{name}","pulls":{{"newest":"{0}"}},"runs":{{"newest":"{0}"}},"comments":{{"newest":"{0}"}},"reviews":{{"newest":"{0}"}},"pushes":{{"newest":"{0}"}},"releases":{{"newest":"{1}"}}}}"#,
+            since.to_rfc3339(),
+            // Seldom, so from further back.
+            (since - chrono::Duration::days(30)).to_rfc3339(),
         );
         let mut ids = std::collections::HashSet::new();
-        for _ in 0..20 {
+        let mut found = std::collections::BTreeMap::new();
+        for _ in 0..60 {
             let opts = PollEventsOpts {
                 kinds: kinds.clone(),
                 cursor: Some(cursor),
@@ -925,14 +937,28 @@ async fn live_events() {
             let page = repo.poll_events(&opts).await.unwrap();
             for event in &page.events {
                 assert!(ids.insert(event.id.clone()), "{url}: {} twice", event.id);
-                assert!(event.timestamp >= since - chrono::Duration::minutes(1));
+                assert!(
+                    event.kind == EventKind::ReleasePublished
+                        || event.timestamp >= since - chrono::Duration::minutes(1)
+                );
+                *found.entry(event.kind).or_insert(0) += 1;
             }
             cursor = page.cursor;
             if !page.has_more {
                 break;
             }
         }
-        eprintln!("{url}: {} events, cursor {} bytes", ids.len(), cursor.len());
+        eprintln!(
+            "{url}: {} events, cursor {} bytes: {found:?}",
+            ids.len(),
+            cursor.len()
+        );
+        for kind in kinds {
+            // Some of them do not happen every other day.
+            if !found.contains_key(&kind) {
+                eprintln!("{url}: no {kind}");
+            }
+        }
         assert!(!ids.is_empty(), "{url}");
         assert!(
             !runs || ids.iter().any(|id| id.starts_with("run:")),

@@ -250,6 +250,39 @@ pub struct Comment {
     pub url: Option<String>,
 }
 
+/// Submitted review of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct Review {
+    pub id: String,
+    /// `approved`, `changes_requested`, `commented` or `dismissed`.
+    pub state: String,
+    pub body: String,
+    pub author: User,
+    pub submitted_at: Option<DateTime<Utc>>,
+    /// The commit that was reviewed.
+    pub commit_sha: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Change of the tip of a branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct Push {
+    /// `None` for a push to more than three branches or tags at once on GitLab, which has only one
+    /// entry for it, without the names.
+    pub branch: Option<String>,
+    /// The tip before. `None` when the branch is new.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Whether the branch does not have the old tip any more. `None` when the forge does not say.
+    pub forced: Option<bool>,
+    /// Who did it.
+    pub author: Option<User>,
+}
+
 /// Repository branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

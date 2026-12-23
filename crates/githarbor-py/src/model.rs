@@ -5,8 +5,8 @@ use githarbor::{
     CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide, EventPage,
     FailedJobSummary, FileContent, FileEntry, FileKind, ForgeEvent, Issue, IssueBrief, IssueState,
     Label, LanguageStats, LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief,
-    PullRequestState, RateLimit, Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary,
-    ReviewLineComment, ReviewThread, StatusCheck, Tag, User, Workflow, WorkflowArtifact,
+    PullRequestState, Push, RateLimit, Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary,
+    Review, ReviewLineComment, ReviewThread, StatusCheck, Tag, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind,
     WorkspaceStatus,
 };
@@ -740,6 +740,54 @@ impl From<WorkflowRun> for PyWorkflowRun {
     }
 }
 
+#[pyclass(name = "Review", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyReview {
+    pub id: String,
+    pub state: String,
+    pub body: String,
+    pub author: PyUser,
+    pub submitted_at: Option<String>,
+    pub commit_sha: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Review> for PyReview {
+    fn from(r: Review) -> Self {
+        Self {
+            id: r.id,
+            state: r.state,
+            body: r.body,
+            author: r.author.into(),
+            submitted_at: dt_opt(r.submitted_at),
+            commit_sha: r.commit_sha,
+            url: r.url,
+        }
+    }
+}
+
+#[pyclass(name = "Push", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyPush {
+    pub branch: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub forced: Option<bool>,
+    pub author: Option<PyUser>,
+}
+
+impl From<Push> for PyPush {
+    fn from(p: Push) -> Self {
+        Self {
+            branch: p.branch,
+            before: p.before,
+            after: p.after,
+            forced: p.forced,
+            author: p.author.map(Into::into),
+        }
+    }
+}
+
 #[pyclass(name = "ForgeEvent", frozen, get_all)]
 #[derive(Clone)]
 pub struct PyForgeEvent {
@@ -748,6 +796,11 @@ pub struct PyForgeEvent {
     pub timestamp: String,
     pub pull_request: Option<PyPullRequest>,
     pub workflow_run: Option<PyWorkflowRun>,
+    pub number: Option<u64>,
+    pub comment: Option<PyComment>,
+    pub review: Option<PyReview>,
+    pub release: Option<PyRelease>,
+    pub push: Option<PyPush>,
 }
 
 impl From<ForgeEvent> for PyForgeEvent {
@@ -758,6 +811,11 @@ impl From<ForgeEvent> for PyForgeEvent {
             timestamp: e.timestamp.to_rfc3339(),
             pull_request: e.pull_request.map(Into::into),
             workflow_run: e.workflow_run.map(Into::into),
+            number: e.number,
+            comment: e.comment.map(Into::into),
+            review: e.review.map(Into::into),
+            release: e.release.map(Into::into),
+            push: e.push.map(Into::into),
         }
     }
 }
@@ -1586,6 +1644,8 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRelease>()?;
     m.add_class::<PyWorkflow>()?;
     m.add_class::<PyWorkflowRun>()?;
+    m.add_class::<PyReview>()?;
+    m.add_class::<PyPush>()?;
     m.add_class::<PyForgeEvent>()?;
     m.add_class::<PyEventPage>()?;
     m.add_class::<PyWorkflowJob>()?;

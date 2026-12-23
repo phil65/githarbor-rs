@@ -8,7 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventSources};
+use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
@@ -1254,6 +1254,11 @@ impl ForgeRepository for GitLabRepository {
         EventSources {
             pull_requests: true,
             workflow_runs: true,
+            comments: true,
+            // Approvals are in the feed, but not requested changes.
+            reviews: false,
+            releases: true,
+            pushes: true,
         }
     }
 
@@ -1292,6 +1297,78 @@ impl ForgeRepository for GitLabRepository {
             truncated: raw.len() >= max,
             items: raw.into_iter().map(GlPipeline::into_workflow_run).collect(),
             complete: true,
+        })
+    }
+
+    async fn event_log(
+        &self,
+        log: EventLog,
+        since: Option<DateTime<Utc>>,
+        start: bool,
+    ) -> Result<LogPage> {
+        let max = if start { 1 } else { MAX_ITEMS };
+        let action = match log {
+            EventLog::Comments { .. } => "commented",
+            EventLog::Pushes => "pushed",
+            EventLog::Releases => {
+                // `released_at` can be set to any time.
+                let query = [
+                    ("order_by", "created_at".to_string()),
+                    ("sort", "desc".to_string()),
+                    ("per_page", "20".to_string()),
+                ];
+                let (raw, truncated) = self
+                    .http
+                    .paginate_numbered_while(
+                        &self.project_path("/releases"),
+                        &query,
+                        max,
+                        |page: &[GlRelease]| page.last().is_some_and(|r| r.created_at >= since),
+                    )
+                    .await?;
+                return Ok(LogPage {
+                    newest: raw.iter().filter_map(|release| release.created_at).max(),
+                    events: raw
+                        .into_iter()
+                        .filter_map(|release| {
+                            let at = release.created_at?;
+                            let id = format!("{}:{}", release.tag_name, at.timestamp_millis());
+                            Some(ForgeEvent::release(id, at, release.into_model()))
+                        })
+                        .collect(),
+                    truncated,
+                    ..Default::default()
+                });
+            }
+        };
+        // The filter by time is only for whole days, but the newest come first.
+        let query = [
+            ("action", action.to_string()),
+            ("sort", "desc".to_string()),
+            ("per_page", "50".to_string()),
+        ];
+        let (raw, truncated) = self
+            .http
+            .paginate_numbered_while(
+                &self.project_path("/events"),
+                &query,
+                max,
+                |page: &[GlEvent]| page.last().is_some_and(|e| Some(e.created_at) >= since),
+            )
+            .await?;
+        let web = self.web_base_url().trim_end_matches('/');
+        let project_url = format!("{web}/{}/{}", self.owner(), self.name());
+        Ok(LogPage {
+            newest: raw.iter().map(|event| event.created_at).max(),
+            events: raw
+                .into_iter()
+                .filter_map(|event| match action {
+                    "commented" => event.into_comment(&project_url),
+                    _ => event.into_push(),
+                })
+                .collect(),
+            truncated,
+            ..Default::default()
         })
     }
 

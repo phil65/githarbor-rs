@@ -8,9 +8,12 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventSources};
+use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP};
 use crate::head::{confirm_if_expected, explain_refusal};
-use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
+use crate::http::{
+    AuthScheme, HttpClient, encode_file_path, encode_segment, parse_next_link, resolve_token,
+    total_count,
+};
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
@@ -19,10 +22,11 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent,
-    ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review,
+    ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    normalize_reaction_content,
 };
 use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -55,6 +59,95 @@ impl GiteaRepository {
 
     pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
         Self { http, repo_ref }
+    }
+
+    /// The newest comment of the repository, and all others of its second.
+    ///
+    /// The list starts with the oldest comment and has no other order, so the page is counted.
+    async fn newest_comments(&self) -> Result<LogPage> {
+        let path = self.repo_path("/issues/comments");
+        let query = [("limit", "1".to_string())];
+        let (first, headers): (Vec<GtComment>, HeaderMap) =
+            self.http.get_json_with_headers(&path, &query).await?;
+        if first.is_empty() {
+            return Ok(LogPage::default());
+        }
+        let total = total_count(&headers).ok_or_else(|| Error::Decode {
+            context: path.clone(),
+            message: "no X-Total-Count header".into(),
+        })?;
+        // One less for each that was deleted meanwhile.
+        for page in (1..=total).rev().take(5) {
+            let query = [("limit", "1".to_string()), ("page", page.to_string())];
+            let last: Vec<GtComment> = self.http.get_json(&path, &query).await?;
+            if let Some(comment) = last.first() {
+                return self.new_comments(Some(comment.created_at)).await;
+            }
+        }
+        Err(Error::Decode {
+            context: path,
+            message: "the newest comment was not found".into(),
+        })
+    }
+
+    /// Comments created at or after `since`, the oldest first. Not those on a diff: they come with
+    /// the review.
+    async fn new_comments(&self, since: Option<DateTime<Utc>>) -> Result<LogPage> {
+        #[derive(Deserialize)]
+        struct Listed {
+            issue_url: Option<String>,
+            pull_request_url: Option<String>,
+            #[serde(flatten)]
+            comment: GtComment,
+        }
+        let mut query = vec![("limit", "50".to_string())];
+        if let Some(since) = since {
+            // By the last edit, so older ones are in it too.
+            let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            query.push(("since", since));
+        }
+        let is_new = |listed: &Listed| Some(listed.comment.created_at) >= since;
+        let (mut found, mut more) = (0, false);
+        let (raw, _) = self
+            .http
+            .paginate_numbered_while(
+                &self.repo_path("/issues/comments"),
+                &query,
+                usize::MAX,
+                |page: &[Listed]| {
+                    found += page.iter().filter(|listed| is_new(listed)).count();
+                    // The next poll goes on from the last one, so there has to be some progress.
+                    let last = page.last().map(|listed| listed.comment.created_at);
+                    let progress = since.is_none_or(|since| last > Some(since + OVERLAP * 2));
+                    more = found >= MAX_ITEMS && progress;
+                    !more
+                },
+            )
+            .await?;
+        let event = |listed: Listed| {
+            let given = |url: Option<String>| url.filter(|url| !url.is_empty());
+            let pull = given(listed.pull_request_url);
+            let on_pull = pull.is_some();
+            let url = pull.or(given(listed.issue_url))?;
+            let number = url.rsplit('/').next()?.parse().ok()?;
+            let comment = listed.comment.into_model();
+            let id = format!("comment:{}", comment.id);
+            Some(ForgeEvent::comment(
+                id,
+                on_pull,
+                number,
+                comment.created_at,
+                comment,
+            ))
+        };
+        let new = raw.into_iter().filter(is_new);
+        let events: Vec<_> = new.filter_map(event).collect();
+        Ok(LogPage {
+            newest: events.iter().map(|event| event.timestamp).max(),
+            events,
+            more,
+            ..Default::default()
+        })
     }
 
     fn repo_path(&self, suffix: &str) -> String {
@@ -1450,6 +1543,11 @@ impl ForgeRepository for GiteaRepository {
         EventSources {
             pull_requests: true,
             workflow_runs: true,
+            comments: true,
+            reviews: true,
+            releases: true,
+            // The feed leaves out users who keep their activity private.
+            pushes: false,
         }
     }
 
@@ -1515,6 +1613,67 @@ impl ForgeRepository for GiteaRepository {
             truncated,
             complete: false,
         })
+    }
+
+    async fn event_log(
+        &self,
+        log: EventLog,
+        since: Option<DateTime<Utc>>,
+        start: bool,
+    ) -> Result<LogPage> {
+        match log {
+            EventLog::Comments { .. } if start => self.newest_comments().await,
+            EventLog::Comments { .. } => self.new_comments(since).await,
+            EventLog::Releases => {
+                // Dated by the tag, which can be there long before the release. So all of the
+                // newest ones are compared with those known.
+                let query = [("draft", "false".to_string()), ("limit", "30".to_string())];
+                let (raw, headers): (Vec<GtRelease>, HeaderMap) = self
+                    .http
+                    .get_json_with_headers(&self.repo_path("/releases"), &query)
+                    .await?;
+                let truncated = match total_count(&headers) {
+                    Some(total) => total > raw.len(),
+                    None => parse_next_link(&headers).is_some(),
+                };
+                let events: Vec<_> = raw
+                    .into_iter()
+                    .filter(|release| !release.draft)
+                    .filter_map(|release| {
+                        let at = release.published_at.or(release.created_at)?;
+                        Some(ForgeEvent::release(
+                            release.id?.to_string(),
+                            at,
+                            release.into_model(),
+                        ))
+                    })
+                    .collect();
+                Ok(LogPage {
+                    newest: events.iter().map(|event| event.timestamp).max(),
+                    events,
+                    truncated,
+                    more: false,
+                    by_id: true,
+                })
+            }
+            EventLog::Pushes => Err(Error::NotSupported {
+                feature: "push events",
+                forge: ForgeKind::Gitea,
+            }),
+        }
+    }
+
+    async fn list_pr_reviews(&self, number: u64) -> Result<Vec<Review>> {
+        let (raw, _) = self
+            .http
+            .paginate_numbered_while(
+                &self.repo_path(&format!("/pulls/{number}/reviews")),
+                &[("limit", "50".to_string())],
+                usize::MAX,
+                |_: &[GtReview]| true,
+            )
+            .await?;
+        Ok(raw.into_iter().filter_map(GtReview::into_model).collect())
     }
 
     async fn list_workflow_jobs(&self, _run_id: &str) -> Result<Vec<WorkflowJob>> {

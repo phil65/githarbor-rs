@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use crate::events::{EventKind, ForgeEvent};
 use crate::model::*;
 
 // ---------------------------------------------------------------------------
@@ -639,6 +640,72 @@ impl GhComment {
             reply_to: self.in_reply_to_id.map(|id| id.to_string()),
             url: self.html_url,
         }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct GhReview {
+    id: u64,
+    state: String,
+    body: Option<String>,
+    user: Option<GhUserLite>,
+    submitted_at: Option<DateTime<Utc>>,
+    commit_id: Option<String>,
+    html_url: Option<String>,
+}
+
+impl GhReview {
+    pub(super) fn into_model(self) -> Review {
+        Review {
+            id: self.id.to_string(),
+            state: self.state.to_lowercase(),
+            body: self.body.unwrap_or_default(),
+            author: self
+                .user
+                .map(GhUserLite::into_model)
+                .unwrap_or_else(ghost_user),
+            submitted_at: self.submitted_at,
+            commit_sha: self.commit_id,
+            url: self.html_url,
+        }
+    }
+}
+
+/// Change of a ref, from the repository activity.
+#[derive(Deserialize)]
+pub(super) struct GhActivity {
+    id: u64,
+    activity_type: String,
+    #[serde(rename = "ref")]
+    git_ref: String,
+    before: Option<String>,
+    after: Option<String>,
+    pub(super) timestamp: DateTime<Utc>,
+    actor: Option<GhUserLite>,
+}
+
+impl GhActivity {
+    pub(super) fn into_event(self) -> Option<ForgeEvent> {
+        if self.activity_type == "branch_deletion" {
+            return None;
+        }
+        let branch = self.git_ref.strip_prefix("refs/heads/")?.to_string();
+        // A new branch has zeros.
+        let sha = |sha: Option<String>| sha.filter(|sha| sha.bytes().any(|b| b != b'0'));
+        Some(ForgeEvent {
+            push: Some(Push {
+                branch: Some(branch),
+                before: sha(self.before),
+                after: sha(self.after),
+                forced: Some(self.activity_type == "force_push"),
+                author: self.actor.map(GhUserLite::into_model),
+            }),
+            ..ForgeEvent::new(
+                format!("push:{}", self.id),
+                EventKind::BranchPushed,
+                self.timestamp,
+            )
+        })
     }
 }
 

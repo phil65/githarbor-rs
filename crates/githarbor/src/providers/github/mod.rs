@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventSources};
+use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
@@ -21,10 +21,10 @@ use crate::model::{
     IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
     ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
     ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
-    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
-    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
-    WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review, ReviewEvent,
+    ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -119,6 +119,69 @@ impl GitHubRepository {
             Some(errors) => Err(graphql_error(operation, errors, &headers)),
             None => Ok(resp),
         }
+    }
+
+    /// Comments of a list of the whole repository, by creation.
+    async fn new_comments(
+        &self,
+        list: &str,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<LogPage> {
+        #[derive(Deserialize)]
+        struct Listed {
+            /// Of a pull request too, unless it is on the diff.
+            issue_url: Option<String>,
+            pull_request_url: Option<String>,
+            #[serde(flatten)]
+            comment: GhComment,
+        }
+        // Without `since`, as the same URL is answered from the cache while nothing changes.
+        let query = [
+            ("sort", "created".to_string()),
+            ("direction", "desc".to_string()),
+            ("per_page", "50".to_string()),
+        ];
+        let (raw, truncated) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path(list),
+                &query,
+                max,
+                |page: Vec<Listed>| page,
+                |page| {
+                    page.last()
+                        .is_some_and(|c| Some(c.comment.created_at) >= since)
+                },
+                |_| true,
+            )
+            .await?;
+        let event = |listed: Listed| {
+            let on_diff = listed.pull_request_url.is_some();
+            let url = listed.pull_request_url.or(listed.issue_url)?;
+            let number = url.rsplit('/').next()?.parse().ok()?;
+            let comment = listed.comment.into_model();
+            let on_pull = comment.url.as_deref().is_some_and(|u| u.contains("/pull/"));
+            // The two lists count their ids apart.
+            let id = format!(
+                "{}:{}",
+                if on_diff { "diff_comment" } else { "comment" },
+                comment.id
+            );
+            Some(ForgeEvent::comment(
+                id,
+                on_diff || on_pull,
+                number,
+                comment.created_at,
+                comment,
+            ))
+        };
+        Ok(LogPage {
+            newest: raw.iter().map(|listed| listed.comment.created_at).max(),
+            events: raw.into_iter().filter_map(event).collect(),
+            truncated,
+            ..Default::default()
+        })
     }
 
     fn repo_path(&self, suffix: &str) -> String {
@@ -1317,6 +1380,10 @@ impl ForgeRepository for GitHubRepository {
         EventSources {
             pull_requests: true,
             workflow_runs: true,
+            comments: true,
+            reviews: true,
+            releases: true,
+            pushes: true,
         }
     }
 
@@ -1374,6 +1441,92 @@ impl ForgeRepository for GitHubRepository {
             truncated,
             complete: false,
         })
+    }
+
+    async fn event_log(
+        &self,
+        log: EventLog,
+        since: Option<DateTime<Utc>>,
+        start: bool,
+    ) -> Result<LogPage> {
+        // At the start the first page has all that is needed.
+        let max = if start { 1 } else { MAX_ITEMS };
+        match log {
+            EventLog::Comments { diff } => {
+                let on_diff = async {
+                    match diff {
+                        true => self.new_comments("/pulls/comments", since, max).await,
+                        false => Ok(LogPage::default()),
+                    }
+                };
+                let (talk, on_diff) =
+                    tokio::try_join!(self.new_comments("/issues/comments", since, max), on_diff)?;
+                Ok(LogPage {
+                    events: talk.events.into_iter().chain(on_diff.events).collect(),
+                    newest: talk.newest.max(on_diff.newest),
+                    truncated: talk.truncated || on_diff.truncated,
+                    ..Default::default()
+                })
+            }
+            EventLog::Releases => {
+                // Not in the order they were published. Few per page: they can be large, and only
+                // an answer of less than 2 MB is kept for the next poll.
+                let (raw, truncated) = self
+                    .http
+                    .paginate_link_while(
+                        &self.repo_path("/releases"),
+                        &[("per_page", "20".to_string())],
+                        max,
+                        |page: Vec<GhRelease>| page,
+                        |page| page.iter().any(|release| release.published_at >= since),
+                        |release| !release.draft && release.published_at.is_some(),
+                    )
+                    .await?;
+                Ok(LogPage {
+                    newest: raw.iter().filter_map(|release| release.published_at).max(),
+                    events: raw
+                        .into_iter()
+                        .filter_map(|release| {
+                            Some(ForgeEvent::release(
+                                release.id?.to_string(),
+                                release.published_at?,
+                                release.into_model(),
+                            ))
+                        })
+                        .collect(),
+                    truncated,
+                    ..Default::default()
+                })
+            }
+            EventLog::Pushes => {
+                let (raw, truncated) = self
+                    .http
+                    .paginate_link_while(
+                        &self.repo_path("/activity"),
+                        &[("per_page", "50".to_string())],
+                        max,
+                        |page: Vec<GhActivity>| page,
+                        |page| page.last().is_some_and(|a| Some(a.timestamp) >= since),
+                        |_| true,
+                    )
+                    .await?;
+                Ok(LogPage {
+                    newest: raw.iter().map(|activity| activity.timestamp).max(),
+                    events: raw.into_iter().filter_map(GhActivity::into_event).collect(),
+                    truncated,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    async fn list_pr_reviews(&self, number: u64) -> Result<Vec<Review>> {
+        let path = self.repo_path(&format!("/pulls/{number}/reviews"));
+        let query = [("per_page", "100".to_string())];
+        let raw: Vec<GhReview> = self.http.paginate_link(&path, &query, None).await?;
+        let reviews = raw.into_iter().map(GhReview::into_model);
+        // One's own that is not submitted yet.
+        Ok(reviews.filter(|review| review.state != "pending").collect())
     }
 
     async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {

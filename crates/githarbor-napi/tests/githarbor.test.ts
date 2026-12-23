@@ -112,6 +112,49 @@ beforeAll(() => {
           { filename: "src/index.ts", status: "modified", additions: 4, deletions: 1 },
         ]);
       }
+      const listed: Record<string, object> = {
+        "/issues/comments": {
+          id: 1,
+          body: "hi",
+          user: { login: "ann" },
+          created_at: "2026-12-23T08:00:00Z",
+          html_url: "https://github.com/phil65/githarbor/issues/5#issuecomment-1",
+          issue_url: "https://api.github.com/repos/phil65/githarbor/issues/5",
+        },
+        "/pulls": {
+          number: 7,
+          title: "PR",
+          state: "open",
+          head: { ref: "topic" },
+          base: { ref: "main" },
+          created_at: "2026-12-23T07:00:00Z",
+          updated_at: "2026-12-23T08:01:00Z",
+        },
+        "/pulls/7/reviews": {
+          id: 2,
+          state: "APPROVED",
+          submitted_at: "2026-12-23T08:01:00Z",
+        },
+        "/releases": {
+          id: 9,
+          tag_name: "v9",
+          draft: false,
+          prerelease: false,
+          published_at: "2026-12-23T08:02:00Z",
+        },
+        "/activity": {
+          id: 3,
+          activity_type: "force_push",
+          ref: "refs/heads/main",
+          before: "a1",
+          after: "b2",
+          timestamp: "2026-12-23T08:03:00Z",
+        },
+      };
+      const item = listed[url.pathname.replace("/repos/phil65/githarbor", "")];
+      if (req.method === "GET" && item) {
+        return Response.json([item]);
+      }
       if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/actions/runs") {
         return Response.json({
           workflow_runs: [
@@ -565,6 +608,25 @@ describe("githarbor-napi", () => {
     expect(page.events.map((e) => e.kind)).toEqual(["workflow_run.completed"]);
     expect(page.events[0]!.workflowRun!.conclusion).toBe("failure");
     await expect(repo.pollEvents({ kinds: ["nope"] })).rejects.toThrow("unknown event kind");
+    const named = await repo.pollEvents({
+      kinds: ["issue.commented", "pull_request.reviewed", "release.published", "branch.pushed"],
+      cursor: JSON.stringify({
+        ...JSON.parse(start.cursor),
+        comments: {},
+        reviews: {},
+        releases: {},
+        pushes: {},
+      }),
+    });
+    const [commented, reviewed, released, pushed] = named.events;
+    expect([commented!.number, commented!.comment!.author.username]).toEqual([5, "ann"]);
+    expect([reviewed!.number, reviewed!.review!.state]).toEqual([7, "approved"]);
+    expect(released!.release!.tagName).toBe("v9");
+    expect([pushed!.push!.branch, pushed!.push!.before, pushed!.push!.forced]).toEqual([
+      "main",
+      "a1",
+      true,
+    ]);
 
     const jobs = await repo.listWorkflowJobs("501");
     expect(jobs.length).toBe(1);

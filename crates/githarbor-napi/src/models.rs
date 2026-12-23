@@ -963,16 +963,71 @@ impl From<WorkflowJob> for JsWorkflowJob {
 }
 
 #[napi(object)]
+pub struct JsReview {
+    pub id: String,
+    #[napi(ts_type = "'approved' | 'changes_requested' | 'commented' | 'dismissed'")]
+    pub state: String,
+    pub body: String,
+    pub author: JsUser,
+    pub submitted_at: Option<String>,
+    pub commit_sha: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<Review> for JsReview {
+    fn from(r: Review) -> Self {
+        Self {
+            id: r.id,
+            state: r.state,
+            body: r.body,
+            author: r.author.into(),
+            submitted_at: dt_opt(r.submitted_at),
+            commit_sha: r.commit_sha,
+            url: r.url,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsPush {
+    /// Not set for a push to more than three branches or tags at once on GitLab.
+    pub branch: Option<String>,
+    /// Not set when the branch is new.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub forced: Option<bool>,
+    pub author: Option<JsUser>,
+}
+
+impl From<Push> for JsPush {
+    fn from(p: Push) -> Self {
+        Self {
+            branch: p.branch,
+            before: p.before,
+            after: p.after,
+            forced: p.forced,
+            author: p.author.map(Into::into),
+        }
+    }
+}
+
+#[napi(object)]
 pub struct JsForgeEvent {
     /// The same event always has the same id, also when it is delivered twice.
     pub id: String,
     #[napi(
-        ts_type = "'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed'"
+        ts_type = "'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed' | 'issue.commented' | 'pull_request.commented' | 'pull_request.reviewed' | 'release.published' | 'branch.pushed'"
     )]
     pub kind: String,
     pub timestamp: String,
     pub pull_request: Option<JsPullRequest>,
     pub workflow_run: Option<JsWorkflowRun>,
+    /// Of the issue or pull request.
+    pub number: Option<f64>,
+    pub comment: Option<JsComment>,
+    pub review: Option<JsReview>,
+    pub release: Option<JsRelease>,
+    pub push: Option<JsPush>,
 }
 
 impl From<ForgeEvent> for JsForgeEvent {
@@ -983,6 +1038,11 @@ impl From<ForgeEvent> for JsForgeEvent {
             timestamp: e.timestamp.to_rfc3339(),
             pull_request: e.pull_request.map(Into::into),
             workflow_run: e.workflow_run.map(Into::into),
+            number: e.number.map(|n| n as f64),
+            comment: e.comment.map(Into::into),
+            review: e.review.map(Into::into),
+            release: e.release.map(Into::into),
+            push: e.push.map(Into::into),
         }
     }
 }
@@ -1011,7 +1071,8 @@ impl From<EventPage> for JsEventPage {
 #[napi(object)]
 #[derive(Default)]
 pub struct JsPollEventsOptions {
-    /// Empty: all that the forge supports (`eventKinds`).
+    /// Empty: the first four `pull_request` kinds and `workflow_run.completed`. The others have to be
+    /// named. `eventKinds` is what the forge supports.
     pub kinds: Option<Vec<String>>,
     /// Cursor of the previous page. Without one, the first page only has the cursor to start from.
     pub cursor: Option<String>,

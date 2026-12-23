@@ -280,7 +280,28 @@ EventKind = Literal[
     "pull_request.merged",
     "pull_request.closed",
     "workflow_run.completed",
+    "issue.commented",
+    "pull_request.commented",
+    "pull_request.reviewed",
+    "release.published",
+    "branch.pushed",
 ]
+
+class Review:
+    id: str
+    state: Literal["approved", "changes_requested", "commented", "dismissed"]
+    body: str
+    author: User
+    submitted_at: str | None
+    commit_sha: str | None
+    url: str | None
+
+class Push:
+    branch: str | None
+    before: str | None
+    after: str | None
+    forced: bool | None
+    author: User | None
 
 class ForgeEvent:
     id: str
@@ -288,6 +309,11 @@ class ForgeEvent:
     timestamp: str
     pull_request: PullRequest | None
     workflow_run: WorkflowRun | None
+    number: int | None
+    comment: Comment | None
+    review: Review | None
+    release: Release | None
+    push: Push | None
 
 class EventPage:
     events: list[ForgeEvent]

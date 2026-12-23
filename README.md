@@ -307,9 +307,15 @@ before 19.7 githarbor does, as it would publish your drafts too.
 | `pull_request.merged` | |
 | `pull_request.closed` | closed without a merge |
 | `workflow_run.completed` | a CI run ended, whatever the outcome |
+| `issue.commented` | a new comment on an issue |
+| `pull_request.commented` | a new comment on a pull request, on GitHub and GitLab also on its diff |
+| `pull_request.reviewed` | a review was submitted, see `review.state`; not on GitLab |
+| `release.published` | |
+| `branch.pushed` | a push, a merge or a new branch; not on Gitea / Forgejo |
 
 It works on GitHub, GitLab and Gitea / Forgejo. `event_kinds` is the list for a repository, empty on
-other forges.
+other forges. Without `kinds`, a poll has the first five. The others have to be named, as each asks the
+forge for more.
 
 ```python
 page = await repo.poll_events(["workflow_run.completed", "pull_request.merged"])
@@ -330,9 +336,16 @@ while True:
 - An event can come twice, always with the same `id`. Skip the ids you have handled. On GitLab, a
   retried pipeline that ends the same way again has the same `id` too.
 - `limit` (default 100) loses nothing: with `has_more`, the next page has the rest.
-- `truncated` means that more changed than one call reads (300 pull requests or runs), so older events
-  are missing.
+- `truncated` means that more changed than one call reads (300 items of a list), so older events are
+  missing.
 - `pull_request` and `workflow_run` are as they are now, not as they were at the time of the event.
+  The other kinds have a `comment`, `review`, `release` or `push`, and `number` is the issue or pull
+  request.
+- A comment or review also changes the pull request, so with `pull_request.updated` there are two events
+  for it. On GitHub, comments on the diff belong to a review: there is one event for each and one for
+  the review. On Gitea / Forgejo they only come as the review.
+- One push to more than three branches or tags on GitLab is one event without a `branch`: the forge
+  does not say which.
 - When nothing changed, GitHub answers from the ETag cache, which does not count against the rate limit.
 
 <!-- --8<-- [end:events] -->

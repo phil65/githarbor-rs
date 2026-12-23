@@ -1,7 +1,9 @@
-//! What happened in a repository since the last look: pull requests and CI runs, by polling.
+//! What happened in a repository since the last look, by polling: pull requests, CI runs, comments,
+//! reviews, releases and pushes.
 //!
-//! Built on the forges' lists, not on their activity feeds: GitHub's feed is up to hours late and
-//! has no CI runs, GitLab's filters by day. Nothing is stored here, all state is in the cursor.
+//! Built on the forges' lists. GitHub's activity feed is up to hours late and has no CI runs.
+//! GitLab's is only used for comments and pushes, which have no list there. Nothing is stored here,
+//! all state is in the cursor.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -11,21 +13,23 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::{PullRequest, WorkflowRun};
+use crate::model::{Comment, PullRequest, Push, Release, Review, WorkflowRun};
 use crate::repository::Repository;
 use crate::traits::ForgeRepository;
 
 /// Events up to this much older than the newest known change are looked at again, because a forge
 /// may list a change a little late and timestamps can be equal. The cursor has their ids.
-const OVERLAP: Duration = Duration::seconds(60);
+pub(crate) const OVERLAP: Duration = Duration::seconds(60);
 /// Most items read per list and poll. With more changes the page is marked as truncated.
-const MAX_ITEMS: usize = 300;
+pub(crate) const MAX_ITEMS: usize = 300;
 /// Items read for the first cursor, to know the runs that are unfinished.
 const FIRST_ITEMS: usize = 100;
 /// Most unfinished runs a cursor remembers.
 const MAX_PENDING: usize = 300;
 /// Most unfinished runs read one by one per poll, when the list does not have them any more.
 const MAX_PENDING_READS: usize = 10;
+/// Most pull requests per poll whose reviews are read. The rest waits for the next poll.
+const MAX_REVIEW_READS: usize = 20;
 const DEFAULT_LIMIT: usize = 100;
 const CURSOR_VERSION: u8 = 1;
 
@@ -47,15 +51,45 @@ pub enum EventKind {
     /// A CI run ended, whatever the outcome (`workflow_run.conclusion`).
     #[serde(rename = "workflow_run.completed")]
     WorkflowRunCompleted,
+    /// A new comment on an issue.
+    #[serde(rename = "issue.commented")]
+    IssueCommented,
+    /// A new comment on a pull request, on GitHub and GitLab also one on its diff.
+    #[serde(rename = "pull_request.commented")]
+    PullRequestCommented,
+    /// A review was submitted, whatever the verdict (`review.state`).
+    #[serde(rename = "pull_request.reviewed")]
+    PullRequestReviewed,
+    #[serde(rename = "release.published")]
+    ReleasePublished,
+    /// The tip of a branch is another commit: a push, a merge, or a new branch.
+    #[serde(rename = "branch.pushed")]
+    BranchPushed,
+}
+
+/// Where events come from. Each has its own position in the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum List {
+    Pulls,
+    Runs,
+    Comments,
+    Reviews,
+    Releases,
+    Pushes,
 }
 
 impl EventKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 10] = [
         Self::PullRequestOpened,
         Self::PullRequestUpdated,
         Self::PullRequestMerged,
         Self::PullRequestClosed,
         Self::WorkflowRunCompleted,
+        Self::IssueCommented,
+        Self::PullRequestCommented,
+        Self::PullRequestReviewed,
+        Self::ReleasePublished,
+        Self::BranchPushed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -65,11 +99,31 @@ impl EventKind {
             Self::PullRequestMerged => "pull_request.merged",
             Self::PullRequestClosed => "pull_request.closed",
             Self::WorkflowRunCompleted => "workflow_run.completed",
+            Self::IssueCommented => "issue.commented",
+            Self::PullRequestCommented => "pull_request.commented",
+            Self::PullRequestReviewed => "pull_request.reviewed",
+            Self::ReleasePublished => "release.published",
+            Self::BranchPushed => "branch.pushed",
         }
     }
 
-    fn is_run(self) -> bool {
-        self == Self::WorkflowRunCompleted
+    fn list(self) -> List {
+        match self {
+            Self::PullRequestOpened
+            | Self::PullRequestUpdated
+            | Self::PullRequestMerged
+            | Self::PullRequestClosed => List::Pulls,
+            Self::WorkflowRunCompleted => List::Runs,
+            Self::IssueCommented | Self::PullRequestCommented => List::Comments,
+            Self::PullRequestReviewed => List::Reviews,
+            Self::ReleasePublished => List::Releases,
+            Self::BranchPushed => List::Pushes,
+        }
+    }
+
+    /// Whether a poll that names no kinds has it. The others cost requests of their own.
+    fn is_default(self) -> bool {
+        matches!(self.list(), List::Pulls | List::Runs)
     }
 }
 
@@ -110,13 +164,67 @@ pub struct ForgeEvent {
     pub pull_request: Option<PullRequest>,
     /// The run as it is now, for the `workflow_run.*` kinds.
     pub workflow_run: Option<WorkflowRun>,
+    /// Number of the issue or pull request, for the `issue.*` and `pull_request.*` kinds.
+    pub number: Option<u64>,
+    /// For the `*.commented` kinds.
+    pub comment: Option<Comment>,
+    /// For `pull_request.reviewed`.
+    pub review: Option<Review>,
+    /// For `release.published`.
+    pub release: Option<Release>,
+    /// For `branch.pushed`.
+    pub push: Option<Push>,
+}
+
+impl ForgeEvent {
+    pub(crate) fn new(id: String, kind: EventKind, timestamp: DateTime<Utc>) -> Self {
+        Self {
+            id,
+            kind,
+            timestamp,
+            pull_request: None,
+            workflow_run: None,
+            number: None,
+            comment: None,
+            review: None,
+            release: None,
+            push: None,
+        }
+    }
+
+    pub(crate) fn comment(
+        id: String,
+        on_pull_request: bool,
+        number: u64,
+        at: DateTime<Utc>,
+        comment: Comment,
+    ) -> Self {
+        let kind = match on_pull_request {
+            true => EventKind::PullRequestCommented,
+            false => EventKind::IssueCommented,
+        };
+        Self {
+            number: Some(number),
+            comment: Some(comment),
+            ..Self::new(id, kind, at)
+        }
+    }
+
+    pub(crate) fn release(id: String, at: DateTime<Utc>, release: Release) -> Self {
+        Self {
+            release: Some(release),
+            ..Self::new(format!("release:{id}"), EventKind::ReleasePublished, at)
+        }
+    }
 }
 
 /// Options for [`Repository::poll_events`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PollEventsOpts {
-    /// Empty: all that the forge supports, see [`Repository::event_kinds`].
+    /// Empty: the `pull_request.opened`, `updated`, `merged` and `closed` and `workflow_run.*` kinds.
+    /// The others have to be named, as each asks the forge for more. See
+    /// [`Repository::event_kinds`] for what the forge supports.
     #[serde(default)]
     pub kinds: Vec<EventKind>,
     /// Cursor of the previous page. `None` starts now: the first page has no events.
@@ -138,7 +246,7 @@ pub struct EventPage {
     pub cursor: String,
     /// There are more events: poll again at once.
     pub has_more: bool,
-    /// More changed than one poll reads (300 pull requests or runs), so older events can be missing.
+    /// More changed than one poll reads (300 items of a list), so older events can be missing.
     pub truncated: bool,
     /// How long to wait before the next poll, unless `has_more`.
     pub next_poll_secs: u64,
@@ -158,9 +266,40 @@ pub struct Changes<T> {
 pub struct EventSources {
     pub pull_requests: bool,
     pub workflow_runs: bool,
+    pub comments: bool,
+    /// Reviews of a pull request. A new one has to count as a change of the pull request.
+    pub reviews: bool,
+    pub releases: bool,
+    pub pushes: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// A list of things that only happen once, for [`ForgeRepository::event_log`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLog {
+    /// `diff`: also those on the diff of a pull request, where that is another list.
+    Comments {
+        diff: bool,
+    },
+    Releases,
+    Pushes,
+}
+
+/// Result of [`ForgeRepository::event_log`].
+#[derive(Debug, Default)]
+pub struct LogPage {
+    pub events: Vec<ForgeEvent>,
+    /// Time of the newest entry read, also of those that are no event.
+    pub newest: Option<DateTime<Utc>>,
+    /// Older entries were not read.
+    pub truncated: bool,
+    /// Newer entries were not read.
+    pub more: bool,
+    /// The times can be from before the entry was there, so it only counts whether the id is known.
+    /// The page then has the newest entries, whatever `since` was.
+    pub by_id: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Cursor {
     v: u8,
     repo: String,
@@ -168,6 +307,27 @@ struct Cursor {
     pulls: Option<State>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runs: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    comments: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviews: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    releases: Option<State>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pushes: Option<State>,
+}
+
+impl Cursor {
+    fn state(&mut self, list: List) -> &mut Option<State> {
+        match list {
+            List::Pulls => &mut self.pulls,
+            List::Runs => &mut self.runs,
+            List::Comments => &mut self.comments,
+            List::Reviews => &mut self.reviews,
+            List::Releases => &mut self.releases,
+            List::Pushes => &mut self.pushes,
+        }
+    }
 }
 
 /// Position in one list.
@@ -219,11 +379,9 @@ fn pull_request_events(pr: &PullRequest, state: &State) -> Vec<Candidate> {
     ];
     let candidate = |id: String, kind, at, implied| Candidate {
         event: ForgeEvent {
-            id,
-            kind,
-            timestamp: at,
             pull_request: Some(pr.clone()),
-            workflow_run: None,
+            number: Some(number),
+            ..ForgeEvent::new(id, kind, at)
         },
         implied,
     };
@@ -278,11 +436,8 @@ fn run_event(run: &WorkflowRun, state: &State) -> Option<Candidate> {
     }
     Some(Candidate {
         event: ForgeEvent {
-            id,
-            kind: EventKind::WorkflowRunCompleted,
-            timestamp: at,
-            pull_request: None,
             workflow_run: Some(run.clone()),
+            ..ForgeEvent::new(id, EventKind::WorkflowRunCompleted, at)
         },
         implied: None,
     })
@@ -297,6 +452,21 @@ struct Source {
     known_unfinished: HashSet<String>,
     candidates: Vec<Candidate>,
     truncated: bool,
+    /// Not read to the end: the next poll goes on at `newest`.
+    more: bool,
+    /// All ids of a list where only they count, not the times.
+    listed: Option<HashSet<String>>,
+    /// Pull requests whose reviews were read.
+    reads: Vec<ReviewRead>,
+}
+
+/// The reviews of a pull request were read.
+struct ReviewRead {
+    /// Id of the state the pull request was in.
+    id: String,
+    at: DateTime<Utc>,
+    /// Ids of the new reviews.
+    reviews: Vec<String>,
 }
 
 impl Source {
@@ -324,11 +494,18 @@ impl Source {
             state.seen.insert(event.id, event.timestamp);
             state.seen.extend(implied);
         }
+        for read in self.reads {
+            if read.reviews.iter().all(|id| state.seen.contains_key(id)) {
+                state.seen.insert(read.id, read.at);
+            }
+        }
         if !left {
             state.newest = self.newest.max(state.newest);
-            if let Some(since) = state.since() {
-                state.seen.retain(|_, at| *at >= since);
-            }
+        }
+        if let Some(listed) = self.listed {
+            state.seen.retain(|id, _| listed.contains(id));
+        } else if !left && let Some(since) = state.since() {
+            state.seen.retain(|_, at| *at >= since);
         }
         state.pending.truncate(MAX_PENDING);
         state
@@ -357,10 +534,143 @@ async fn read_pull_requests(repo: &dyn ForgeRepository, before: Option<State>) -
             .flat_map(|pr| pull_request_events(pr, &before))
             .collect(),
         truncated: changes.truncated && !start,
-        pending: Vec::new(),
-        known_unfinished: HashSet::new(),
         before,
+        ..Default::default()
     })
+}
+
+async fn read_log(
+    repo: &dyn ForgeRepository,
+    log: EventLog,
+    before: Option<State>,
+) -> Result<Source> {
+    let start = before.is_none();
+    let before = before.unwrap_or_default();
+    let mut page = repo.event_log(log, before.since(), start).await?;
+    dedup(&mut page.events, |event| event.id.clone());
+    let known = |event: &ForgeEvent| before.seen.contains_key(&event.id);
+    let mut truncated = page.truncated && !start;
+    let mut listed = None;
+    // An entry was deleted, and an old one moved up into the page.
+    let mut moved_up_to = None;
+    if page.by_id {
+        listed = Some(page.events.iter().map(|event| event.id.clone()).collect());
+        if page.truncated {
+            moved_up_to = before.seen.values().min().copied();
+        }
+        truncated &= !page.events.iter().any(known);
+    }
+    page.events.retain(|event| match page.by_id {
+        true => !known(event) && moved_up_to.is_none_or(|at| event.timestamp > at),
+        false => before.is_new(&event.id, event.timestamp),
+    });
+    Ok(Source {
+        newest: page.newest,
+        candidates: page
+            .events
+            .into_iter()
+            .map(|event| Candidate {
+                event,
+                implied: None,
+            })
+            .collect(),
+        truncated,
+        more: page.more && !start,
+        listed,
+        before,
+        ..Default::default()
+    })
+}
+
+/// Reviews have no list of their own. Submitting one changes the pull request, so those of the
+/// changed pull requests are read.
+async fn read_reviews(repo: &dyn ForgeRepository, before: Option<State>) -> Result<Source> {
+    let start = before.is_none();
+    let before = before.unwrap_or_default();
+    let mut changes = repo
+        .changed_pull_requests(before.since(), if start { 1 } else { MAX_ITEMS })
+        .await?;
+    dedup(&mut changes.items, |pr| pr.number.to_string());
+    let mut newest = changes.items.iter().filter_map(|pr| pr.updated_at).max();
+    // At the start only those of the very second it starts at: they are of the past.
+    let since = if start { newest } else { before.since() };
+    let mut due: Vec<(bool, DateTime<Utc>, u64)> = changes
+        .items
+        .iter()
+        .filter_map(|pr| Some((pr.updated_at?, pr.number)))
+        .filter(|(at, _)| since.is_none_or(|since| *at >= since))
+        .map(|(at, number)| (before.seen.contains_key(&read_id(number, at)), at, number))
+        .collect();
+    // Unread ones first, the oldest of them first. Those read in this state before are read again,
+    // as there can be another review in the same second.
+    due.sort_unstable();
+    let later = due.split_off(due.len().min(MAX_REVIEW_READS));
+    let unread = later.iter().find(|(read, ..)| !read);
+    if let Some((_, at, _)) = unread {
+        newest = Some(*at);
+    }
+    let mut source = Source {
+        newest,
+        truncated: changes.truncated && !start,
+        more: unread.is_some() && !start,
+        ..Default::default()
+    };
+    for (_, updated, number) in due {
+        let reviews = match repo.list_pr_reviews(number).await {
+            Ok(reviews) => reviews,
+            Err(Error::NotFound(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for review in reviews {
+            let Some(at) = review.submitted_at else {
+                continue;
+            };
+            let id = format!("review:{}", review.id);
+            if !before.is_new(&id, at) {
+                continue;
+            }
+            found.push(id.clone());
+            source.candidates.push(Candidate {
+                event: ForgeEvent {
+                    number: Some(number),
+                    review: Some(review),
+                    ..ForgeEvent::new(id, EventKind::PullRequestReviewed, at)
+                },
+                implied: None,
+            });
+        }
+        source.reads.push(ReviewRead {
+            id: read_id(number, updated),
+            at: updated,
+            reviews: found,
+        });
+    }
+    source.before = before;
+    Ok(source)
+}
+
+fn read_id(number: u64, updated: DateTime<Utc>) -> String {
+    format!("pr:{number}:{}", updated.timestamp_millis())
+}
+
+async fn read_list(
+    repo: &dyn ForgeRepository,
+    list: List,
+    wanted: &HashSet<EventKind>,
+    before: Option<State>,
+) -> Result<Source> {
+    let log = match list {
+        List::Pulls => return read_pull_requests(repo, before).await,
+        List::Runs => return read_runs(repo, before).await,
+        List::Reviews => return read_reviews(repo, before).await,
+        List::Comments => EventLog::Comments {
+            diff: wanted.contains(&EventKind::PullRequestCommented),
+        },
+        List::Releases => EventLog::Releases,
+        List::Pushes => EventLog::Pushes,
+    };
+    read_log(repo, log, before).await
 }
 
 async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<Source> {
@@ -410,6 +720,7 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
         pending,
         known_unfinished: before.pending.iter().cloned().collect(),
         before,
+        ..Default::default()
     })
 }
 
@@ -419,12 +730,13 @@ impl Repository {
         let sources = self.provider().event_sources();
         EventKind::ALL
             .into_iter()
-            .filter(|kind| {
-                if kind.is_run() {
-                    sources.workflow_runs
-                } else {
-                    sources.pull_requests
-                }
+            .filter(|kind| match kind.list() {
+                List::Pulls => sources.pull_requests,
+                List::Runs => sources.workflow_runs,
+                List::Comments => sources.comments,
+                List::Reviews => sources.reviews,
+                List::Releases => sources.releases,
+                List::Pushes => sources.pushes,
             })
             .collect()
     }
@@ -437,7 +749,8 @@ impl Repository {
         let repo = self.provider();
         let supported = self.event_kinds();
         let wanted: HashSet<EventKind> = if opts.kinds.is_empty() {
-            supported.iter().copied().collect()
+            let default = supported.iter().copied();
+            default.filter(|kind| kind.is_default()).collect()
         } else {
             opts.kinds.iter().copied().collect()
         };
@@ -453,8 +766,8 @@ impl Repository {
         }
         let host = repo.web_base_url().trim_end_matches('/');
         let name = format!("{host}/{}/{}", repo.owner(), repo.name()).to_lowercase();
-        let (pulls_before, runs_before) = match opts.cursor.as_deref() {
-            None => (None, None),
+        let mut cursor = match opts.cursor.as_deref() {
+            None => Cursor::default(),
             Some(raw) => {
                 let cursor: Cursor = serde_json::from_str(raw)
                     .map_err(|e| Error::Validation(format!("invalid event cursor: {e}")))?;
@@ -464,64 +777,65 @@ impl Repository {
                         cursor.repo, cursor.v
                     )));
                 }
-                (cursor.pulls, cursor.runs)
+                cursor
             }
         };
+        cursor.v = CURSOR_VERSION;
+        cursor.repo = name;
 
-        let started = (pulls_before.is_some(), runs_before.is_some());
-        let want_runs = wanted.iter().any(|kind| kind.is_run());
-        let want_pulls = wanted.iter().any(|kind| !kind.is_run());
-        let (pulls, runs) = tokio::try_join!(
-            async {
-                match want_pulls {
-                    true => read_pull_requests(repo, pulls_before.clone())
-                        .await
-                        .map(Some),
-                    false => Ok(None),
+        let mut read = |list: List| {
+            let before = cursor.state(list).clone();
+            let wanted = &wanted;
+            async move {
+                if !wanted.iter().any(|kind| kind.list() == list) {
+                    return Ok(None);
                 }
-            },
-            async {
-                match want_runs {
-                    true => read_runs(repo, runs_before.clone()).await.map(Some),
-                    false => Ok(None),
-                }
-            },
+                let started = before.is_some();
+                let source = read_list(repo, list, wanted, before).await?;
+                Ok::<_, Error>(Some((list, started, source)))
+            }
+        };
+        let (pulls, runs, comments, reviews, releases, pushes) = tokio::try_join!(
+            read(List::Pulls),
+            read(List::Runs),
+            read(List::Comments),
+            read(List::Reviews),
+            read(List::Releases),
+            read(List::Pushes),
         )?;
-
-        let truncated = [&pulls, &runs].into_iter().flatten().any(|s| s.truncated);
-        let mut events: Vec<ForgeEvent> = [(&pulls, started.0), (&runs, started.1)]
+        // Lists that were not asked for are not here: their position stays good.
+        let sources: Vec<(List, bool, Source)> = [pulls, runs, comments, reviews, releases, pushes]
             .into_iter()
-            .filter(|(_, started)| *started)
-            .filter_map(|(source, _)| source.as_ref())
-            .flat_map(|source| &source.candidates)
+            .flatten()
+            .collect();
+
+        let truncated = sources.iter().any(|(.., source)| source.truncated);
+        let mut events: Vec<ForgeEvent> = sources
+            .iter()
+            .filter(|(_, started, _)| *started)
+            .flat_map(|(.., source)| &source.candidates)
             .map(|candidate| candidate.event.clone())
             .filter(|event| wanted.contains(&event.kind))
             .collect();
         events.sort_by(|a, b| (a.timestamp, &a.id).cmp(&(b.timestamp, &b.id)));
-        let has_more = events.len() > limit;
+        let has_more = events.len() > limit || sources.iter().any(|(.., source)| source.more);
         events.truncate(limit);
         let returned: HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
 
-        let next = |source: Option<Source>, started: bool, before: Option<State>| match source {
-            // Not asked for this time: its position stays good.
-            None => before,
-            Some(source) if started => Some(source.after(&wanted, &returned)),
-            // Read for the first time, it has only things of the past: all of it is handled.
-            Some(source) => {
+        for (list, started, source) in sources {
+            *cursor.state(list) = Some(if started {
+                source.after(&wanted, &returned)
+            } else {
+                // Read for the first time, it has only things of the past: all of it is handled.
                 let state = source.after(&HashSet::new(), &returned);
-                Some(State {
+                State {
                     start: state.newest,
                     ..state
-                })
-            }
-        };
-        let cursor = Cursor {
-            v: CURSOR_VERSION,
-            repo: name,
-            pulls: next(pulls, started.0, pulls_before),
-            runs: next(runs, started.1, runs_before),
-        };
-        let running = want_runs && cursor.runs.as_ref().is_some_and(|s| !s.pending.is_empty());
+                }
+            });
+        }
+        let running = wanted.iter().any(|kind| kind.list() == List::Runs)
+            && cursor.runs.as_ref().is_some_and(|s| !s.pending.is_empty());
         Ok(EventPage {
             events,
             cursor: serde_json::to_string(&cursor).map_err(|e| Error::Decode {

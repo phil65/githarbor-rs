@@ -615,3 +615,530 @@ async fn forges_without_events_say_so() {
         })
     ));
 }
+
+const COMMENTS: [EventKind; 2] = [EventKind::IssueCommented, EventKind::PullRequestCommented];
+const GH_COMMENTS: &str = "/repos/o/r/issues/comments";
+const GH_DIFF_COMMENTS: &str = "/repos/o/r/pulls/comments";
+const GL_EVENTS: &str = "/projects/o%2Fr/events";
+
+fn at(time: &str) -> String {
+    format!("2026-12-23T{time}Z")
+}
+
+fn gh_comment(id: u64, page: &str, number: u64, time: &str) -> Value {
+    json!({
+        "id": id, "body": "hi", "user": {"login": "ann"}, "created_at": at(time), "updated_at": at(time),
+        "html_url": format!("https://git.example.com/o/r/{page}/{number}#issuecomment-{id}"),
+        "issue_url": format!("https://api.example.com/repos/o/r/issues/{number}"),
+    })
+}
+
+fn gh_diff_comment(id: u64, number: u64, time: &str) -> Value {
+    json!({
+        "id": id, "body": "typo", "created_at": at(time), "in_reply_to_id": 1,
+        "html_url": format!("https://git.example.com/o/r/pull/{number}#discussion_r{id}"),
+        "pull_request_url": format!("https://api.example.com/repos/o/r/pulls/{number}"),
+    })
+}
+
+#[tokio::test]
+async fn github_comments_come_from_two_lists() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let old = gh_comment(1, "issues", 5, "09:00:00");
+    serve(&server, GH_COMMENTS, json!([old])).await;
+    add(&server, GH_DIFF_COMMENTS, json!([])).await;
+    let start = repo.poll_events(&opts(&COMMENTS, None)).await.unwrap();
+    assert!(start.events.is_empty());
+
+    // Both lists count their ids on their own.
+    let talk = json!([
+        gh_comment(3, "pull", 7, "09:01:00"),
+        gh_comment(2, "issues", 5, "09:00:00"),
+        old
+    ]);
+    serve(&server, GH_COMMENTS, talk).await;
+    let diff = json!([gh_diff_comment(3, 7, "09:00:30")]);
+    add(&server, GH_DIFF_COMMENTS, diff).await;
+    let page = repo
+        .poll_events(&opts(&COMMENTS, Some(&start)))
+        .await
+        .unwrap();
+    assert_eq!(ids(&page), ["comment:2", "diff_comment:3", "comment:3"]);
+    assert_eq!(
+        kinds(&page),
+        [
+            EventKind::IssueCommented,
+            EventKind::PullRequestCommented,
+            EventKind::PullRequestCommented
+        ]
+    );
+    let numbers: Vec<_> = page.events.iter().map(|e| e.number.unwrap()).collect();
+    assert_eq!(numbers, [5, 7, 7]);
+    let comment = page.events[1].comment.as_ref().unwrap();
+    assert_eq!(comment.reply_to.as_deref(), Some("1"));
+    let again = repo
+        .poll_events(&opts(&COMMENTS, Some(&page)))
+        .await
+        .unwrap();
+    assert!(again.events.is_empty(), "{again:?}");
+
+    // Only issues: the list of the diffs is not needed.
+    serve(&server, GH_COMMENTS, json!([old])).await;
+    let only = [EventKind::IssueCommented];
+    repo.poll_events(&opts(&only, None)).await.unwrap();
+}
+
+#[tokio::test]
+async fn github_reviews_are_read_from_the_changed_pull_requests() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let only = [EventKind::PullRequestReviewed];
+    let review = |id: u64, state: &str, time: Option<&str>| {
+        json!({"id": id, "state": state, "body": "", "user": {"login": "ann"},
+               "commit_id": "abc", "submitted_at": time.map(at)})
+    };
+    let reviews_of = |number: u64| format!("{GH_PULLS}/{number}/reviews");
+    // Reviewed in the second it starts: that is of the past.
+    let old = gh_pr(1, "08:00:00", "09:00:00");
+    serve(&server, GH_PULLS, json!([old])).await;
+    let first = review(1, "COMMENTED", Some("09:00:00"));
+    add(&server, &reviews_of(1), json!([first])).await;
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+
+    // Another one in the same second, and the draft of the caller.
+    serve(&server, GH_PULLS, json!([old])).await;
+    let all = json!([
+        first,
+        review(2, "APPROVED", Some("09:00:00")),
+        review(3, "PENDING", None)
+    ]);
+    add(&server, &reviews_of(1), all).await;
+    let page = repo.poll_events(&opts(&only, Some(&start))).await.unwrap();
+    assert_eq!(ids(&page), ["review:2"]);
+    let found = page.events[0].review.as_ref().unwrap();
+    assert_eq!(
+        (found.state.as_str(), page.events[0].number),
+        ("approved", Some(1))
+    );
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty() && !page.has_more);
+
+    // More than one poll reads, two reviews each, many in the same second.
+    let count = MAX_REVIEW_READS as u64 * 2 + 5;
+    server.reset().await;
+    let mut prs = Vec::new();
+    for i in 0..count {
+        let number = 100 + i;
+        let time = if i < 30 { "10:00:00" } else { "10:30:00" };
+        prs.insert(0, gh_pr(number, "08:00:00", time));
+        let both = json!([
+            review(number * 10, "COMMENTED", Some(time)),
+            review(number * 10 + 1, "CHANGES_REQUESTED", Some(time))
+        ]);
+        add(&server, &reviews_of(number), both).await;
+    }
+    add(&server, GH_PULLS, json!(prs)).await;
+    let (mut seen, mut last, mut polls) = (HashSet::new(), page, 0);
+    loop {
+        let mut o = opts(&only, Some(&last));
+        o.limit = Some(33);
+        last = repo.poll_events(&o).await.unwrap();
+        for event in &last.events {
+            assert!(seen.insert(event.id.clone()), "{} twice", event.id);
+        }
+        polls += 1;
+        assert!(polls < 20);
+        if !last.has_more {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), count as usize * 2);
+    assert!(!last.truncated);
+}
+
+#[tokio::test]
+async fn github_releases_and_pushes() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let release = |id: u64, draft: bool, published: Option<&str>| {
+        json!({"id": id, "tag_name": format!("v{id}"), "draft": draft, "prerelease": false,
+               "created_at": at("01:00:00"), "published_at": published.map(at)})
+    };
+    let push = |id: u64, kind: &str, git_ref: &str, before: &str, time: &str| {
+        json!({"id": id, "activity_type": kind, "ref": git_ref, "before": before, "after": "b1",
+               "timestamp": at(time), "actor": {"login": "ann"}})
+    };
+    let (releases, activity) = ("/repos/o/r/releases", "/repos/o/r/activity");
+    let only = [EventKind::ReleasePublished, EventKind::BranchPushed];
+    let old_push = push(1, "push", "refs/heads/main", "a0", "09:00:00");
+    serve(
+        &server,
+        releases,
+        json!([release(1, false, Some("09:00:00"))]),
+    )
+    .await;
+    add(&server, activity, json!([old_push])).await;
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+
+    // A release is not where its time would put it.
+    let list = json!([
+        release(4, true, None),
+        release(1, false, Some("09:00:00")),
+        release(3, false, Some("09:10:00"))
+    ]);
+    serve(&server, releases, list).await;
+    let zeros = "0".repeat(40);
+    let log = json!([
+        push(6, "push", "refs/tags/v3", "a0", "09:09:00"),
+        push(5, "branch_deletion", "refs/heads/old", "a0", "09:08:00"),
+        push(4, "force_push", "refs/heads/topic", "a1", "09:07:00"),
+        push(3, "branch_creation", "refs/heads/topic", &zeros, "09:06:00"),
+        push(2, "pr_merge", "refs/heads/main", "a0", "09:05:00"),
+        old_push
+    ]);
+    add(&server, activity, log).await;
+    let page = repo.poll_events(&opts(&only, Some(&start))).await.unwrap();
+    assert_eq!(ids(&page), ["push:2", "push:3", "push:4", "release:3"]);
+    let pushes: Vec<_> = page.events.iter().filter_map(|e| e.push.clone()).collect();
+    let seen: Vec<_> = pushes
+        .iter()
+        .map(|p| (p.branch.as_deref().unwrap(), p.before.as_deref(), p.forced))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("main", Some("a0"), Some(false)),
+            ("topic", None, Some(false)),
+            ("topic", Some("a1"), Some(true))
+        ]
+    );
+    assert_eq!(page.events[3].release.as_ref().unwrap().tag_name, "v3");
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty(), "{page:?}");
+}
+
+#[tokio::test]
+async fn gitlab_comments_and_pushes_are_in_its_feed() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitLab).await;
+    assert!(!repo.event_kinds().contains(&EventKind::PullRequestReviewed));
+    let releases = "/projects/o%2Fr/releases";
+    let note = |id: u64, kind: &str, time: &str| {
+        json!({"id": id + 1000, "created_at": at(time), "note": {
+            "id": id, "body": "hi", "author": {"username": "ann"}, "created_at": at(time),
+            "noteable_type": kind, "noteable_iid": (kind != "Commit").then_some(4), "system": false}})
+    };
+    let push = |id: u64, data: Value, time: &str| json!({"id": id, "created_at": at(time), "author": {"username": "ann"}, "push_data": data});
+    let branch = |action: &str| {
+        json!({"action": action, "ref_type": "branch", "ref": "main",
+               "commit_from": "a", "commit_to": "b"})
+    };
+    let release = |tag: &str, time: &str| json!({"tag_name": tag, "created_at": at(time), "released_at": "2020-01-01T00:00:00Z"});
+    let feed = async |action: &str, pages: Vec<Value>| {
+        let count = pages.len();
+        for (i, body) in pages.into_iter().enumerate() {
+            let next = if i + 1 < count {
+                (i + 2).to_string()
+            } else {
+                String::new()
+            };
+            Mock::given(method("GET"))
+                .and(path(GL_EVENTS))
+                .and(query_param("action", action))
+                .and(query_param("page", (i + 1).to_string()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-next-page", next.as_str())
+                        .set_body_json(body),
+                )
+                .mount(&server)
+                .await;
+        }
+    };
+    let only = [
+        EventKind::IssueCommented,
+        EventKind::PullRequestCommented,
+        EventKind::ReleasePublished,
+        EventKind::BranchPushed,
+    ];
+    feed("commented", vec![json!([note(1, "Issue", "09:00:00")])]).await;
+    feed("pushed", vec![json!([])]).await;
+    add(&server, releases, json!([release("v1", "09:00:00")])).await;
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+    assert!(start.events.is_empty());
+
+    server.reset().await;
+    // An entry came while the pages were read, so one of them is on both.
+    let first = json!([
+        note(4, "Commit", "09:04:00"),
+        note(3, "MergeRequest", "09:03:00")
+    ]);
+    let second = json!([
+        note(3, "MergeRequest", "09:03:00"),
+        note(2, "Issue", "09:02:00")
+    ]);
+    let third = json!([note(1, "Issue", "09:00:00"), note(0, "Issue", "08:00:00")]);
+    feed("commented", vec![first, second, third, json!([])]).await;
+    let bulk = json!({"action": "pushed", "ref_type": "branch", "ref": null, "ref_count": 9});
+    let tag = json!({"action": "created", "ref_type": "tag", "ref": "v2"});
+    let pushes = json!([
+        push(14, bulk, "09:14:00"),
+        push(13, tag, "09:13:00"),
+        push(12, branch("removed"), "09:12:00"),
+        push(11, branch("pushed"), "09:11:00"),
+    ]);
+    feed("pushed", vec![pushes]).await;
+    let list = json!([release("v2", "09:20:00"), release("v1", "09:00:00")]);
+    add(&server, releases, list).await;
+    let page = repo.poll_events(&opts(&only, Some(&start))).await.unwrap();
+    let release_id = format!(
+        "release:v2:{}",
+        at("09:20:00")
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .timestamp_millis()
+    );
+    assert_eq!(
+        ids(&page),
+        [
+            "comment:2",
+            "comment:3",
+            "push:11",
+            "push:14",
+            release_id.as_str()
+        ]
+    );
+    assert_eq!(
+        page.events[1].comment.as_ref().unwrap().url.as_deref(),
+        Some("https://git.example.com/o/r/-/merge_requests/4#note_3")
+    );
+    let push = |i: usize| page.events[i].push.as_ref().unwrap();
+    assert_eq!(push(2).branch.as_deref(), Some("main"));
+    assert_eq!((push(3).branch.as_ref(), push(3).forced), (None, None));
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty(), "{page:?}");
+}
+
+fn gt_comment(id: u64, pull: bool, created: &str) -> Value {
+    let (issue, pr) = match pull {
+        false => ("https://git.example.com/o/r/issues/5", ""),
+        true => ("", "https://git.example.com/o/r/pulls/7"),
+    };
+    json!({"id": id, "body": "hi", "created_at": at(created), "updated_at": at("23:00:00"),
+           "issue_url": issue, "pull_request_url": pr})
+}
+
+#[tokio::test]
+async fn gitea_comments_start_at_the_end_of_the_list() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::Gitea).await;
+    let list = GH_COMMENTS;
+    let answer = |body: Value, total: usize| {
+        ResponseTemplate::new(200)
+            .insert_header("x-total-count", total.to_string().as_str())
+            .set_body_json(body)
+    };
+    let get = || Mock::given(method("GET")).and(path(list));
+    get()
+        .and(query_param("limit", "1"))
+        .and(query_param_is_missing("page"))
+        .respond_with(answer(json!([gt_comment(1, false, "01:00:00")]), 4))
+        .mount(&server)
+        .await;
+    // The last one was deleted after they were counted.
+    for (page, body) in [
+        ("4", json!([])),
+        ("3", json!([gt_comment(3, false, "09:00:00")])),
+    ] {
+        get()
+            .and(query_param("limit", "1"))
+            .and(query_param("page", page))
+            .respond_with(answer(body, 3))
+            .mount(&server)
+            .await;
+    }
+    let same_second = [
+        gt_comment(2, false, "09:00:00"),
+        gt_comment(3, false, "09:00:00"),
+    ];
+    get()
+        .and(query_param("since", at("09:00:00")))
+        .respond_with(answer(json!(same_second), 2))
+        .mount(&server)
+        .await;
+    let start = repo.poll_events(&opts(&COMMENTS, None)).await.unwrap();
+    assert!(start.events.is_empty());
+
+    // An old one was edited. No more than a page and a bit: 320 new ones over some minutes.
+    let mut all = vec![gt_comment(1, false, "01:00:00")];
+    all.extend(same_second);
+    for i in 0..320u64 {
+        let time = format!("09:{:02}:{:02}", 1 + i / 60, i % 60);
+        all.push(gt_comment(100 + i, i % 2 == 0, &time));
+    }
+    let (mut last, mut seen, mut polls) = (start, Vec::new(), 0);
+    loop {
+        server.reset().await;
+        // What the server would find for the cursor. It filters by the last edit, so nothing is out.
+        for (i, page) in all.chunks(50).enumerate() {
+            get()
+                .and(query_param("page", (i + 1).to_string()))
+                .respond_with(answer(json!(page), all.len()))
+                .mount(&server)
+                .await;
+        }
+        let mut o = opts(&COMMENTS, Some(&last));
+        o.limit = Some(150);
+        last = repo.poll_events(&o).await.unwrap();
+        seen.extend(last.events.iter().map(|e| e.id.clone()));
+        polls += 1;
+        assert!(polls < 9 && !last.truncated);
+        if !last.has_more {
+            break;
+        }
+    }
+    let expected: Vec<_> = (100..420).map(|id| format!("comment:{id}")).collect();
+    assert_eq!(seen, expected);
+    assert_eq!(last.next_poll_secs, 60);
+
+    // A repository without any: all that come later are new.
+    let page_of = |body: Value, total| get().respond_with(answer(body, total)).mount(&server);
+    server.reset().await;
+    page_of(json!([]), 0).await;
+    let start = repo.poll_events(&opts(&COMMENTS, None)).await.unwrap();
+    server.reset().await;
+    page_of(json!([gt_comment(1, true, "01:00:00")]), 1).await;
+    let page = repo
+        .poll_events(&opts(&COMMENTS, Some(&start)))
+        .await
+        .unwrap();
+    assert_eq!(kinds(&page), [EventKind::PullRequestCommented]);
+    assert_eq!(page.events[0].number, Some(7));
+}
+
+#[tokio::test]
+async fn gitea_releases_are_known_by_id_and_reviews_by_their_last_change() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::Gitea).await;
+    assert!(!repo.event_kinds().contains(&EventKind::BranchPushed));
+    let got = repo
+        .poll_events(&opts(&[EventKind::BranchPushed], None))
+        .await;
+    assert!(matches!(got, Err(Error::NotSupported { .. })), "{got:?}");
+
+    let only = [EventKind::ReleasePublished];
+    let release = |id: u64, time: &str| {
+        json!({"id": id, "tag_name": format!("v{id}"), "draft": false, "prerelease": false,
+               "created_at": at(time), "published_at": at(time)})
+    };
+    let list = async |releases: Value, total: &str| {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/releases"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", total)
+                    .set_body_json(releases),
+            )
+            .mount(&server)
+            .await;
+    };
+    list(json!([release(3, "09:00:00"), release(2, "08:00:00")]), "3").await;
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+    // For a tag that is older than the newest release by far more than the overlap. The time of the
+    // newest one does not move.
+    let both = json!([
+        release(3, "09:00:00"),
+        release(5, "08:50:00"),
+        release(4, "08:40:00")
+    ]);
+    list(both, "5").await;
+    let mut o = opts(&only, Some(&start));
+    o.limit = Some(1);
+    let page = repo.poll_events(&o).await.unwrap();
+    assert_eq!((ids(&page), page.has_more), (vec!["release:4"], true));
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert_eq!(ids(&page), ["release:5"]);
+    // One was deleted, so an old one moved up.
+    list(
+        json!([
+            release(3, "09:00:00"),
+            release(4, "08:40:00"),
+            release(2, "08:00:00")
+        ]),
+        "4",
+    )
+    .await;
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty() && !page.truncated, "{page:?}");
+    // Nothing on the page is known.
+    list(json!([release(9, "12:00:00")]), "9").await;
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert!(page.truncated);
+
+    let only = [EventKind::PullRequestReviewed];
+    let review = |id: u64, state: &str, started: &str, updated: &str, dismissed: bool| {
+        json!({"id": id, "state": state, "dismissed": dismissed, "submitted_at": at(started),
+               "updated_at": at(updated)})
+    };
+    serve(&server, GH_PULLS, json!([])).await;
+    let start = repo.poll_events(&opts(&only, None)).await.unwrap();
+    let mut cursor: Value = serde_json::from_str(&start.cursor).unwrap();
+    cursor["reviews"] = json!({"newest": at("10:00:00"), "start": at("10:00:00")});
+    let mut o = opts(&only, None);
+    o.cursor = Some(cursor.to_string());
+    let changed = json!([{"number": 7, "title": "PR", "state": "open", "created_at": at("08:00:00"),
+        "updated_at": at("10:40:00"), "head": {"ref": "a"}, "base": {"ref": "main"}}]);
+    serve(&server, GH_PULLS, changed).await;
+    let all = json!([
+        review(1, "APPROVED", "07:00:00", "07:00:00", false),
+        review(2, "APPROVED", "07:00:00", "10:40:00", true),
+        review(3, "REQUEST_REVIEW", "10:40:00", "10:40:00", false),
+        review(4, "PENDING", "10:40:00", "10:40:00", false),
+        review(5, "REQUEST_CHANGES", "09:00:00", "10:40:00", false)
+    ]);
+    add(&server, "/repos/o/r/pulls/7/reviews", all).await;
+    let page = repo.poll_events(&o).await.unwrap();
+    assert_eq!(ids(&page), ["review:5"]);
+    let found = page.events[0].review.as_ref().unwrap();
+    assert_eq!(found.state, "changes_requested");
+}
+
+#[tokio::test]
+async fn an_old_cursor_starts_the_new_lists_now_and_no_kinds_means_the_first_ones() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    // As the first version wrote it.
+    let old = PollEventsOpts {
+        cursor: Some(format!(
+            r#"{{"v":1,"repo":"https://git.example.com/o/r","pulls":{{"start":"{0}","newest":"{0}","seen":{{}}}},"runs":{{"newest":null,"seen":{{}}}}}}"#,
+            at("08:00:00")
+        )),
+        ..Default::default()
+    };
+    // Any request to another list would be a 404.
+    serve(&server, GH_PULLS, json!([gh_pr(2, "09:00:00", "09:00:00")])).await;
+    add(&server, GH_RUNS, json!({"workflow_runs": []})).await;
+    let page = repo.poll_events(&old).await.unwrap();
+    assert_eq!(ids(&page), ["pr:2:opened"]);
+    assert_eq!(page.events[0].number, Some(2));
+
+    let talk = json!([gh_comment(1, "issues", 5, "08:59:00")]);
+    add(&server, GH_COMMENTS, talk).await;
+    let mixed = PollEventsOpts {
+        kinds: vec![EventKind::PullRequestOpened, EventKind::IssueCommented],
+        ..old
+    };
+    let page = repo.poll_events(&mixed).await.unwrap();
+    assert_eq!(ids(&page), ["pr:2:opened"], "the comment is of the past");
+    serve(
+        &server,
+        GH_COMMENTS,
+        json!([gh_comment(2, "issues", 5, "09:30:00")]),
+    )
+    .await;
+    let only = [EventKind::IssueCommented];
+    let page = repo.poll_events(&opts(&only, Some(&page))).await.unwrap();
+    assert_eq!(ids(&page), ["comment:2"]);
+}

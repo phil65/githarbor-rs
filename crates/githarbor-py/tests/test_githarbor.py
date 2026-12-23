@@ -91,6 +91,65 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "prerelease": False,
                 },
             )
+        elif self.path.startswith("/repos/phil65/githarbor/issues/comments?sort=created"):
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": 1,
+                        "body": "hi",
+                        "user": {"login": "ann"},
+                        "created_at": "2026-12-23T08:00:00Z",
+                        "html_url": "https://github.com/phil65/githarbor/issues/5#issuecomment-1",
+                        "issue_url": "https://api.github.com/repos/phil65/githarbor/issues/5",
+                    }
+                ],
+            )
+        elif self.path.startswith("/repos/phil65/githarbor/pulls?state=all&sort=updated"):
+            self._send_json(
+                200,
+                [
+                    {
+                        "number": 7,
+                        "title": "PR",
+                        "state": "open",
+                        "head": {"ref": "topic"},
+                        "base": {"ref": "main"},
+                        "created_at": "2026-12-23T07:00:00Z",
+                        "updated_at": "2026-12-23T08:01:00Z",
+                    }
+                ],
+            )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/pulls/7/reviews":
+            review = {"id": 2, "state": "APPROVED", "submitted_at": "2026-12-23T08:01:00Z"}
+            self._send_json(200, [review])
+        elif self.path == "/repos/phil65/githarbor/releases?per_page=20":
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": 9,
+                        "tag_name": "v9",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-23T08:02:00Z",
+                    }
+                ],
+            )
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/activity":
+            self._send_json(
+                200,
+                [
+                    {
+                        "id": 3,
+                        "activity_type": "force_push",
+                        "ref": "refs/heads/main",
+                        "before": "a1",
+                        "after": "b2",
+                        "timestamp": "2026-12-23T08:03:00Z",
+                    }
+                ],
+            )
         elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/actions/runs":
             self._send_json(
                 200,
@@ -570,6 +629,22 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert page.events[0].workflow_run is not None
     assert page.events[0].workflow_run.conclusion == "failure"
     assert page.events[0].pull_request is None
+    # Comments, a review and a push, all new to a cursor of an empty repository.
+    kinds: list[githarbor_rs.EventKind] = []
+    kinds = ["issue.commented", "pull_request.reviewed", "release.published", "branch.pushed"]
+    assert set(kinds) <= set(repo.event_kinds)
+    lists = {name: {} for name in ("comments", "reviews", "releases", "pushes")}
+    empty = json.dumps(json.loads(start.cursor) | lists)
+    page = await repo.poll_events(kinds, cursor=empty)
+    commented, reviewed, released, pushed = page.events
+    assert commented.comment is not None
+    assert (commented.number, commented.comment.author.username) == (5, "ann")
+    assert reviewed.review is not None
+    assert (reviewed.number, reviewed.review.state) == (7, "approved")
+    assert released.release is not None
+    assert released.release.tag_name == "v9"
+    assert pushed.push is not None
+    assert (pushed.push.branch, pushed.push.before, pushed.push.forced) == ("main", "a1", True)
     with pytest.raises(githarbor_rs.ValidationError):
         await repo.poll_events(["nope"])  # type: ignore[list-item]
 

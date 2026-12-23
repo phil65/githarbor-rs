@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+use crate::events::{EventKind, ForgeEvent};
 use crate::model::*;
 
 // ---------------------------------------------------------------------------
@@ -530,6 +531,83 @@ impl GlNote {
             reply_to: None,
             url: None,
         }
+    }
+}
+
+/// Entry of the project's activity feed.
+#[derive(Deserialize)]
+pub(super) struct GlEvent {
+    id: u64,
+    pub(super) created_at: DateTime<Utc>,
+    author: Option<GlUser>,
+    note: Option<GlEventNote>,
+    push_data: Option<GlPushData>,
+}
+
+#[derive(Deserialize)]
+struct GlEventNote {
+    noteable_type: Option<String>,
+    noteable_iid: Option<u64>,
+    #[serde(default)]
+    system: bool,
+    #[serde(flatten)]
+    note: GlNote,
+}
+
+#[derive(Deserialize)]
+struct GlPushData {
+    action: Option<String>,
+    ref_type: Option<String>,
+    commit_from: Option<String>,
+    commit_to: Option<String>,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+}
+
+impl GlEvent {
+    /// A comment. Those on commits and snippets are none of an issue or merge request.
+    pub(super) fn into_comment(self, project_url: &str) -> Option<ForgeEvent> {
+        let note = self.note.filter(|note| !note.system)?;
+        let number = note.noteable_iid?;
+        let (on_merge_request, page) = match note.noteable_type.as_deref()? {
+            "MergeRequest" => (true, "merge_requests"),
+            "Issue" | "WorkItem" => (false, "issues"),
+            _ => return None,
+        };
+        let mut comment = note.note.into_model();
+        comment.url = Some(format!(
+            "{project_url}/-/{page}/{number}#note_{}",
+            comment.id
+        ));
+        let id = format!("comment:{}", comment.id);
+        Some(ForgeEvent::comment(
+            id,
+            on_merge_request,
+            number,
+            self.created_at,
+            comment,
+        ))
+    }
+
+    pub(super) fn into_push(self) -> Option<ForgeEvent> {
+        let push = self.push_data?;
+        if push.ref_type.as_deref() != Some("branch") || push.action.as_deref() == Some("removed") {
+            return None;
+        }
+        Some(ForgeEvent {
+            push: Some(Push {
+                branch: push.git_ref,
+                before: push.commit_from,
+                after: push.commit_to,
+                forced: None,
+                author: self.author.map(GlUser::into_model),
+            }),
+            ..ForgeEvent::new(
+                format!("push:{}", self.id),
+                EventKind::BranchPushed,
+                self.created_at,
+            )
+        })
     }
 }
 

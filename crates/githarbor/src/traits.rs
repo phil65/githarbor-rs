@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventSources};
+use crate::events::{Changes, EventLog, EventSources, LogPage};
 use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
     CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment,
@@ -11,7 +11,7 @@ use crate::model::{
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
     MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release, RepoInfo, RepoSummary,
-    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    Review, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
     UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun,
 };
@@ -190,6 +190,26 @@ pub trait ForgeRepository: Send + Sync {
         _since: Option<DateTime<Utc>>,
         _max: usize,
     ) -> Result<Changes<WorkflowRun>> {
+        Err(Error::NotSupported {
+            feature: "events",
+            forge: self.forge(),
+        })
+    }
+    /// Entries of a log at or after `since`. May have older ones too. At the `start` all is of the
+    /// past: it only has to have the newest entry, and all others of the same time.
+    async fn event_log(
+        &self,
+        _log: EventLog,
+        _since: Option<DateTime<Utc>>,
+        _start: bool,
+    ) -> Result<LogPage> {
+        Err(Error::NotSupported {
+            feature: "events",
+            forge: self.forge(),
+        })
+    }
+    /// Submitted reviews of a pull request. `submitted_at` says when others could see it.
+    async fn list_pr_reviews(&self, _number: u64) -> Result<Vec<Review>> {
         Err(Error::NotSupported {
             feature: "events",
             forge: self.forge(),

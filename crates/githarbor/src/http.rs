@@ -1350,6 +1350,41 @@ impl HttpClient {
         }
     }
 
+    /// Read whole pages of an endpoint with page numbers (GitLab, and lists of Gitea without a `Link`
+    /// header) while the page passes `more`, until there are `max` items. The flag says whether it
+    /// stopped for that with pages left.
+    #[cfg_attr(not(any(feature = "gitlab", feature = "gitea")), allow(dead_code))]
+    pub(crate) async fn paginate_numbered_while<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        max: usize,
+        mut more: impl FnMut(&[T]) -> bool,
+    ) -> Result<(Vec<T>, bool)> {
+        let mut results = Vec::new();
+        for number in 1.. {
+            let mut query = query.to_vec();
+            query.push(("page", number.to_string()));
+            let (page, headers): (Vec<T>, HeaderMap) =
+                self.get_json_vec_with_headers(path, &query).await?;
+            let go_on = !page.is_empty() && more(&page);
+            results.extend(page);
+            let header = |name: &str| headers.get(name)?.to_str().ok().map(str::trim);
+            let pages_left = match (header("x-next-page"), total_count(&headers)) {
+                (Some(next), _) => !next.is_empty(),
+                (None, Some(total)) => results.len() < total,
+                (None, None) => parse_next_link(&headers).is_some(),
+            };
+            if !go_on || !pages_left {
+                break;
+            }
+            if results.len() >= max {
+                return Ok((results, true));
+            }
+        }
+        Ok((results, false))
+    }
+
     /// Paginate a JSON array endpoint using GitLab's `x-next-page` header.
     pub async fn paginate_next_page<T: DeserializeOwned>(
         &self,
@@ -1669,6 +1704,13 @@ fn split_link_entries(raw: &str) -> Vec<&str> {
     }
     entries.push(&raw[start..]);
     entries
+}
+
+/// Number of items in all pages, as Gitea says it.
+#[cfg_attr(not(any(feature = "gitlab", feature = "gitea")), allow(dead_code))]
+pub(crate) fn total_count(headers: &HeaderMap) -> Option<usize> {
+    let value = headers.get("x-total-count")?.to_str().ok()?;
+    value.trim().parse().ok()
 }
 
 /// Parse `Link: <https://...>; rel="next"` header(s) to extract the `rel="next"` URL.

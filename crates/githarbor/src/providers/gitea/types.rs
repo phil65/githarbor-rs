@@ -601,6 +601,43 @@ impl GtComment {
 }
 
 #[derive(Deserialize)]
+pub(super) struct GtReview {
+    id: u64,
+    state: String,
+    body: Option<String>,
+    user: Option<GtUser>,
+    #[serde(default)]
+    dismissed: bool,
+    submitted_at: Option<DateTime<Utc>>,
+    updated_at: Option<DateTime<Utc>>,
+    commit_id: Option<String>,
+    html_url: Option<String>,
+}
+
+impl GtReview {
+    /// `None` for what is no submitted review: a draft, or somebody was asked for one. Dismissing
+    /// moves the time that says when it was submitted, so dismissed ones are left out too.
+    pub(super) fn into_model(self) -> Option<Review> {
+        let state = match self.state.as_str() {
+            "APPROVED" => "approved",
+            "REQUEST_CHANGES" => "changes_requested",
+            "COMMENT" => "commented",
+            _ => return None,
+        };
+        (!self.dismissed).then(|| Review {
+            id: self.id.to_string(),
+            state: state.to_string(),
+            body: self.body.unwrap_or_default(),
+            author: self.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
+            // `submitted_at` is when it was started.
+            submitted_at: self.submitted_at.max(self.updated_at),
+            commit_sha: self.commit_id.filter(|sha| !sha.is_empty()),
+            url: self.html_url,
+        })
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct GtAsset {
     pub(super) name: String,
     pub(super) browser_download_url: String,
