@@ -425,6 +425,9 @@ pub(super) struct GlMergeRequest {
     pub(super) author: Option<GlUser>,
     pub(super) assignees: Option<Vec<GlUser>>,
     pub(super) labels: Option<Vec<String>>,
+    /// Who merged it, or who set it to merge automatically: the successor of `merged_by`.
+    pub(super) merge_user: Option<GlUser>,
+    /// Deprecated, for old servers.
     pub(super) merged_by: Option<GlUser>,
     pub(super) merge_status: Option<String>,
     pub(super) user_notes_count: Option<u64>,
@@ -486,7 +489,11 @@ impl GlMergeRequest {
                     url: None,
                 })
                 .collect(),
-            merged_by: self.merged_by.map(GlUser::into_model),
+            merged_by: self
+                .merge_user
+                .or(self.merged_by)
+                .filter(|_| state == PullRequestState::Merged)
+                .map(GlUser::into_model),
             mergeable,
             commits_count: None,
             review_comments_count: self.user_notes_count,

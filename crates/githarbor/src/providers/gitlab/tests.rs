@@ -1086,3 +1086,26 @@ fn gitlab_confidential_issues_are_private() {
     assert_eq!(issue(false.into()), Some(crate::Visibility::Public));
     assert_eq!(issue(serde_json::Value::Null), None);
 }
+
+#[test]
+fn merged_by_comes_from_merge_user() {
+    let merged_by = |state: &str, extra: serde_json::Value| {
+        let mut raw = serde_json::json!({
+            "iid": 1, "title": "t", "state": state,
+            "source_branch": "feat", "target_branch": "main"
+        });
+        raw.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mr: types::GlMergeRequest = serde_json::from_value(raw).unwrap();
+        mr.into_model().merged_by.map(|u| u.username)
+    };
+    let user = |name: &str| serde_json::json!({ "username": name });
+    // The field that is going away in v5 of the API may be missing, or alone on an old server.
+    let new = serde_json::json!({ "merge_user": user("ann") });
+    assert_eq!(merged_by("merged", new.clone()).as_deref(), Some("ann"));
+    let old = serde_json::json!({ "merged_by": user("bob") });
+    assert_eq!(merged_by("merged", old).as_deref(), Some("bob"));
+    // An open merge request names who set it to merge automatically.
+    assert_eq!(merged_by("opened", new), None);
+}
