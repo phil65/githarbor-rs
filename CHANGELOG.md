@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
 ### Added
 - **Gitea / Forgejo**: `reply_pr_review_thread` (Gitea 1.27, Forgejo 18) and `resolve_pr_review_thread`
   (Gitea 1.26, Forgejo 18). Older servers still give `NotSupported`.
@@ -16,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - **GitLab**: `merged_by` reads `merge_user`, as the API deprecates `merged_by`.
+- Updated the workspace dependencies and GitHub Actions.
 
 ## [0.11.1] - 2026-12-17
 

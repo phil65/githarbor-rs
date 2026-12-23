@@ -492,7 +492,7 @@ afterAll(() => {
 
 describe("githarbor-napi", () => {
   test("exports version", () => {
-    expect(version()).toBe("0.11.1");
+    expect(version()).toBe("0.12.0");
   });
 
   test("fetches repo info, filtered issues, and file content via Bun", async () => {
