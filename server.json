@@ -3,7 +3,7 @@
   "name": "io.github.phil65/githarbor",
   "title": "GitHarbor",
   "description": "Issues, pull requests, reviews and CI triage on GitHub, GitLab, Gitea / Forgejo and more.",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "websiteUrl": "https://phil65.github.io/githarbor-rs/",
   "repository": {
     "url": "https://github.com/phil65/githarbor-rs",
@@ -14,7 +14,7 @@
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "githarbor-cli",
-      "version": "0.12.0",
+      "version": "0.13.0",
       "packageArguments": [
         {
           "type": "positional",

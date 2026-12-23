@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Added
 - **Events**: `poll_events` (TypeScript `pollEvents`) gives the pull requests that were opened, updated,
   merged or closed and the CI runs that ended since the last call, on GitHub, GitLab and Gitea / Forgejo.
