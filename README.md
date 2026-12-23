@@ -313,6 +313,9 @@ before 19.7 githarbor does, as it would publish your drafts too.
 | `release.published` | |
 | `branch.pushed` | a push, a merge or a new branch; not on Gitea / Forgejo |
 
+On GitHub the comment kinds read both the conversation and the diff comments, so a fine-grained token needs
+read access to issues and to pull requests, also for `issue.commented` alone.
+
 It works on GitHub, GitLab and Gitea / Forgejo. `event_kinds` is the list for a repository, empty on
 other forges. Without `kinds`, a poll has the first five. The others have to be named, as each asks the
 forge for more.
