@@ -1936,12 +1936,15 @@ async fn releases_and_asset_upload() {
         }),
     )
     .await;
-    mount_get(
-        &server,
-        "/repos/alice/demo/releases/latest",
-        release_json("v1", false, false),
-    )
-    .await;
+    // The files of a release that is synced from GitHub stay there and are listed on their own.
+    let mut synced = release_json("v1", false, false);
+    synced["githubAssetCount"] = json!(1);
+    synced["githubAssets"] = json!([{
+        "name": "app.zip", "label": null, "contentType": "application/zip", "size": 7,
+        "downloadUrl": "https://github.com/alice/demo/releases/download/v1/app.zip",
+        "updatedAt": "2026-11-04T00:00:00Z"
+    }]);
+    mount_get(&server, "/repos/alice/demo/releases/latest", synced).await;
     mount_get(
         &server,
         "/repos/alice/demo/releases/tags/v1",
@@ -2004,6 +2007,15 @@ async fn releases_and_asset_upload() {
     let latest = repo.get_latest_release(&Default::default()).await.unwrap();
     assert_eq!(latest.tag_name, "v1");
     assert_eq!(latest.name, "Release v1");
+    assert_eq!(latest.assets.len(), 2);
+    assert_eq!(
+        (latest.assets[1].name.as_str(), latest.assets[1].size),
+        ("app.zip", 7)
+    );
+    assert_eq!(
+        latest.assets[1].url,
+        "https://github.com/alice/demo/releases/download/v1/app.zip"
+    );
     assert_eq!(latest.assets[0].download_count, 3);
     assert_eq!(
         latest.assets[0].url,

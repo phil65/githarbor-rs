@@ -1247,6 +1247,34 @@ impl CafeAsset {
     }
 }
 
+/// A file of a release that is synced from GitHub, which stays there.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CafeGithubAsset {
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) content_type: Option<String>,
+    #[serde(default)]
+    pub(super) size: u64,
+    pub(super) download_url: String,
+    #[serde(default, deserialize_with = "deserialize_opt_datetime")]
+    pub(super) updated_at: Option<DateTime<Utc>>,
+}
+
+impl CafeGithubAsset {
+    pub(super) fn into_model(self) -> Asset {
+        Asset {
+            url: self.download_url,
+            name: self.name,
+            size: self.size,
+            download_count: 0,
+            content_type: self.content_type,
+            created_at: None,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CafeRelease {
@@ -1266,6 +1294,8 @@ pub(super) struct CafeRelease {
     pub(super) author: Option<CafeAuthor>,
     #[serde(default)]
     pub(super) assets: Vec<CafeAsset>,
+    #[serde(default)]
+    pub(super) github_assets: Vec<CafeGithubAsset>,
     #[serde(default, deserialize_with = "deserialize_opt_datetime")]
     pub(super) created_at: Option<DateTime<Utc>>,
     #[serde(default, deserialize_with = "deserialize_opt_datetime")]
@@ -1297,6 +1327,11 @@ impl CafeRelease {
                 .assets
                 .into_iter()
                 .map(|a| a.into_model(repo_api_base))
+                .chain(
+                    self.github_assets
+                        .into_iter()
+                        .map(CafeGithubAsset::into_model),
+                )
                 .collect(),
             created_at: self.created_at,
             published_at: self.published_at,
