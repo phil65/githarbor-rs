@@ -6,10 +6,7 @@ use githarbor::{
     open_workspace_auto,
 };
 
-use crate::{
-    Cli, Command, WorkspaceCiCommand, build_opts, is_failed_run, is_terminal_run_status, open_repo,
-    print_json,
-};
+use crate::{Cli, Command, WorkspaceCiCommand, build_opts, is_failed_run, open_repo, print_json};
 
 pub(crate) async fn run_workspace_and_ci_commands(
     cli: &Cli,
@@ -64,7 +61,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
                     }
                     last_state = state_sig;
                 }
-                if is_terminal_run_status(&run.status) {
+                if run.is_finished() {
                     break run;
                 }
                 let remaining = max_wait.saturating_sub(start.elapsed());

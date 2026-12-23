@@ -274,6 +274,28 @@ class WorkflowRun:
     started_at: str | None
     completed_at: str | None
 
+EventKind = Literal[
+    "pull_request.opened",
+    "pull_request.updated",
+    "pull_request.merged",
+    "pull_request.closed",
+    "workflow_run.completed",
+]
+
+class ForgeEvent:
+    id: str
+    kind: EventKind
+    timestamp: str
+    pull_request: PullRequest | None
+    workflow_run: WorkflowRun | None
+
+class EventPage:
+    events: list[ForgeEvent]
+    cursor: str
+    has_more: bool
+    truncated: bool
+    next_poll_secs: int
+
 class WorkflowStep:
     name: str
     status: str
@@ -514,6 +536,15 @@ class Repository:
     async def list_workflows(self) -> list[Workflow]: ...
     async def get_workflow(self, workflow_id: str) -> Workflow: ...
     async def get_workflow_run(self, run_id: str) -> WorkflowRun: ...
+    @property
+    def event_kinds(self) -> list[EventKind]: ...
+    async def poll_events(
+        self,
+        kinds: Sequence[EventKind] | None = None,
+        *,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> EventPage: ...
     async def list_workflow_runs(
         self,
         *,

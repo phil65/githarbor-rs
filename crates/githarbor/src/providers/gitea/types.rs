@@ -662,3 +662,92 @@ impl GtRelease {
         }
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct GtWorkflowRuns {
+    pub(super) workflow_runs: Option<Vec<GtWorkflowRun>>,
+}
+
+/// A CI run. Gitea copies GitHub's names, Forgejo has its own (the aliases).
+#[derive(Deserialize)]
+pub(super) struct GtWorkflowRun {
+    id: u64,
+    /// Gitea: `ci.yml@refs/heads/main`.
+    path: Option<String>,
+    /// Forgejo: `ci.yml`.
+    workflow_id: Option<String>,
+    #[serde(alias = "title")]
+    display_title: Option<String>,
+    #[serde(default)]
+    status: String,
+    conclusion: Option<String>,
+    #[serde(alias = "prettyref")]
+    head_branch: Option<String>,
+    #[serde(alias = "commit_sha")]
+    head_sha: Option<String>,
+    #[serde(alias = "index_in_repo")]
+    run_number: Option<u64>,
+    html_url: Option<String>,
+    #[serde(
+        default,
+        alias = "created",
+        deserialize_with = "crate::http::deserialize_opt_datetime"
+    )]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        alias = "updated",
+        deserialize_with = "crate::http::deserialize_opt_datetime"
+    )]
+    updated_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        alias = "started",
+        deserialize_with = "crate::http::deserialize_opt_datetime"
+    )]
+    started_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        alias = "stopped",
+        deserialize_with = "crate::http::deserialize_opt_datetime"
+    )]
+    completed_at: Option<DateTime<Utc>>,
+}
+
+impl GtWorkflowRun {
+    pub(super) fn into_model(self) -> WorkflowRun {
+        // "Not yet" is year 1 or 1970.
+        let real = |at: Option<DateTime<Utc>>| at.filter(|at| at.timestamp() > 86_400);
+        let workflow_id = self
+            .workflow_id
+            .or_else(|| {
+                let path = self.path?;
+                Some(path.split('@').next().unwrap_or_default().to_string())
+            })
+            .unwrap_or_default();
+        let mut run = WorkflowRun {
+            id: self.id.to_string(),
+            name: self
+                .display_title
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| workflow_id.clone()),
+            workflow_id,
+            status: self.status,
+            conclusion: self.conclusion.filter(|c| !c.is_empty()),
+            branch: self.head_branch,
+            commit_sha: self.head_sha,
+            run_number: self.run_number,
+            url: self.html_url,
+            logs_url: None,
+            created_at: real(self.created_at),
+            updated_at: real(self.updated_at),
+            started_at: real(self.started_at),
+            completed_at: real(self.completed_at),
+        };
+        // Forgejo has the outcome in the status.
+        if run.conclusion.is_none() && run.is_finished() && run.status != "completed" {
+            run.conclusion = Some(run.status.clone());
+        }
+        run
+    }
+}

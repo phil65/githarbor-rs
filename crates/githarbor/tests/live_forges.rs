@@ -5,8 +5,8 @@
 //! `mbx test -p githarbor --test live_forges -- --ignored --nocapture`
 
 use githarbor::{
-    ClientOptions, Error, ForgeKind, ListCommitsOpts, ListIssuesOpts, ListReleasesOpts,
-    SearchCodeOpts, SearchIssuesOpts, open, open_auto,
+    ClientOptions, Error, EventKind, ForgeKind, ListCommitsOpts, ListIssuesOpts, ListReleasesOpts,
+    PollEventsOpts, SearchCodeOpts, SearchIssuesOpts, open, open_auto,
 };
 
 #[tokio::test]
@@ -879,4 +879,65 @@ async fn live_bitbucket_public_repo() {
     assert_eq!(status.sha.len(), 40);
     let file = aui.get_file("package.json", Some(slashed)).await.unwrap();
     assert!(!file.bytes.is_empty());
+}
+
+/// From a cursor in the past, so that there are events whatever happens right now.
+#[tokio::test]
+#[ignore = "hits live GitHub, GitLab and Codeberg APIs"]
+async fn live_events() {
+    let since = chrono::Utc::now() - chrono::Duration::days(2);
+    for (url, runs) in [
+        ("https://github.com/cli/cli", true),
+        ("https://gitlab.com/gitlab-org/cli", true),
+        ("https://codeberg.org/forgejo/forgejo", false),
+    ] {
+        // Without a token GitHub allows few requests. The others need none for this.
+        let opts = ClientOptions {
+            cli_credentials: url.contains("github.com"),
+            ..Default::default()
+        };
+        let repo = open(url, opts).unwrap();
+        let name = format!("{}/{}", repo.owner(), repo.name());
+        let start = repo.poll_events(&PollEventsOpts::default()).await;
+        let kinds = match start {
+            Ok(start) => {
+                assert!(start.events.is_empty());
+                Vec::new()
+            }
+            // Codeberg often times out on the runs of a big repository.
+            Err(e) if !runs => {
+                eprintln!("{url}: {e}");
+                vec![EventKind::PullRequestOpened, EventKind::PullRequestUpdated]
+            }
+            Err(e) => panic!("{url}: {e}"),
+        };
+        let mut cursor = format!(
+            r#"{{"v":1,"repo":"{name}","pulls":{{"newest":"{0}"}},"runs":{{"newest":"{0}"}}}}"#,
+            since.to_rfc3339()
+        );
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let opts = PollEventsOpts {
+                kinds: kinds.clone(),
+                cursor: Some(cursor),
+                limit: Some(40),
+            };
+            let page = repo.poll_events(&opts).await.unwrap();
+            for event in &page.events {
+                assert!(ids.insert(event.id.clone()), "{url}: {} twice", event.id);
+                assert!(event.timestamp >= since - chrono::Duration::minutes(1));
+            }
+            cursor = page.cursor;
+            if !page.has_more {
+                break;
+            }
+        }
+        eprintln!("{url}: {} events, cursor {} bytes", ids.len(), cursor.len());
+        assert!(!ids.is_empty(), "{url}");
+        assert!(
+            !runs || ids.iter().any(|id| id.starts_with("run:")),
+            "{url}"
+        );
+        assert!(ids.iter().any(|id| id.starts_with("pr:")), "{url}");
+    }
 }

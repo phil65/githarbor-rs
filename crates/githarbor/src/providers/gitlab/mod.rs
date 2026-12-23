@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::events::{Changes, EventSources};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
@@ -238,6 +239,19 @@ fn review_record(id: String, body: &str) -> Comment {
         reply_to: None,
         url: None,
     }
+}
+
+/// Newest change first, only those at or after `since`.
+fn changes_query(since: Option<DateTime<Utc>>) -> Vec<(&'static str, String)> {
+    let mut query = vec![
+        ("order_by", "updated_at".to_string()),
+        ("sort", "desc".to_string()),
+    ];
+    if let Some(since) = since {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        query.push(("updated_after", since));
+    }
+    query
 }
 
 #[async_trait]
@@ -1234,6 +1248,51 @@ impl ForgeRepository for GitLabRepository {
             .paginate_next_page(&self.project_path("/pipelines"), &query, opts.limit)
             .await?;
         Ok(raw.into_iter().map(GlPipeline::into_workflow_run).collect())
+    }
+
+    fn event_sources(&self) -> EventSources {
+        EventSources {
+            pull_requests: true,
+            workflow_runs: true,
+        }
+    }
+
+    async fn changed_pull_requests(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<PullRequest>> {
+        let mut query = changes_query(since);
+        query.push(("state", "all".to_string()));
+        let raw: Vec<GlMergeRequest> = self
+            .http
+            .paginate_next_page(&self.project_path("/merge_requests"), &query, Some(max))
+            .await?;
+        Ok(Changes {
+            truncated: raw.len() >= max,
+            items: raw.into_iter().map(GlMergeRequest::into_model).collect(),
+            complete: true,
+        })
+    }
+
+    async fn changed_workflow_runs(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<WorkflowRun>> {
+        let raw: Vec<GlPipeline> = self
+            .http
+            .paginate_next_page(
+                &self.project_path("/pipelines"),
+                &changes_query(since),
+                Some(max),
+            )
+            .await?;
+        Ok(Changes {
+            truncated: raw.len() >= max,
+            items: raw.into_iter().map(GlPipeline::into_workflow_run).collect(),
+            complete: true,
+        })
     }
 
     async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {

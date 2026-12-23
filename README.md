@@ -294,6 +294,48 @@ before 19.7 githarbor does, as it would publish your drafts too.
 
 <!-- --8<-- [end:reviews] -->
 
+### Events
+
+<!-- --8<-- [start:events] -->
+
+`poll_events` (`pollEvents` in TypeScript) tells what happened in a repository since the last call:
+
+| Kind | When |
+|---|---|
+| `pull_request.opened` | |
+| `pull_request.updated` | any other change: a push, a comment, a review, a label, reopening |
+| `pull_request.merged` | |
+| `pull_request.closed` | closed without a merge |
+| `workflow_run.completed` | a CI run ended, whatever the outcome |
+
+It works on GitHub, GitLab and Gitea / Forgejo. `event_kinds` is the list for a repository, empty on
+other forges.
+
+```python
+page = await repo.poll_events(["workflow_run.completed", "pull_request.merged"])
+while True:
+    for event in page.events:
+        if event.workflow_run and event.workflow_run.conclusion == "failure":
+            print("CI failed:", event.workflow_run.url)
+    if not page.has_more:
+        await asyncio.sleep(page.next_poll_secs)
+    page = await repo.poll_events(
+        ["workflow_run.completed", "pull_request.merged"], cursor=page.cursor
+    )
+```
+
+- The first page, without a cursor, has no events: it is the point to start from.
+- Nothing is stored in the library. Keep the `cursor` to go on after a restart, for the same
+  repository. After an error, use the same cursor again.
+- An event can come twice, always with the same `id`. Skip the ids you have handled.
+- `limit` (default 100) loses nothing: with `has_more`, the next page has the rest.
+- `truncated` means that more changed than one call reads (300 pull requests or runs), so older events
+  are missing.
+- `pull_request` and `workflow_run` are as they are now, not as they were at the time of the event.
+- When nothing changed, GitHub answers from the ETag cache, which does not count against the rate limit.
+
+<!-- --8<-- [end:events] -->
+
 ### GitCafe (`gitcafe` feature)
 
 <!-- --8<-- [start:gitcafe] -->

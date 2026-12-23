@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::events::{Changes, EventSources};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{AuthScheme, HttpClient, encode_file_path, encode_segment, resolve_token};
 use crate::model::{
@@ -1405,17 +1406,110 @@ impl ForgeRepository for GiteaRepository {
         })
     }
 
-    async fn get_workflow_run(&self, _run_id: &str) -> Result<WorkflowRun> {
-        Err(Error::NotSupported {
-            feature: "workflows",
-            forge: ForgeKind::Gitea,
+    async fn get_workflow_run(&self, run_id: &str) -> Result<WorkflowRun> {
+        let path = self.repo_path(&format!("/actions/runs/{}", encode_segment(run_id)));
+        let raw: GtWorkflowRun = self.http.get_json(&path, &[]).await?;
+        Ok(raw.into_model())
+    }
+
+    async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        // Gitea and Forgejo name the filters differently and ignore those they do not know.
+        let max = opts.limit.unwrap_or(usize::MAX);
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let same = |want: &Option<String>, have: Option<&str>| {
+            want.as_deref()
+                .is_none_or(|want| have.is_some_and(|have| have.eq_ignore_ascii_case(want)))
+        };
+        let keep = |run: &WorkflowRun| {
+            same(&opts.workflow_id, Some(&run.workflow_id))
+                && same(&opts.branch, run.branch.as_deref())
+                && (same(&opts.status, Some(&run.status))
+                    || same(&opts.status, run.conclusion.as_deref()))
+        };
+        let (mut runs, _) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/actions/runs"),
+                &[("limit", "50".to_string())],
+                max,
+                |resp: GtWorkflowRuns| {
+                    let runs = resp.workflow_runs.unwrap_or_default();
+                    runs.into_iter().map(GtWorkflowRun::into_model).collect()
+                },
+                |_: &[WorkflowRun]| true,
+                keep,
+            )
+            .await?;
+        runs.truncate(max);
+        Ok(runs)
+    }
+
+    fn event_sources(&self) -> EventSources {
+        EventSources {
+            pull_requests: true,
+            workflow_runs: true,
+        }
+    }
+
+    async fn changed_pull_requests(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<PullRequest>> {
+        let query = [
+            ("state", "all".to_string()),
+            ("sort", "recentupdate".to_string()),
+            ("limit", "50".to_string()),
+        ];
+        let (items, truncated) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/pulls"),
+                &query,
+                max,
+                |page: Vec<GtPullRequest>| {
+                    page.into_iter().map(GtPullRequest::into_model).collect()
+                },
+                |page: &[PullRequest]| page.last().is_some_and(|pr| pr.updated_at >= since),
+                |_| true,
+            )
+            .await?;
+        Ok(Changes {
+            items,
+            truncated,
+            complete: true,
         })
     }
 
-    async fn list_workflow_runs(&self, _opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
-        Err(Error::NotSupported {
-            feature: "workflows",
-            forge: ForgeKind::Gitea,
+    async fn changed_workflow_runs(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<WorkflowRun>> {
+        let (items, truncated) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/actions/runs"),
+                &[("limit", "50".to_string())],
+                max,
+                |resp: GtWorkflowRuns| {
+                    let runs = resp.workflow_runs.unwrap_or_default();
+                    runs.into_iter().map(GtWorkflowRun::into_model).collect()
+                },
+                // Older Gitea versions do not say when a run was created.
+                |page: &[WorkflowRun]| {
+                    page.last()
+                        .is_some_and(|run| run.created_at.or(run.started_at) >= since)
+                },
+                |_| true,
+            )
+            .await?;
+        Ok(Changes {
+            items,
+            truncated,
+            complete: false,
         })
     }
 

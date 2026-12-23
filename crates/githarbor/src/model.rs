@@ -581,6 +581,27 @@ pub struct WorkflowRun {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+impl WorkflowRun {
+    /// Whether the run has ended, whatever the outcome.
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "completed"
+                | "success"
+                | "failed"
+                | "failure"
+                | "canceled"
+                | "cancelled"
+                | "skipped"
+                | "timed_out"
+                | "action_required"
+                | "neutral"
+                | "stale"
+                | "startup_failure"
+        )
+    }
+}
+
 /// Unit for language breakdown values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

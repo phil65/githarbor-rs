@@ -1310,6 +1310,46 @@ impl HttpClient {
         Ok(results)
     }
 
+    /// Read whole pages of a `Link: rel="next"` endpoint while the page passes `more`, until there are
+    /// `max` items that pass `keep`. The flag says whether it stopped for that with pages left.
+    #[cfg_attr(not(any(feature = "github", feature = "gitea")), allow(dead_code))]
+    pub(crate) async fn paginate_link_while<R, T>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        max: usize,
+        extract: impl Fn(R) -> Vec<T>,
+        more: impl Fn(&[T]) -> bool,
+        keep: impl Fn(&T) -> bool,
+    ) -> Result<(Vec<T>, bool)>
+    where
+        R: DeserializeOwned,
+    {
+        let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
+        let mut target = (path.to_string(), query.to_vec());
+        loop {
+            let (envelope, headers): (R, HeaderMap) =
+                self.get_json_with_headers(&target.0, &target.1).await?;
+            let page = extract(envelope);
+            let go_on = !page.is_empty() && more(&page);
+            results.extend(page.into_iter().filter(&keep));
+            let Some(next_url) = parse_next_link(&headers).filter(|_| go_on) else {
+                return Ok((results, false));
+            };
+            if results.len() >= max {
+                return Ok((results, true));
+            }
+            let resolved = self.resolve_next_link(&next_url)?;
+            if !seen_urls.insert(resolved.clone()) {
+                return Err(Error::Validation(format!(
+                    "server returned a repeated pagination link: '{resolved}'"
+                )));
+            }
+            target = (resolved, Vec::new());
+        }
+    }
+
     /// Paginate a JSON array endpoint using GitLab's `x-next-page` header.
     pub async fn paginate_next_page<T: DeserializeOwned>(
         &self,

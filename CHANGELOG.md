@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Events**: `poll_events` (TypeScript `pollEvents`) gives the pull requests that were opened, updated,
+  merged or closed and the CI runs that ended since the last call, on GitHub, GitLab and Gitea / Forgejo.
+  `event_kinds` lists what a forge supports. All state is in the cursor.
+- **Gitea / Forgejo**: `list_workflow_runs` and `get_workflow_run`. Jobs, logs and starting runs are
+  still `NotSupported`, and `capabilities.workflows` stays `false`.
+- Rust: `WorkflowRun::is_finished`.
+
 ## [0.12.0] - 2026-12-23
 
 ### Added

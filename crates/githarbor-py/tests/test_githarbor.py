@@ -105,6 +105,8 @@ class _MockHandler(BaseHTTPRequestHandler):
                             "head_branch": "main",
                             "head_sha": "abc123",
                             "run_number": 42,
+                            "created_at": "2026-12-23T08:00:00Z",
+                            "updated_at": "2026-12-23T08:05:00Z",
                         }
                     ]
                 },
@@ -555,6 +557,21 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert len(runs) == 1
     assert runs[0].id == "501"
     assert runs[0].conclusion == "failure"
+
+    assert "workflow_run.completed" in repo.event_kinds
+    start = await repo.poll_events(["workflow_run.completed"])
+    assert (start.events, start.has_more, start.next_poll_secs) == ([], False, 60)
+    page = await repo.poll_events(["workflow_run.completed"], cursor=start.cursor)
+    assert page.events == []
+    # A cursor from when the repository had no runs yet.
+    empty = '{"v":1,"repo":"phil65/githarbor","runs":{}}'
+    page = await repo.poll_events(["workflow_run.completed"], cursor=empty)
+    assert [e.kind for e in page.events] == ["workflow_run.completed"]
+    assert page.events[0].workflow_run is not None
+    assert page.events[0].workflow_run.conclusion == "failure"
+    assert page.events[0].pull_request is None
+    with pytest.raises(githarbor_rs.ValidationError):
+        await repo.poll_events(["nope"])  # type: ignore[list-item]
 
     jobs = await repo.list_workflow_jobs("501")
     assert len(jobs) == 1

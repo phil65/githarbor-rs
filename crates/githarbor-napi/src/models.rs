@@ -963,6 +963,62 @@ impl From<WorkflowJob> for JsWorkflowJob {
 }
 
 #[napi(object)]
+pub struct JsForgeEvent {
+    /// The same event always has the same id, also when it is delivered twice.
+    pub id: String,
+    #[napi(
+        ts_type = "'pull_request.opened' | 'pull_request.updated' | 'pull_request.merged' | 'pull_request.closed' | 'workflow_run.completed'"
+    )]
+    pub kind: String,
+    pub timestamp: String,
+    pub pull_request: Option<JsPullRequest>,
+    pub workflow_run: Option<JsWorkflowRun>,
+}
+
+impl From<ForgeEvent> for JsForgeEvent {
+    fn from(e: ForgeEvent) -> Self {
+        Self {
+            id: e.id,
+            kind: e.kind.to_string(),
+            timestamp: e.timestamp.to_rfc3339(),
+            pull_request: e.pull_request.map(Into::into),
+            workflow_run: e.workflow_run.map(Into::into),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsEventPage {
+    pub events: Vec<JsForgeEvent>,
+    pub cursor: String,
+    pub has_more: bool,
+    pub truncated: bool,
+    pub next_poll_secs: u32,
+}
+
+impl From<EventPage> for JsEventPage {
+    fn from(p: EventPage) -> Self {
+        Self {
+            events: p.events.into_iter().map(Into::into).collect(),
+            cursor: p.cursor,
+            has_more: p.has_more,
+            truncated: p.truncated,
+            next_poll_secs: p.next_poll_secs as u32,
+        }
+    }
+}
+
+#[napi(object)]
+#[derive(Default)]
+pub struct JsPollEventsOptions {
+    /// Empty: all that the forge supports (`eventKinds`).
+    pub kinds: Option<Vec<String>>,
+    /// Cursor of the previous page. Without one, the first page only has the cursor to start from.
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+#[napi(object)]
 #[derive(Default)]
 pub struct JsListWorkflowRunsOptions {
     pub workflow_id: Option<String>,

@@ -8,6 +8,7 @@ pub mod credentials;
 #[cfg(feature = "diff")]
 pub mod diff;
 pub mod error;
+pub mod events;
 // Every forge but Gitly uses a part of it.
 #[cfg_attr(not(feature = "all"), allow(dead_code))]
 mod head;
@@ -49,6 +50,7 @@ pub use composite::{
 };
 pub use credentials::discover_cli_token;
 pub use error::{Error, Result};
+pub use events::{EventKind, EventPage, ForgeEvent, PollEventsOpts};
 pub use local::resolve_local_remote;
 pub use model::*;
 pub use owner::Owner;

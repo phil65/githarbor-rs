@@ -39,6 +39,10 @@ impl Repository {
         Self { inner }
     }
 
+    pub(crate) fn provider(&self) -> &dyn ForgeRepository {
+        self.inner.as_ref()
+    }
+
     pub fn forge(&self) -> ForgeKind {
         self.inner.forge()
     }

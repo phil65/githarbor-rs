@@ -124,6 +124,8 @@ beforeAll(() => {
               head_branch: "main",
               head_sha: "abc123",
               run_number: 42,
+              created_at: "2026-12-23T08:00:00Z",
+              updated_at: "2026-12-23T08:05:00Z",
             },
           ],
         });
@@ -550,6 +552,19 @@ describe("githarbor-napi", () => {
     expect(runs.length).toBe(1);
     expect(runs[0]!.id).toBe("501");
     expect(runs[0]!.conclusion).toBe("failure");
+
+    expect(repo.eventKinds).toContain("workflow_run.completed");
+    const start = await repo.pollEvents({ kinds: ["workflow_run.completed"] });
+    expect(start.events).toEqual([]);
+    expect(start.nextPollSecs).toBe(60);
+    // A cursor from when the repository had no runs yet.
+    const page = await repo.pollEvents({
+      kinds: ["workflow_run.completed"],
+      cursor: '{"v":1,"repo":"phil65/githarbor","runs":{}}',
+    });
+    expect(page.events.map((e) => e.kind)).toEqual(["workflow_run.completed"]);
+    expect(page.events[0]!.workflowRun!.conclusion).toBe("failure");
+    await expect(repo.pollEvents({ kinds: ["nope"] })).rejects.toThrow("unknown event kind");
 
     const jobs = await repo.listWorkflowJobs("501");
     expect(jobs.length).toBe(1);

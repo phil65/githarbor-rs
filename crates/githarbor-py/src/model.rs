@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use githarbor::{
     Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitBrief,
-    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide,
-    FailedJobSummary, FileContent, FileEntry, FileKind, Issue, IssueBrief, IssueState, Label,
-    LanguageStats, LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief,
+    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide, EventPage,
+    FailedJobSummary, FileContent, FileEntry, FileKind, ForgeEvent, Issue, IssueBrief, IssueState,
+    Label, LanguageStats, LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief,
     PullRequestState, RateLimit, Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary,
     ReviewLineComment, ReviewThread, StatusCheck, Tag, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind,
@@ -736,6 +736,50 @@ impl From<WorkflowRun> for PyWorkflowRun {
             updated_at: dt_opt(w.updated_at),
             started_at: dt_opt(w.started_at),
             completed_at: dt_opt(w.completed_at),
+        }
+    }
+}
+
+#[pyclass(name = "ForgeEvent", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyForgeEvent {
+    pub id: String,
+    pub kind: String,
+    pub timestamp: String,
+    pub pull_request: Option<PyPullRequest>,
+    pub workflow_run: Option<PyWorkflowRun>,
+}
+
+impl From<ForgeEvent> for PyForgeEvent {
+    fn from(e: ForgeEvent) -> Self {
+        Self {
+            id: e.id,
+            kind: e.kind.to_string(),
+            timestamp: e.timestamp.to_rfc3339(),
+            pull_request: e.pull_request.map(Into::into),
+            workflow_run: e.workflow_run.map(Into::into),
+        }
+    }
+}
+
+#[pyclass(name = "EventPage", frozen, get_all)]
+#[derive(Clone)]
+pub struct PyEventPage {
+    pub events: Vec<PyForgeEvent>,
+    pub cursor: String,
+    pub has_more: bool,
+    pub truncated: bool,
+    pub next_poll_secs: u64,
+}
+
+impl From<EventPage> for PyEventPage {
+    fn from(p: EventPage) -> Self {
+        Self {
+            events: p.events.into_iter().map(Into::into).collect(),
+            cursor: p.cursor,
+            has_more: p.has_more,
+            truncated: p.truncated,
+            next_poll_secs: p.next_poll_secs,
         }
     }
 }
@@ -1542,6 +1586,8 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRelease>()?;
     m.add_class::<PyWorkflow>()?;
     m.add_class::<PyWorkflowRun>()?;
+    m.add_class::<PyForgeEvent>()?;
+    m.add_class::<PyEventPage>()?;
     m.add_class::<PyWorkflowJob>()?;
     m.add_class::<PyWorkflowStep>()?;
     m.add_class::<PyLanguageStats>()?;

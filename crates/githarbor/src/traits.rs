@@ -1,6 +1,8 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::events::{Changes, EventSources};
 use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
     CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment,
@@ -164,6 +166,35 @@ pub trait ForgeRepository: Send + Sync {
     async fn cancel_workflow_run(&self, run_id: &str) -> Result<()>;
     async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>>;
     async fn download_workflow_artifact(&self, artifact_id: &str) -> Result<Vec<u8>>;
+
+    /// Lists the forge can give the changes of, for `Repository::poll_events`.
+    fn event_sources(&self) -> EventSources {
+        EventSources::default()
+    }
+    /// Pull requests in any state changed at or after `since`, newest change first. May have older
+    /// ones too. Stops reading pages once there are `max`.
+    async fn changed_pull_requests(
+        &self,
+        _since: Option<DateTime<Utc>>,
+        _max: usize,
+    ) -> Result<Changes<PullRequest>> {
+        Err(Error::NotSupported {
+            feature: "events",
+            forge: self.forge(),
+        })
+    }
+    /// CI runs changed at or after `since`, like `changed_pull_requests`. Where the forge sorts
+    /// them by age only, those created since then (`complete: false`).
+    async fn changed_workflow_runs(
+        &self,
+        _since: Option<DateTime<Utc>>,
+        _max: usize,
+    ) -> Result<Changes<WorkflowRun>> {
+        Err(Error::NotSupported {
+            feature: "events",
+            forge: self.forge(),
+        })
+    }
 
     async fn list_labels(&self) -> Result<Vec<Label>>;
     async fn create_label(&self, req: &CreateLabel) -> Result<Label>;

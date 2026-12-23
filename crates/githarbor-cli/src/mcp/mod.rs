@@ -38,7 +38,7 @@ use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler,
 use serde::Serialize;
 use tokio::sync::RwLock;
 
-use crate::{is_failed_run, is_terminal_run_status};
+use crate::is_failed_run;
 use heads::{HeadCheck, SeenHeads};
 
 const MAX_CACHED_HANDLES: usize = 64;
@@ -342,7 +342,7 @@ impl GitHarborMcp {
                     .await;
             }
 
-            if is_terminal_run_status(&run.status) {
+            if run.is_finished() {
                 break run;
             }
             let remaining = max_wait.saturating_sub(start.elapsed());

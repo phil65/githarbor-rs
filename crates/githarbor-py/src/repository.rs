@@ -4,22 +4,22 @@ use std::path::PathBuf;
 use githarbor::{
     CiTriageOpts, ContributorSort, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
-    DispatchWorkflow, DownloadOpts, GetLatestReleaseOpts, IssueState, IssueStateFilter,
+    DispatchWorkflow, DownloadOpts, EventKind, GetLatestReleaseOpts, IssueState, IssueStateFilter,
     ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
-    MergeMethod, MergePullRequest, Owner, PrContextOpts, PullRequestStateFilter, Repository,
-    ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset,
+    MergeMethod, MergePullRequest, Owner, PollEventsOpts, PrContextOpts, PullRequestStateFilter,
+    Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset,
 };
 use pyo3::prelude::*;
 
 use crate::error::err_to_py;
 use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCiTriage, PyCodeSearchResult, PyComment, PyCommit,
-    PyCommitStatus, PyCompareResult, PyDiffFile, PyFileContent, PyFileEntry, PyIssue, PyLabel,
-    PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction, PyRelease,
-    PyRepoInfo, PyRepoSummary, PyReviewLineComment, PyReviewThread, PyTag, PyUser, PyWorkflow,
-    PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
+    PyCommitStatus, PyCompareResult, PyDiffFile, PyEventPage, PyFileContent, PyFileEntry, PyIssue,
+    PyLabel, PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction,
+    PyRelease, PyRepoInfo, PyRepoSummary, PyReviewLineComment, PyReviewThread, PyTag, PyUser,
+    PyWorkflow, PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
 };
 
 #[pyclass(name = "Repository")]
@@ -905,6 +905,40 @@ impl PyRepository {
             repo.get_workflow_run(&run_id)
                 .await
                 .map(PyWorkflowRun::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[getter]
+    fn event_kinds(&self) -> Vec<String> {
+        let kinds = self.inner.event_kinds();
+        kinds.iter().map(ToString::to_string).collect()
+    }
+
+    #[pyo3(signature = (kinds = None, *, cursor = None, limit = None))]
+    fn poll_events<'py>(
+        &self,
+        py: Python<'py>,
+        kinds: Option<Vec<String>>,
+        cursor: Option<String>,
+        limit: Option<usize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let kinds: Vec<EventKind> = kinds
+            .unwrap_or_default()
+            .iter()
+            .map(|kind| kind.parse())
+            .collect::<Result<_, _>>()
+            .map_err(err_to_py)?;
+        let opts = PollEventsOpts {
+            kinds,
+            cursor,
+            limit,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.poll_events(&opts)
+                .await
+                .map(PyEventPage::from)
                 .map_err(err_to_py)
         })
     }

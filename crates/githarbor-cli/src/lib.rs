@@ -744,24 +744,6 @@ pub(crate) async fn open_repo(target: &str, cli: &Cli) -> githarbor::Result<Repo
     open_auto(target, build_opts(cli)).await
 }
 
-pub(crate) fn is_terminal_run_status(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "completed"
-            | "success"
-            | "failed"
-            | "failure"
-            | "canceled"
-            | "cancelled"
-            | "skipped"
-            | "timed_out"
-            | "action_required"
-            | "neutral"
-            | "stale"
-            | "startup_failure"
-    )
-}
-
 pub(crate) fn is_failed_run(status: &str, conclusion: Option<&str>) -> bool {
     let failed_word = |s: &str| {
         matches!(

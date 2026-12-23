@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::events::{Changes, EventSources};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
@@ -1310,6 +1311,69 @@ impl ForgeRepository for GitHubRepository {
             })
             .await?;
         Ok(raw.into_iter().map(GhWorkflowRun::into_model).collect())
+    }
+
+    fn event_sources(&self) -> EventSources {
+        EventSources {
+            pull_requests: true,
+            workflow_runs: true,
+        }
+    }
+
+    async fn changed_pull_requests(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<PullRequest>> {
+        let query = [
+            ("state", "all".to_string()),
+            ("sort", "updated".to_string()),
+            ("direction", "desc".to_string()),
+            ("per_page", "50".to_string()),
+        ];
+        let (raw, truncated) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/pulls"),
+                &query,
+                max,
+                |page: Vec<GhPullRequest>| page,
+                |page| page.last().is_some_and(|pr| pr.updated_at >= since),
+                |_| true,
+            )
+            .await?;
+        Ok(Changes {
+            items: raw.into_iter().map(GhPullRequest::into_model).collect(),
+            truncated,
+            complete: true,
+        })
+    }
+
+    async fn changed_workflow_runs(
+        &self,
+        since: Option<DateTime<Utc>>,
+        max: usize,
+    ) -> Result<Changes<WorkflowRun>> {
+        #[derive(Deserialize)]
+        struct RunsResp {
+            workflow_runs: Vec<GhWorkflowRun>,
+        }
+        let (raw, truncated) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/actions/runs"),
+                &[("per_page", "50".to_string())],
+                max,
+                |resp: RunsResp| resp.workflow_runs,
+                |page| page.last().is_some_and(|run| run.created_at >= since),
+                |_| true,
+            )
+            .await?;
+        Ok(Changes {
+            items: raw.into_iter().map(GhWorkflowRun::into_model).collect(),
+            truncated,
+            complete: false,
+        })
     }
 
     async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>> {

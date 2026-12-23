@@ -477,6 +477,36 @@ impl JsRepository {
             .map_err(to_napi_err)
     }
 
+    #[napi(getter)]
+    pub fn event_kinds(&self) -> Vec<String> {
+        let kinds = self.inner.event_kinds();
+        kinds.iter().map(ToString::to_string).collect()
+    }
+
+    #[napi]
+    pub async fn poll_events(
+        &self,
+        options: Option<JsPollEventsOptions>,
+    ) -> napi::Result<JsEventPage> {
+        let o = options.unwrap_or_default();
+        let kinds = o
+            .kinds
+            .unwrap_or_default()
+            .iter()
+            .map(|kind| kind.parse())
+            .collect::<Result<_>>()
+            .map_err(to_napi_err)?;
+        self.inner
+            .poll_events(&PollEventsOpts {
+                kinds,
+                cursor: o.cursor,
+                limit: o.limit.map(|v| v as usize),
+            })
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
     #[napi]
     pub async fn list_workflow_runs(
         &self,

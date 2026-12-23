@@ -14,7 +14,7 @@ Preview with `uvx zensical serve`. Links between README sections use the site's 
 ## Layout
 
 - `crates/githarbor/` — core Rust library (`error`, `model`, `url`, `local`, `http`, `traits`,
-  `repository`, `owner`, `composite`, `diff`, `workspace`, and feature-gated
+  `repository`, `owner`, `composite`, `diff`, `events` (see [EVENTS_PLAN.md](EVENTS_PLAN.md)), `workspace`, and feature-gated
   `providers/{github,gitlab,gitea,gitly,gitcafe,azure_devops,cursor_origin,tanstack_source,bitbucket}/`).
 - `crates/githarbor-cli/` — `githarbor` CLI binary + `githarbor mcp` stdio MCP server (`rmcp`,
   in `src/mcp/`).
