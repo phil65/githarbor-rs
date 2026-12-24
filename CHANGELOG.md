@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-24
+
 ### Added
 - **Commits without a checkout**: `commit_files` (TypeScript `commitFiles`) writes and deletes several
   files of a branch in one commit, on GitHub, GitLab and Gitea / Forgejo. It needs the head of the
