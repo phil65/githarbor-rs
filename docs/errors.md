@@ -7,7 +7,7 @@
 | `NotFound` | `NotFoundError` | also what many forges answer for a private repository without a token |
 | `Validation`, `InvalidUrl`, `Diff` | `ValidationError` | the arguments, the URL or the diff |
 | `NotSupported` | `NotSupportedError` | the forge cannot do this |
-| `HeadMoved` | `HeadMovedError` | [the pull request has new commits](merging.md); `expected`, `actual` |
+| `HeadMoved` | `HeadMovedError` | [the pull request or branch has new commits](merging.md); `expected`, `actual` |
 | `PartialReview` | `PartialReviewError` | [a review was written only in part](reviews.md) |
 | `Http`, `Decode`, `Io`, `LocalGit` | `GitHarborError` | connection, unexpected answer, files, the local checkout |
 

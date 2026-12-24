@@ -3,15 +3,16 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
-    CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestFromDiff,
-    CreatePullRequestReviewComment, CreateRelease, DiffFile, DispatchWorkflow, DownloadOpts,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter,
-    Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone,
-    PullRequest, RateLimit, Reaction, Release, RepoInfo, ReviewThread, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitFiles, CommitStatus,
+    CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
+    CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, DiffFile,
+    DispatchWorkflow, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats, ListCommitsOpts,
+    ListContributorsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release,
+    RepoInfo, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun,
 };
 use crate::review::check_comments;
 use crate::traits::ForgeRepository;
@@ -223,6 +224,22 @@ impl Repository {
             written.push(out_path);
         }
         Ok(written)
+    }
+
+    /// Write and delete several files of a branch in one commit (GitHub, GitLab, Gitea / Forgejo),
+    /// which is returned.
+    ///
+    /// All changes are made or none, and never over a change someone else made to one of the files
+    /// after `expected_head_sha`: that is [`Error::HeadMoved`]. GitHub refuses every commit that came
+    /// in between. GitLab, Gitea and Forgejo can only compare the files, so a commit to *other*
+    /// files that lands during the call goes in before this one: then `parents` of the result is not
+    /// `expected_head_sha`.
+    ///
+    /// Without an answer ([`Error::Http`], or [`Error::Decode`] with a 5xx status) the commit may be
+    /// there. Read the branch before you try again.
+    pub async fn commit_files(&self, req: &CommitFiles) -> Result<Commit> {
+        crate::commit_files::check(req)?;
+        self.inner.commit_files(req).await
     }
 
     pub async fn get_issue(&self, number: u64) -> Result<Issue> {

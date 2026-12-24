@@ -1,12 +1,10 @@
 //! Request plumbing shared by the repository and the owner provider: auth, paths, pagination.
 
 use std::collections::HashSet;
-use std::future::Future;
 
 use reqwest::header::HeaderMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
-use tokio::task::JoinSet;
 
 use super::types::AzList;
 use crate::error::{Error, Result};
@@ -15,9 +13,6 @@ use crate::model::{ClientOptions, ForgeKind};
 
 /// Pinned REST API version: the newest one Azure DevOps marks as released (7.2 is a preview).
 pub(super) const API_VERSION: &str = "7.1";
-
-/// Requests in flight for per-item lookups (blobs, full messages).
-const CONCURRENCY: usize = 8;
 
 pub(super) const PAGE: usize = 100;
 
@@ -177,31 +172,4 @@ pub(super) async fn paginate_skip<T: DeserializeOwned>(
         }
         skip += count;
     }
-}
-
-/// Run `f` over `items` with bounded concurrency, keeping the order; the first error wins.
-pub(super) async fn map_concurrent<T, R, F, Fut>(items: Vec<T>, f: F) -> Result<Vec<R>>
-where
-    R: Send + 'static,
-    F: Fn(T) -> Fut,
-    Fut: Future<Output = Result<R>> + Send + 'static,
-{
-    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
-    let mut pending = items.into_iter().enumerate();
-    let mut running = JoinSet::new();
-    loop {
-        while running.len() < CONCURRENCY {
-            let Some((index, item)) = pending.next() else {
-                break;
-            };
-            let task = f(item);
-            running.spawn(async move { (index, task.await) });
-        }
-        let Some(joined) = running.join_next().await else {
-            break;
-        };
-        let (index, result) = joined.map_err(|e| Error::Io(std::io::Error::other(e)))?;
-        results[index] = Some(result?);
-    }
-    Ok(results.into_iter().flatten().collect())
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -6,6 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::commit_files::confirm_branch;
+use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, last_change};
 use crate::head::{confirm_if_expected, explain_refusal};
@@ -14,21 +16,27 @@ use crate::http::{
     graphql_errors, header_map, resolve_token, retry_at_from_headers,
 };
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
-    IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review, ReviewEvent,
-    ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
-    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
+    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
+    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review,
+    ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
+    normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
+
+/// Bytes of text that go into the request for a tree. Everything else is uploaded file by file.
+const MAX_INLINE: usize = 5 * 1024 * 1024;
+/// How GitHub refuses to move a branch to a commit that is not on top of it.
+const NOT_FAST_FORWARD: &str = "not a fast forward";
 
 fn github_headers() -> reqwest::header::HeaderMap {
     header_map(&[
@@ -119,6 +127,43 @@ impl GitHubRepository {
             Some(errors) => Err(graphql_error(operation, errors, &headers)),
             None => Ok(resp),
         }
+    }
+
+    /// Kind and mode of what is at `path`, read directory by directory: a recursive listing is cut
+    /// for large repositories.
+    async fn tree_entry(
+        &self,
+        trees: &mut HashMap<String, Vec<GhGitTreeEntry>>,
+        root: &str,
+        path: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let mut tree = root.to_string();
+        let mut names = path.split('/').peekable();
+        while let Some(name) = names.next() {
+            if !trees.contains_key(&tree) {
+                let api_path = self.repo_path(&format!("/git/trees/{tree}"));
+                let resp: GhGitTreeResp = self.http.get_json(&api_path, &[]).await?;
+                if resp.truncated {
+                    return Err(Error::Validation(format!(
+                        "the directory of '{path}' has too many files for GitHub to list"
+                    )));
+                }
+                trees.insert(tree.clone(), resp.tree);
+            }
+            let Some(entry) = trees[&tree].iter().find(|e| e.path == name) else {
+                return Ok(None);
+            };
+            if names.peek().is_none() {
+                return Ok(Some((entry.kind.clone(), entry.mode.clone())));
+            }
+            if entry.kind != "tree" {
+                return Err(Error::Validation(format!(
+                    "'{path}' is inside of '{name}', which is not a directory"
+                )));
+            }
+            tree = entry.sha.clone();
+        }
+        Ok(None)
     }
 
     /// Comments of a list of the whole repository, by creation.
@@ -2366,6 +2411,119 @@ impl ForgeRepository for GitHubRepository {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         self.http.request_json(method, path, body).await
+    }
+
+    async fn commit_files(&self, req: &CommitFiles) -> Result<Commit> {
+        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        let parent: GhGitCommit = self
+            .http
+            .get_json(&self.repo_path(&format!("/git/commits/{head}")), &[])
+            .await?;
+
+        // The API replaces whatever is at a path, a whole directory too, and takes the mode from us.
+        let mut trees = HashMap::new();
+        let mut entries = Vec::with_capacity(req.changes.len());
+        let mut blobs = Vec::new();
+        let mut inline = 0;
+        for change in &req.changes {
+            let path = change.path();
+            let existing = self.tree_entry(&mut trees, &parent.tree.sha, path).await?;
+            if let Some((kind, _)) = &existing
+                && kind != "blob"
+            {
+                return Err(Error::Validation(format!(
+                    "'{path}' is a directory or submodule, not a file"
+                )));
+            }
+            let mut entry = GhNewTreeEntry {
+                path: path.to_string(),
+                mode: "100644",
+                r#type: "blob",
+                data: GhNewTreeData::Sha { sha: None },
+            };
+            match change {
+                FileChange::Delete { .. } if existing.is_none() => {
+                    return Err(Error::Validation(format!(
+                        "cannot delete '{path}': there is no such file"
+                    )));
+                }
+                FileChange::Delete { .. } => {}
+                FileChange::Write { content, .. } => {
+                    if existing.is_some_and(|(_, mode)| mode.as_deref() == Some("100755")) {
+                        entry.mode = "100755";
+                    }
+                    match std::str::from_utf8(content) {
+                        Ok(text) if inline + text.len() <= MAX_INLINE && !text.contains('\0') => {
+                            inline += text.len();
+                            entry.data = GhNewTreeData::Content {
+                                content: text.to_string(),
+                            };
+                        }
+                        _ => blobs.push((entries.len(), BASE64.encode(content))),
+                    }
+                }
+            }
+            entries.push(entry);
+        }
+
+        let blobs = map_concurrent(blobs, |(index, content)| {
+            let http = self.http.clone();
+            let path = self.repo_path("/git/blobs");
+            async move {
+                let body = serde_json::json!({ "content": content, "encoding": "base64" });
+                let blob: GhShaRef = http.post_json(&path, &body).await?;
+                Ok((index, blob.sha))
+            }
+        })
+        .await?;
+        for (index, sha) in blobs {
+            entries[index].data = GhNewTreeData::Sha { sha: Some(sha) };
+        }
+
+        let tree: GhShaRef = self
+            .http
+            .post_json(
+                &self.repo_path("/git/trees"),
+                &serde_json::json!({ "base_tree": parent.tree.sha, "tree": entries }),
+            )
+            .await?;
+        let commit: GhGitCommit = self
+            .http
+            .post_json(
+                &self.repo_path("/git/commits"),
+                &serde_json::json!({
+                    "message": req.message, "tree": tree.sha, "parents": [&head]
+                }),
+            )
+            .await?;
+
+        // Nothing is visible before this. Without `force` the branch only moves to a descendant of
+        // its head, and the parent of the commit is the head it is meant for.
+        let ref_path = self.repo_path(&format!(
+            "/git/refs/heads/{}",
+            encode_file_path(&req.branch)
+        ));
+        let moved: Result<serde_json::Value> = self
+            .http
+            .patch_json(
+                &ref_path,
+                &serde_json::json!({ "sha": commit.sha, "force": false }),
+            )
+            .await;
+        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        match moved {
+            Ok(_) => {}
+            // No answer: the branch says whether it worked.
+            Err(err @ (Error::Http(_) | Error::Decode { .. })) => {
+                if current.await.ok().flatten().as_deref() != Some(commit.sha.as_str()) {
+                    return Err(err);
+                }
+            }
+            refused => {
+                explain_refusal(refused, Some(&head), Some(NOT_FAST_FORWARD), current).await?;
+            }
+        }
+        Ok(commit.into_model())
     }
 
     async fn upsert_file(

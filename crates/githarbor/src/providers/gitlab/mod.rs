@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
+use crate::commit_files::confirm_branch;
+use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
@@ -15,17 +17,17 @@ use crate::http::{
     encode_segment as encode_id, graphql_errors, resolve_token,
 };
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
-    IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
-    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
-    WorkflowJob, WorkflowRun, normalize_reaction_content,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
+    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
+    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo,
+    ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
+    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
+    WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1962,6 +1964,78 @@ impl ForgeRepository for GitLabRepository {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         self.http.request_json(method, path, body).await
+    }
+
+    async fn commit_files(&self, req: &CommitFiles) -> Result<Commit> {
+        #[derive(Serialize)]
+        struct Action {
+            action: &'static str,
+            file_path: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            encoding: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            last_commit_id: Option<String>,
+        }
+        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        // GitLab does not compare the head of the branch, only the last commit of each file.
+        let actions = map_concurrent(req.changes.clone(), |change| {
+            let http = self.http.clone();
+            let api_path =
+                self.project_path(&format!("/repository/files/{}", encode_id(change.path())));
+            let query = [("ref", head.clone())];
+            async move {
+                let existing: Option<GlRepoFile> = match http.get_json(&api_path, &query).await {
+                    Ok(file) => Some(file),
+                    Err(Error::NotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                let exists = existing.is_some();
+                let last_commit_id = match existing {
+                    Some(file) => Some(file.last_commit_id.ok_or_else(|| Error::Decode {
+                        context: format!("file '{}'", change.path()),
+                        message: "missing last_commit_id".to_string(),
+                    })?),
+                    None => None,
+                };
+                Ok(match change {
+                    FileChange::Write { path, content } => Action {
+                        action: if exists { "update" } else { "create" },
+                        file_path: path,
+                        content: Some(BASE64.encode(content)),
+                        encoding: Some("base64"),
+                        last_commit_id,
+                    },
+                    FileChange::Delete { path } if !exists => {
+                        return Err(Error::Validation(format!(
+                            "cannot delete '{path}': there is no such file"
+                        )));
+                    }
+                    FileChange::Delete { path } => Action {
+                        action: "delete",
+                        file_path: path,
+                        content: None,
+                        encoding: None,
+                        last_commit_id,
+                    },
+                })
+            }
+        })
+        .await?;
+        let committed: Result<GlCommit> = self
+            .http
+            .post_json(
+                &self.project_path("/repository/commits"),
+                &serde_json::json!({
+                    "branch": req.branch, "commit_message": req.message, "actions": actions
+                }),
+            )
+            .await;
+        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        explain_refusal(committed, Some(&head), None, current)
+            .await
+            .map(GlCommit::into_model)
     }
 
     async fn upsert_file(

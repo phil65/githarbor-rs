@@ -316,6 +316,46 @@ pub(super) struct GtContentFile {
     pub(super) download_url: Option<String>,
 }
 
+/// What is at a path.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum GtContents {
+    File(GtShaRef),
+    Directory(#[allow(dead_code)] Vec<serde::de::IgnoredAny>),
+}
+
+/// Answer to a change of several files.
+#[derive(Deserialize)]
+pub(super) struct GtFilesResponse {
+    pub(super) commit: GtFileCommit,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GtFileCommit {
+    pub(super) sha: String,
+    pub(super) parents: Option<Vec<GtShaRef>>,
+    pub(super) html_url: Option<String>,
+    #[serde(flatten)]
+    pub(super) commit: GtCommitInner,
+}
+
+impl GtFileCommit {
+    pub(super) fn into_model(self) -> Commit {
+        GtCommit {
+            sha: self.sha,
+            commit: self.commit,
+            author: None,
+            committer: None,
+            parents: self.parents,
+            html_url: self.html_url,
+            created: None,
+            stats: None,
+            files: None,
+        }
+        .into_model()
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct GtContentEntry {
     pub(super) name: String,

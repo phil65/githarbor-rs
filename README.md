@@ -38,7 +38,7 @@ Documentation: <https://phil65.github.io/githarbor-rs/> · Rust API: <https://do
   (`list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `watch-run`, workflow artifacts,
   `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit statuses,
   repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
-  cross-forge `create_pull_request_from_diff`, and a raw `request_json` escape hatch.
+  cross-forge `create_pull_request_from_diff`, multi-file `commit_files`, and a raw `request_json` escape hatch.
 
 <!-- --8<-- [end:highlights] -->
 
@@ -247,6 +247,43 @@ before the write, and a push within that moment (one or two requests) goes unnot
 | Gitly | no merges | `NotSupported`: it reports no head commit |
 
 <!-- --8<-- [end:merging] -->
+
+### Commits without a checkout
+
+<!-- --8<-- [start:commits] -->
+
+`commit_files` writes and deletes several files of a branch in one commit, through the API of the forge. All
+of it happens or nothing. `expected_head_sha` is the commit that was read; when the branch has moved on, the
+call fails with `Error::HeadMoved` (Python `HeadMovedError`, TypeScript `code: "Cancelled"`).
+
+```python
+head = (await repo.get_branch("main")).sha
+commit = await repo.commit_files(
+    "main", head, "Sync notes",
+    write={"notes/a.md": "# A\n", "logo.png": Path("logo.png").read_bytes()},
+    delete=["notes/old.md"],
+)
+```
+
+```typescript
+const head = (await repo.getBranch("main")).sha;
+const commit = await repo.commitFiles({
+  branch: "main", expectedHeadSha: head, message: "Sync notes",
+  write: { "notes/a.md": "# A\n", "logo.png": await readFile("logo.png") },
+  delete: ["notes/old.md"],
+});
+```
+
+| Forge | A push during the call |
+|---|---|
+| GitHub | always refused |
+| GitLab, Gitea / Forgejo | refused when it changed one of the files; a push to other files stays, and the new commit goes on top (`parents` tells) |
+| Others | `NotSupported` |
+
+Deleting a file that is not there is an error, and so is a file where the branch has a directory. When the
+answer is lost (a timeout, for example), the commit may be there: read the branch before you try again.
+
+<!-- --8<-- [end:commits] -->
 
 ### Reviews with line comments
 

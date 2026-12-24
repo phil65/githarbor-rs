@@ -885,3 +885,85 @@ def test_open_workspace_on_current_repo() -> None:
     st = ws.status()
     assert st.head_sha is not None
     assert isinstance(ws.local_branches(), list)
+
+
+class _CommitHandler(BaseHTTPRequestHandler):
+    """A GitHub repository whose branch `main` is at `head`."""
+
+    head = "a" * 40
+    writes: dict[str, dict]
+
+    def _answer(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        route = self.path.removeprefix("/repos/phil65/notes")
+        if body is not None:
+            type(self).writes[route] = body
+        answers = {
+            "/branches/main": {
+                "name": "main",
+                "commit": {"sha": self.head, "commit": {"message": "Start"}},
+            },
+            f"/git/commits/{self.head}": {
+                "sha": self.head,
+                "message": "Start",
+                "tree": {"sha": "root"},
+            },
+            "/git/trees/root": {
+                "tree": [{"path": "old.md", "mode": "100644", "type": "blob", "sha": "b1"}]
+            },
+            "/git/blobs": {"sha": "blob"},
+            "/git/trees": {"sha": "tree"},
+            "/git/commits": {
+                "sha": "c" * 40,
+                "message": "Sync",
+                "tree": {"sha": "tree"},
+                "parents": [{"sha": self.head}],
+            },
+            "/git/refs/heads/main": {"ref": "refs/heads/main", "object": {"sha": "c" * 40}},
+        }
+        data = json.dumps(answers.get(route, {"message": "Not Found"})).encode()
+        self.send_response(200 if route in answers else 404)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = do_PATCH = _answer
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+async def test_commit_files() -> None:
+    _CommitHandler.writes = {}
+    server = HTTPServer(("127.0.0.1", 0), _CommitHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    repo = githarbor_rs.open("https://github.com/phil65/notes", base_url=url, token="test-tok")
+    try:
+        commit = await repo.commit_files(
+            "main",
+            "a" * 40,
+            "Sync",
+            write={"b.bin": b"\xff", "a.md": "# Ä\n"},
+            delete=["old.md"],
+        )
+        assert commit.sha == "c" * 40
+        assert commit.parents == ["a" * 40]
+        files = {file["path"]: file for file in _CommitHandler.writes["/git/trees"]["tree"]}
+        assert files["a.md"]["content"] == "# Ä\n"
+        assert files["b.bin"]["sha"] == "blob"
+        assert files["old.md"]["sha"] is None
+        assert _CommitHandler.writes["/git/blobs"]["content"] == "/w=="
+
+        _CommitHandler.writes = {}
+        with pytest.raises(githarbor_rs.HeadMovedError, match="the branch") as moved:
+            await repo.commit_files("main", "b" * 40, "Sync", write={"a.md": ""})
+        assert moved.value.actual == "a" * 40
+        with pytest.raises(githarbor_rs.ValidationError):
+            await repo.commit_files("main", "a" * 40, "Sync")
+        with pytest.raises(TypeError):
+            await repo.commit_files("main", "a" * 40, "Sync", write={"a.md": 1})
+        assert _CommitHandler.writes == {}
+    finally:
+        server.shutdown()
