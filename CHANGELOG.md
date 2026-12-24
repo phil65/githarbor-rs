@@ -12,6 +12,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   files of a branch in one commit, on GitHub, GitLab and Gitea / Forgejo. It needs the head of the
   branch that was read, and fails with `HeadMoved` instead of overwriting someone else's change.
 
+### Security
+- **MCP server**: an explicit `--token` was sent to the host of another remote when a workspace tool
+  named one (`remote`), or a checkout with such a remote (`path`). It now goes only to the scheme, host and
+  port of the default repository, for every tool. Only servers with `--token` and without `--base-url` were
+  affected, not tokens from environment variables or from the logins of `gh`, `glab`, `tea` and `src`.
+
 ### Fixed
 - `create_pr_from_local_diff` failed when the change added or renamed a file, or filled an empty one.
   `local_diff` now gives the range of an empty side as `0,0`, like Git.
@@ -30,7 +36,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - GitLab: `RepoInfo.name` was the display name of a project. It is now the name in the URL, as on the
   other forges, so that a listed project can be opened or deleted by it.
+- MCP server: the host that `--token` is for is read once, when the server starts. Without a repository
+  there, the token is not used, and the server says so on stderr.
 - Rust: `Changes` has the new field `older`.
+- Rust: `ClientOptions` has the new field `token_origin` (`with_token_origin`), which binds the explicit
+  token to one scheme, host and port, and `url::api_base_url` tells where the API of a URL is.
 
 ## [0.14.0] - 2026-12-23
 

@@ -117,6 +117,7 @@ pub async fn open_auto(target: &str, opts: ClientOptions) -> Result<Repository> 
 /// Open a remote repository from an HTTPS or SSH URL.
 pub fn open_url(raw_url: &str, opts: ClientOptions) -> Result<Repository> {
     let repo_ref = parse_repo_url(raw_url, &opts)?;
+    let opts = opts.for_api(&repo_ref.api_base_url);
     build_repository(repo_ref, &opts)
 }
 
@@ -133,6 +134,7 @@ pub fn open_local(
 /// Open a remote owner (user, organization, or group) from its URL.
 pub fn open_owner(raw_url: &str, opts: ClientOptions) -> Result<Owner> {
     let owner_ref = parse_owner_url(raw_url, &opts)?;
+    let opts = opts.for_api(&owner_ref.api_base_url);
     build_owner(owner_ref, &opts)
 }
 

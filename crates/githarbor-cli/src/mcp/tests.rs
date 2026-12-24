@@ -610,7 +610,7 @@ async fn mcp_resources_prompts_watch_and_new_tools_work() {
 }
 
 #[tokio::test]
-async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
+async fn mcp_decodes_file_resources_and_reports_tool_errors() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -637,27 +637,7 @@ async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
         .mount(&server)
         .await;
 
-    // 1. Token scoping strips explicit --token when target host differs from default_repo host.
-    let scoped_mcp = GitHarborMcp::new(
-        Some("https://github.com/phil65/githarbor".into()),
-        ClientOptions::default()
-            .with_token("ghp_topsecret")
-            .with_cli_credentials(false),
-    );
-    assert!(
-        scoped_mcp
-            .opts_for_target("https://github.com/other/repo")
-            .token
-            .is_some()
-    );
-    assert!(
-        scoped_mcp
-            .opts_for_target("https://gitlab.attacker.example/a/b")
-            .token
-            .is_none()
-    );
-
-    // 2. Resource percent-decoding and binary blob response.
+    // 1. Resource percent-decoding and binary blob response.
     let mcp = GitHarborMcp::new(
         Some("https://github.com/phil65/githarbor".into()),
         ClientOptions::default()
@@ -680,7 +660,7 @@ async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
         rmcp::model::ResourceContents::BlobResourceContents { blob, .. } if blob == "/+8A"
     ));
 
-    // 3. request_json rejects absolute URLs and surfaces tool failures as `isError: true`
+    // 2. request_json rejects absolute URLs and surfaces tool failures as `isError: true`
     //    `CallToolResult`s (not JSON-RPC protocol errors).
     let res = mcp
         .request_json(Parameters(RawRequestParam {
@@ -704,7 +684,7 @@ async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
         other => panic!("expected CallToolResponse::Complete, got {other:?}"),
     }
 
-    // 4. Forge API errors (e.g. 404 Not Found) also map to `CallToolResult { isError: true }`.
+    // 3. Forge API errors (e.g. 404 Not Found) also map to `CallToolResult { isError: true }`.
     let not_found_res = mcp
         .get_issue(Parameters(NumberParam {
             repo: None,
@@ -721,4 +701,149 @@ async fn mcp_scopes_explicit_token_and_decodes_file_resources() {
         }
         other => panic!("expected CallToolResponse::Complete, got {other:?}"),
     }
+}
+
+/// A Git directory with these remotes, as far as it is needed to open it.
+fn write_git_dir(dir: &std::path::Path, remotes: &[(&str, &str)]) {
+    for sub in ["objects", "refs"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(dir.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+    write_git_config(dir, remotes);
+}
+
+fn write_git_config(dir: &std::path::Path, remotes: &[(&str, &str)]) {
+    let mut config = String::from("[core]\n\trepositoryformatversion = 0\n");
+    for (name, url) in remotes {
+        config.push_str(&format!("[remote \"{name}\"]\n\turl = {url}\n"));
+    }
+    std::fs::write(dir.join("config"), config).unwrap();
+}
+
+/// The `Authorization` headers a server got since the last call. At least one request is expected.
+async fn take_tokens(server: &MockServer, what: &str) -> Vec<String> {
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests.is_empty(), "no request: {what}");
+    server.reset().await;
+    requests
+        .iter()
+        .filter_map(|r| r.headers.get("authorization"))
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn mcp_sends_an_explicit_token_only_to_the_host_it_is_for() {
+    let home = MockServer::start().await;
+    let other = MockServer::start().await;
+    let home_url = home.uri();
+    let port = other.address().port();
+
+    // Another host, and the same host with another port.
+    for other_url in [
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1:{port}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let origin = format!("{home_url}/acme/tool.git");
+        let fork = format!("{home_url}/someone/tool.git");
+        let elsewhere = format!("{other_url}/acme/tool.git");
+        write_git_dir(
+            &root.join(".git"),
+            &[
+                ("origin", &origin),
+                ("fork", &fork),
+                ("elsewhere", &elsewhere),
+            ],
+        );
+        // A bare repository in the checkout, with remotes of its own.
+        let bare = root.join("docs/bare");
+        write_git_dir(&bare, &[("origin", &origin), ("elsewhere", &elsewhere)]);
+        // Not a repository, although it has a configuration: the checkout around it is opened.
+        let config_only = root.join("docs/config-only");
+        std::fs::create_dir_all(&config_only).unwrap();
+        std::fs::write(config_only.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        write_git_config(&config_only, &[("elsewhere", &origin)]);
+
+        let root = root.to_str().unwrap();
+        let mcp = GitHarborMcp::new(
+            Some(root.into()),
+            ClientOptions::default()
+                .with_forge(ForgeKind::Gitea)
+                .with_token("for-home")
+                .with_cli_credentials(false)
+                .with_max_retries(0),
+        );
+        let workspace = |path: Option<&str>, remote: Option<&str>| {
+            Parameters(WorkspaceParam {
+                path: path.map(Into::into),
+                remote: remote.map(Into::into),
+            })
+        };
+
+        for (path, remote) in [
+            (None, None),
+            (None, Some("fork")),
+            (bare.to_str(), Some("origin")),
+        ] {
+            let _ = mcp.workspace_current_pr(workspace(path, remote)).await;
+            let tokens = take_tokens(&home, &format!("{path:?} {remote:?}")).await;
+            assert_eq!(tokens, ["token for-home"], "{path:?} {remote:?}");
+        }
+
+        for (path, remote) in [
+            (None, Some("elsewhere")),
+            (bare.to_str(), Some("elsewhere")),
+            (config_only.to_str(), Some("elsewhere")),
+        ] {
+            let _ = mcp.workspace_current_pr(workspace(path, remote)).await;
+            let tokens = take_tokens(&other, &format!("{path:?} {remote:?}")).await;
+            assert!(tokens.is_empty(), "{path:?} {remote:?}: {tokens:?}");
+        }
+        let _ = mcp
+            .get_repo_info(Parameters(RepoParam {
+                repo: Some(elsewhere.clone()),
+            }))
+            .await;
+        assert!(take_tokens(&other, "get_repo_info").await.is_empty());
+        let _ = mcp
+            .get_owner_user(Parameters(OwnerParam {
+                owner_url: format!("{other_url}/acme"),
+            }))
+            .await;
+        assert!(take_tokens(&other, "get_owner_user").await.is_empty());
+
+        // The host was read at the start: a changed checkout does not move the token.
+        write_git_config(
+            &std::path::Path::new(root).join(".git"),
+            &[("origin", &elsewhere)],
+        );
+        let _ = mcp
+            .get_repo_info(Parameters(RepoParam {
+                repo: Some(format!("{root}/.")),
+            }))
+            .await;
+        assert!(take_tokens(&other, "changed checkout").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mcp_does_not_use_an_explicit_token_without_a_known_host() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_git_dir(dir.path(), &[]);
+    let mcp = GitHarborMcp::new(
+        dir.path().to_str().map(Into::into),
+        ClientOptions::default()
+            .with_forge(ForgeKind::Gitea)
+            .with_token("for-nobody")
+            .with_cli_credentials(false),
+    );
+    let _ = mcp
+        .get_repo_info(Parameters(RepoParam {
+            repo: Some(format!("{}/acme/tool", server.uri())),
+        }))
+        .await;
+    assert!(take_tokens(&server, "get_repo_info").await.is_empty());
 }

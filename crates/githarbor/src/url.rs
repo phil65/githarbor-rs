@@ -573,6 +573,25 @@ pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
     })
 }
 
+/// Base URL of the API that serves a repository or owner URL. Sends no request: for a host whose
+/// forge is not known it is the origin of the host, where [`crate::open_auto`] looks for the API.
+pub fn api_base_url(raw: &str, opts: &ClientOptions) -> Result<String> {
+    if let Some(ref base) = opts.base_url {
+        return Ok(base.trim_end_matches('/').to_string());
+    }
+    let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
+    let (host, hwp) = host_with_port(&url)?;
+    Ok(match detect_forge(&host, opts.forge) {
+        Ok((ForgeKind::AzureDevOps, is_default)) => {
+            azure_devops_bases(&host, &hwp, web_scheme(&url, is_default), opts).2
+        }
+        Ok((forge, is_default)) => {
+            default_api_base(forge, web_scheme(&url, is_default), &hwp, is_default)
+        }
+        Err(_) => format!("{}://{hwp}", web_scheme(&url, false)),
+    })
+}
+
 /// Extract `(scheme, host_with_port)` from a repository or owner URL for forge probing.
 pub(crate) fn extract_origin(raw: &str) -> Result<(String, String)> {
     let url = parse_git_url(raw)?;
@@ -605,6 +624,44 @@ mod tests {
         let ssh_scheme = parse_repo_url("ssh://git@github.com/phil65/githarbor", &opts).unwrap();
         assert_eq!(ssh_scheme.owner, "phil65");
         assert_eq!(ssh_scheme.name, "githarbor");
+    }
+
+    #[test]
+    fn api_base_url_is_where_the_repository_is_opened() {
+        let base = |url: &str, opts: &ClientOptions| api_base_url(url, opts).unwrap();
+        let opts = ClientOptions::default();
+        for url in [
+            "https://github.com/o/r",
+            "http://www.github.com/o/r",
+            "git@github.com:o/r.git",
+            "https://gitlab.com/g/s/r",
+            "https://codeberg.org/o/r",
+            "https://git.cafe/o/r",
+            "https://acme.visualstudio.com/p/_git/r",
+            "git@ssh.dev.azure.com:v3/acme/p/r",
+            "https://cursor.com/codebase/o/r",
+            "https://source.tanstack.com/@o/r",
+            "git@bitbucket.org:o/r.git",
+            "http://gitlab.corp.example:8080/o/r",
+            "ssh://git@gitea.corp.example:2222/o/r",
+        ] {
+            let opened = parse_repo_url(url, &opts).unwrap().api_base_url;
+            assert_eq!(base(url, &opts), opened, "{url}");
+        }
+        assert_eq!(
+            base("https://github.com/o", &opts),
+            "https://api.github.com"
+        );
+        // The forge is not known yet, the origin is.
+        assert_eq!(
+            base("http://git.corp.example:3000/o/r", &opts),
+            "http://git.corp.example:3000"
+        );
+        let mirror = opts.with_base_url("https://mirror.example/api/");
+        assert_eq!(
+            base("https://github.com/o/r", &mirror),
+            "https://mirror.example/api"
+        );
     }
 
     #[test]

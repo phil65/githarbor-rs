@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -81,6 +82,8 @@ pub struct Capabilities {
 #[derive(Clone)]
 pub struct ClientOptions {
     pub token: Option<SecretString>,
+    /// See [`ClientOptions::with_token_origin`].
+    pub token_origin: Option<String>,
     pub forge: Option<ForgeKind>,
     pub base_url: Option<String>,
     pub timeout: Duration,
@@ -94,6 +97,7 @@ impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             token: None,
+            token_origin: None,
             forge: None,
             base_url: None,
             timeout: Duration::from_secs(30),
@@ -109,6 +113,7 @@ impl fmt::Debug for ClientOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientOptions")
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_origin", &self.token_origin)
             .field("forge", &self.forge)
             .field("base_url", &self.base_url)
             .field("timeout", &self.timeout)
@@ -136,6 +141,34 @@ impl ClientOptions {
     pub fn with_secret_token(mut self, token: SecretString) -> Self {
         self.token = Some(token);
         self
+    }
+
+    /// Bind the explicit token to the scheme, host and port of `url`, an API base URL such as
+    /// [`crate::url::api_base_url`] returns.
+    ///
+    /// The `open*` functions then use the token only for a repository or owner whose API is there.
+    /// Anything else is opened as if no token had been passed. For callers that open targets they
+    /// did not choose themselves.
+    #[must_use]
+    pub fn with_token_origin(mut self, url: impl Into<String>) -> Self {
+        self.token_origin = Some(url.into());
+        self
+    }
+
+    /// These options for requests to `api_base_url`: without the token if it is bound to another
+    /// origin.
+    pub(crate) fn for_api(&self, api_base_url: &str) -> Cow<'_, Self> {
+        match self.token_origin {
+            Some(ref origin)
+                if self.token.is_some() && !crate::http::same_origin(origin, api_base_url) =>
+            {
+                Cow::Owned(Self {
+                    token: None,
+                    ..self.clone()
+                })
+            }
+            _ => Cow::Borrowed(self),
+        }
     }
 
     #[must_use]

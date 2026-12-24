@@ -1593,7 +1593,7 @@ fn is_retryable_err(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect()
 }
 
-fn same_origin(base: &str, candidate: &str) -> bool {
+pub(crate) fn same_origin(base: &str, candidate: &str) -> bool {
     let Ok(a) = url::Url::parse(base) else {
         return false;
     };
@@ -2526,6 +2526,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.expose_secret(), "custom-tok");
+    }
+
+    #[test]
+    fn a_bound_token_is_for_one_scheme_host_and_port() {
+        let opts = ClientOptions::default()
+            .with_token("tok")
+            .with_token_origin("https://git.corp.example/api/v1");
+        let has_token = |url: &str| opts.for_api(url).token.is_some();
+        assert!(has_token("https://git.corp.example/api/v1"));
+        assert!(has_token("https://git.corp.example:443/api/v4"));
+        assert!(!has_token("https://other.example/api/v1"));
+        assert!(!has_token("https://git.corp.example.other.example/api/v1"));
+        assert!(!has_token("https://git.corp.example:8443/api/v1"));
+        assert!(!has_token("http://git.corp.example/api/v1"));
+        assert!(!has_token("http://git.corp.example:443/api/v1"));
+        assert!(!has_token(""));
+
+        let nowhere = ClientOptions::default()
+            .with_token("tok")
+            .with_token_origin("");
+        assert!(nowhere.for_api("https://git.corp.example").token.is_none());
+        let unbound = ClientOptions::default().with_token("tok");
+        assert!(unbound.for_api("https://other.example").token.is_some());
     }
 
     #[test]

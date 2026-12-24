@@ -21,7 +21,9 @@ with the [command line tool](cli.md). For a client with the usual JSON configura
 | `--read-only` | only the tools that write nothing |
 
 The [options of every command](cli.md#options-of-every-command) work too. A `--token` is only sent to the
-host of `--repo`, also when a call names a repository somewhere else (with `--base-url`, to that URL).
+host of `--repo` (the same scheme and port too), also when a call names a repository, a checkout or a remote
+somewhere else; with `--base-url`, only to that URL. The host is read once, when the server starts. If there
+is no repository then, the token is not used.
 
 ## Toolsets
 

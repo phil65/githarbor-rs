@@ -176,6 +176,7 @@ pub struct McpConfig {
 #[derive(Clone)]
 pub struct GitHarborMcp {
     default_repo: Option<String>,
+    /// An explicit token in here is bound to its host, see [`bind_token`].
     base_opts: ClientOptions,
     repos: RepoCache,
     workspaces: WorkspaceCache,
@@ -213,8 +214,8 @@ impl GitHarborMcp {
         }
 
         Self {
+            base_opts: bind_token(default_repo.as_deref(), base_opts),
             default_repo,
-            base_opts,
             repos: Arc::new(RwLock::new(HashMap::new())),
             workspaces: Arc::new(RwLock::new(HashMap::new())),
             seen_heads: SeenHeads::default(),
@@ -227,22 +228,6 @@ impl GitHarborMcp {
         self.tool_router.list_all()
     }
 
-    /// Scope an explicit `--token` to the host of `default_repo` (when `base_url` is unset) so
-    /// per-call `repo` / `owner_url` overrides cannot exfiltrate the configured token to another host.
-    fn opts_for_target(&self, target: &str) -> ClientOptions {
-        let mut opts = self.base_opts.clone();
-        if opts.token.is_none() || opts.base_url.is_some() {
-            return opts;
-        }
-        let default_target = self.default_repo.as_deref().unwrap_or(".");
-        let allowed_host = extract_target_host(default_target);
-        let target_host = extract_target_host(target);
-        if allowed_host.is_none() || target_host != allowed_host {
-            opts.token = None;
-        }
-        opts
-    }
-
     pub(crate) async fn resolve_repo(
         &self,
         repo_arg: Option<&str>,
@@ -251,8 +236,7 @@ impl GitHarborMcp {
         if let Some(cached) = self.repos.read().await.get(target).cloned() {
             return Ok(cached);
         }
-        let opts = self.opts_for_target(target);
-        let repo = open_auto(target, opts)
+        let repo = open_auto(target, self.base_opts.clone())
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let mut cache = self.repos.write().await;
@@ -279,8 +263,7 @@ impl GitHarborMcp {
         if let Some(cached) = self.workspaces.read().await.get(&key).cloned() {
             return Ok(cached);
         }
-        let opts = self.opts_for_target(path);
-        let ws = open_workspace_auto(path, remote, opts)
+        let ws = open_workspace_auto(path, remote, self.base_opts.clone())
             .await
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let mut cache = self.workspaces.write().await;
@@ -388,22 +371,32 @@ impl GitHarborMcp {
     }
 }
 
-fn extract_target_host(target: &str) -> Option<String> {
-    let raw = if githarbor::local::looks_like_local_path(target) {
-        githarbor::resolve_local_remote(target, None).ok()?
-    } else {
-        target.trim().to_string()
-    };
-    if !raw.contains("://")
-        && let Some((user_host, _)) = raw.split_once(':')
-        && let Some((_, host)) = user_host.split_once('@')
-        && !host.is_empty()
-    {
-        return Some(host.to_ascii_lowercase());
+/// Bind an explicit `--token` to the API of `default_repo` (when `base_url` is unset), so that a
+/// tool call that names another repository, owner, checkout or remote cannot send it elsewhere.
+///
+/// Read once: a checkout that changes later does not move the token. Without a known repository
+/// there is no host to trust, and the token is not used.
+fn bind_token(default_repo: Option<&str>, opts: ClientOptions) -> ClientOptions {
+    if opts.token.is_none() || opts.base_url.is_some() || opts.token_origin.is_some() {
+        return opts;
     }
-    url::Url::parse(&raw)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    let target = default_repo.unwrap_or(".");
+    let api = if githarbor::local::looks_like_local_path(target) {
+        githarbor::resolve_local_remote(target, None)
+    } else {
+        Ok(target.to_string())
+    }
+    .and_then(|url| githarbor::url::api_base_url(&url, &opts));
+    match api {
+        Ok(api) => opts.with_token_origin(api),
+        Err(err) => {
+            eprintln!("warning: --token is not used, as no host is known for it: {err}");
+            ClientOptions {
+                token: None,
+                ..opts
+            }
+        }
+    }
 }
 
 fn truncate_utf8_with_notice(text: String, max_bytes: usize) -> String {
@@ -2199,7 +2192,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<OwnerParam>,
     ) -> Result<String, ToolError> {
-        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
             .map_err(|e| ToolError::new(e.to_string()))?;
         let user = owner.get_user().await.map_err(map_err)?;
         to_tool_json(&user)
@@ -2216,7 +2209,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<ListOwnerReposParam>,
     ) -> Result<String, ToolError> {
-        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
             .map_err(|e| ToolError::new(e.to_string()))?;
         let repos = owner
             .list_repositories(&ListOwnerReposOpts {
@@ -2238,7 +2231,7 @@ impl GitHarborMcp {
         &self,
         Parameters(p): Parameters<CreateRepoParam>,
     ) -> Result<String, ToolError> {
-        let owner = open_owner(&p.owner_url, self.opts_for_target(&p.owner_url))
+        let owner = open_owner(&p.owner_url, self.base_opts.clone())
             .map_err(|e| ToolError::new(e.to_string()))?;
         let repo = owner
             .create_repository(&CreateRepoRequest {
