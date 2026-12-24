@@ -20,7 +20,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Credentials in the URL of a Git remote** (`https://user:token@host/...`) were part of the output of the
   MCP tools `workspace_status` and `get_workspace_brief`, of the resource `githarbor://workspace/brief`, the
   prompt `workspace-brief`, `ws-status --json` and `brief --json`, of `remote_url` and
-  `resolve_local_remote` in all languages, and of some errors about invalid URLs. They are left out now.
+  `resolve_local_remote` in all languages, and of some errors about invalid URLs. They are left out now,
+  as are a query and a fragment.
+- **Redirects to another host**: the token was left out of the first request to that host, but sent again
+  when it redirected once more to itself. This affected every forge except GitLab. Such redirects are now
+  followed without credentials to the end, and refused for requests that write.
 
 ### Fixed
 - `create_pr_from_local_diff` failed when the change added or renamed a file, or filled an empty one.

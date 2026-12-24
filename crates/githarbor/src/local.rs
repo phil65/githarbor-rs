@@ -278,7 +278,7 @@ mod tests {
 [Remote "origin"] # primary remote
     url = https://github.com/org/repo.git ; inline comment
 [remote "upstream"]
-    url = "https://github.com/up/repo.git#keep-in-quotes"
+    url = "/srv/up#keep-in-quotes/repo.git"
 "#;
         let remotes = parse_remotes(cfg);
         assert_eq!(
@@ -287,7 +287,7 @@ mod tests {
         );
         assert_eq!(
             remotes.get("upstream").map(String::as_str),
-            Some("https://github.com/up/repo.git#keep-in-quotes")
+            Some("/srv/up#keep-in-quotes/repo.git")
         );
     }
 

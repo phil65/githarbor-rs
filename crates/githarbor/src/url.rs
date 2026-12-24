@@ -58,8 +58,9 @@ fn split_scp_url(url: &str) -> Option<(&str, &str)> {
 }
 
 /// `raw` without a user name, password or token in it, for everything that is shown or handed out:
-/// requests take their token from [`crate::http::resolve_token`], never from the URL. The user name
-/// of an SSH URL stays, as it is needed and no secret.
+/// requests take their token from [`crate::http::resolve_token`], never from the URL. A query and a
+/// fragment are dropped, too: they are no part of a repository URL, but may carry a token. The user
+/// name of an SSH URL stays, as it is needed and no secret.
 pub(crate) fn without_credentials(raw: &str) -> String {
     let trimmed = raw.trim();
     if split_scp_url(trimmed).is_some() {
@@ -68,9 +69,15 @@ pub(crate) fn without_credentials(raw: &str) -> String {
     match Url::parse(trimmed) {
         Ok(mut url) if url.has_authority() => {
             let is_ssh = url.scheme() == "ssh";
-            if url.password().is_none() && (is_ssh || url.username().is_empty()) {
+            if url.password().is_none()
+                && (is_ssh || url.username().is_empty())
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
                 return trimmed.to_string();
             }
+            url.set_query(None);
+            url.set_fragment(None);
             // Both fail only for a URL without a host, which has no credentials.
             let _ = url.set_password(None);
             if !is_ssh {
@@ -79,10 +86,12 @@ pub(crate) fn without_credentials(raw: &str) -> String {
             url.into()
         }
         _ if crate::local::looks_like_local_path(trimmed) => trimmed.to_string(),
-        // Not a valid URL, so nobody knows where the credentials end: at the last `@` at most.
-        _ => match trimmed.rsplit_once('@') {
-            Some((_, rest)) => format!("***@{rest}"),
-            None => trimmed.to_string(),
+        // Not a valid URL, so nobody knows where the credentials end: at the last `@` at most, or
+        // nowhere (`https://user:token`).
+        _ => match (trimmed.rsplit_once('@'), trimmed.split_once("://")) {
+            (Some((_, rest)), _) => format!("***@{}", rest.split(['?', '#']).next().unwrap_or("")),
+            (None, Some((scheme, _))) => format!("{scheme}://***"),
+            (None, None) => trimmed.to_string(),
         },
     }
 }
@@ -633,6 +642,7 @@ pub fn api_base_url(raw: &str, opts: &ClientOptions) -> Result<String> {
             azure_devops_bases(&host, &hwp, web_scheme(&url, is_default), opts).2
         }
         Ok((forge, is_default)) => {
+            ensure_bitbucket_cloud(forge, &host, opts)?;
             default_api_base(forge, web_scheme(&url, is_default), &hwp, is_default)
         }
         Err(_) => format!("{}://{hwp}", web_scheme(&url, false)),
@@ -709,6 +719,16 @@ mod tests {
                 "https://me:SECRET@github.com:port/o/r",
                 "***@github.com:port/o/r",
             ),
+            (
+                "https://github.com/o/r.git?access_token=SECRET#SECRET",
+                "https://github.com/o/r.git",
+            ),
+            (
+                "https://me:SECRET@github.com:port/o/r?token=SECRET",
+                "***@github.com:port/o/r",
+            ),
+            ("https://me:SECRET%40github.com/o/r", "https://***"),
+            ("https://me:SECRET", "https://***"),
             ("/srv/git@home/r.git", "/srv/git@home/r.git"),
             ("../r.git", "../r.git"),
         ] {
@@ -734,6 +754,9 @@ mod tests {
             ("me:s3cret@github.com/o/r", &opts),
             ("s3cret:x-oauth-basic@github.com/o/r", &opts),
             ("s3cret@github.com/o/r", &opts),
+            ("https://me:s3cret%40github.com/o/r", &opts),
+            ("https://me:s3cret", &opts),
+            ("https://github.com/o?access_token=s3cret", &opts),
             (
                 "https://bitbucket.org/o/r",
                 &base("https://me:s3cret@b.example/rest/api/1.0"),
@@ -783,6 +806,9 @@ mod tests {
             base("http://git.corp.example:3000/o/r", &opts),
             "http://git.corp.example:3000"
         );
+        // A Data Center is not supported: its token must not go to bitbucket.org.
+        let bitbucket = ClientOptions::default().with_forge(ForgeKind::Bitbucket);
+        assert!(api_base_url("https://bitbucket.corp.example/scm/p/r.git", &bitbucket).is_err());
         let mirror = opts.with_base_url("https://mirror.example/api/");
         assert_eq!(
             base("https://github.com/o/r", &mirror),

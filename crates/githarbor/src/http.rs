@@ -286,6 +286,17 @@ impl EtagCache {
     }
 }
 
+/// What a client does with a redirect to another origin than that of the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrossOrigin {
+    /// Follow it: for requests without credentials.
+    Follow,
+    /// Return it as the response: [`HttpClient::send`] goes on without credentials.
+    Stop,
+    /// Fail.
+    Refuse,
+}
+
 /// Build the redirect-following client.
 ///
 /// `stop_at_sign_in` is for [`HttpClient::with_sign_in_detection`] only: a redirect to a sign-in
@@ -293,13 +304,12 @@ impl EtagCache {
 fn build_client(
     user_agent: &str,
     timeout: Duration,
-    has_custom_auth_header: bool,
+    cross_origin: CrossOrigin,
     stop_at_sign_in: bool,
 ) -> Result<reqwest::Client> {
-    // `reqwest` automatically strips standard `Authorization` headers on cross-origin
-    // redirects (preserving GitHub's 302 job-log downloads to Azure Blob Storage), but does
-    // NOT strip custom headers like GitLab's `PRIVATE-TOKEN`. Refuse cross-origin redirects
-    // whenever a custom auth header is attached.
+    // Never leave this to `reqwest`: it strips `Authorization` only for the first request to
+    // another origin and sends it again after a second redirect there, and it never strips custom
+    // headers like GitLab's `PRIVATE-TOKEN`.
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -307,10 +317,13 @@ fn build_client(
         if stop_at_sign_in && is_sign_in_url(attempt.url()) {
             return attempt.stop();
         }
-        if has_custom_auth_header
+        if cross_origin != CrossOrigin::Follow
             && let Some(prev) = attempt.previous().last()
             && prev.origin() != attempt.url().origin()
         {
+            if cross_origin == CrossOrigin::Stop {
+                return attempt.stop();
+            }
             let msg = format!(
                 "refusing cross-origin redirect with credentials: {} -> {}",
                 prev.origin().ascii_serialization(),
@@ -331,6 +344,8 @@ fn build_client(
 #[derive(Clone)]
 pub struct HttpClient {
     client: reqwest::Client,
+    /// Follows every redirect: only for requests without credentials.
+    anonymous_client: Arc<OnceLock<reqwest::Client>>,
     no_redirect_client: Arc<OnceLock<reqwest::Client>>,
     user_agent: String,
     timeout: Duration,
@@ -358,11 +373,12 @@ impl HttpClient {
             .as_deref()
             .unwrap_or(DEFAULT_USER_AGENT)
             .to_string();
-        let has_custom_auth_header = token.is_some() && auth_scheme == AuthScheme::PrivateToken;
-        let client = build_client(&user_agent, opts.timeout, has_custom_auth_header, false)?;
+        let cross_origin = cross_origin_redirects(auth_scheme, token.is_some());
+        let client = build_client(&user_agent, opts.timeout, cross_origin, false)?;
 
         Ok(Self {
             client,
+            anonymous_client: Arc::new(OnceLock::new()),
             no_redirect_client: Arc::new(OnceLock::new()),
             user_agent,
             timeout: opts.timeout,
@@ -389,9 +405,9 @@ impl HttpClient {
     ///
     /// Azure DevOps answers calls without (valid) credentials this way instead of with a `401`.
     pub fn with_sign_in_detection(mut self) -> Result<Self> {
-        let has_custom_auth_header =
-            self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken;
-        self.client = build_client(&self.user_agent, self.timeout, has_custom_auth_header, true)?;
+        let cross_origin = cross_origin_redirects(self.auth_scheme, self.token.is_some());
+        self.client = build_client(&self.user_agent, self.timeout, cross_origin, true)?;
+        self.anonymous_client = Arc::new(OnceLock::new());
         self.sign_in_detection = true;
         Ok(self)
     }
@@ -417,6 +433,52 @@ impl HttpClient {
             ));
         }
         Ok(())
+    }
+
+    fn anonymous_client(&self) -> Result<&reqwest::Client> {
+        if let Some(c) = self.anonymous_client.get() {
+            return Ok(c);
+        }
+        let built = build_client(
+            &self.user_agent,
+            self.timeout,
+            CrossOrigin::Follow,
+            self.sign_in_detection,
+        )?;
+        let _ = self.anonymous_client.set(built);
+        Ok(self.anonymous_client.get().expect("just initialized"))
+    }
+
+    /// Send a request of `self.client`. A redirect of a `GET` to another origin (such as GitHub's
+    /// job logs in Azure Blob Storage) is followed without credentials, here and at every further
+    /// redirect. That of another method is an error.
+    async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+        extra_req_headers: Option<&HeaderMap>,
+    ) -> Result<Response> {
+        let (client, req) = req.build_split();
+        let req = req?;
+        let method = req.method().clone();
+        let resp = client.execute(req).await?;
+        let Some(target) = cross_origin_target(&resp) else {
+            return Ok(resp);
+        };
+        if self.sign_in_detection && is_sign_in_url(&target) {
+            return Ok(resp);
+        }
+        if method != Method::GET && method != Method::HEAD {
+            return Err(Error::Validation(format!(
+                "refusing cross-origin redirect of a {method} request: {} -> {}",
+                resp.url().origin().ascii_serialization(),
+                target.origin().ascii_serialization()
+            )));
+        }
+        let req = self.anonymous_client()?.request(method, target);
+        Ok(self
+            .apply_headers(req, extra_req_headers, false)
+            .send()
+            .await?)
     }
 
     fn no_redirect_client(&self) -> Result<&reqwest::Client> {
@@ -546,13 +608,15 @@ impl HttpClient {
                 req = req.json(body);
             }
 
-            let resp = match req.send().await {
+            let resp = match self.send(req, extra_req_headers).await {
                 Ok(r) => r,
-                Err(err) if idempotent && attempt + 1 < max_attempts && is_retryable_err(&err) => {
+                Err(Error::Http(err))
+                    if idempotent && attempt + 1 < max_attempts && is_retryable_err(&err) =>
+                {
                     tokio::time::sleep(self.backoff_for(attempt, None)).await;
                     continue;
                 }
-                Err(err) => return Err(Error::Http(err)),
+                Err(err) => return Err(err),
             };
 
             self.record_rate_limit(resp.headers());
@@ -904,7 +968,7 @@ impl HttpClient {
         }
         req = req.body(bytes);
 
-        let resp = req.send().await.map_err(Error::Http)?;
+        let resp = self.send(req, extra_req_headers).await?;
         self.record_rate_limit(resp.headers());
         self.check_sign_in(&resp)?;
         if !resp.status().is_success() {
@@ -961,7 +1025,7 @@ impl HttpClient {
         );
         req = req.body(encoded.into_bytes());
 
-        let resp = req.send().await.map_err(Error::Http)?;
+        let resp = self.send(req, None).await?;
         self.record_rate_limit(resp.headers());
         if !resp.status().is_success() {
             return Err(map_error_response(resp).await);
@@ -1535,6 +1599,24 @@ fn is_sign_in_url(url: &url::Url) -> bool {
         .rsplit('/')
         .next()
         .is_some_and(|last| last.eq_ignore_ascii_case("_signin"))
+}
+
+fn cross_origin_redirects(auth_scheme: AuthScheme, has_token: bool) -> CrossOrigin {
+    match (has_token, auth_scheme) {
+        (false, _) => CrossOrigin::Follow,
+        (true, AuthScheme::PrivateToken) => CrossOrigin::Refuse,
+        (true, _) => CrossOrigin::Stop,
+    }
+}
+
+/// Where a redirect leads that was not followed because it leaves the origin of the response.
+fn cross_origin_target(resp: &Response) -> Option<url::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp.headers().get(reqwest::header::LOCATION)?;
+    let target = resp.url().join(location.to_str().ok()?).ok()?;
+    (target.origin() != resp.url().origin()).then_some(target)
 }
 
 fn is_sign_in_response(resp: &Response) -> bool {
@@ -2688,6 +2770,68 @@ mod tests {
 
         let err = http.get_json::<Item>("/secret", &[]).await.unwrap_err();
         assert!(matches!(err, Error::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn credentials_do_not_follow_redirects_on_another_origin() {
+        let home = MockServer::start().await;
+        let other = MockServer::start().await;
+        let to = |location: String| ResponseTemplate::new(302).insert_header("location", location);
+        Mock::given(path("/start"))
+            .respond_with(to("/moved".into())) // Keeps the credentials: the same origin
+            .mount(&home)
+            .await;
+        Mock::given(path("/moved"))
+            .and(wiremock::matchers::header_exists("authorization"))
+            .respond_with(to(format!("{}/a", other.uri())))
+            .mount(&home)
+            .await;
+        // `reqwest` alone would send them again from the second request to this origin on.
+        Mock::given(path("/a"))
+            .respond_with(to("/b".into()))
+            .mount(&other)
+            .await;
+        Mock::given(path("/b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 5})))
+            .mount(&other)
+            .await;
+
+        let mut seen = 0;
+        for scheme in [AuthScheme::Bearer, AuthScheme::Token, AuthScheme::Basic] {
+            let http = HttpClient::new(
+                home.uri(),
+                scheme,
+                Some("me:secret".into()),
+                HeaderMap::new(),
+                &ClientOptions::default().with_max_retries(0),
+            )
+            .unwrap();
+            for http in [http.clone(), http.with_sign_in_detection().unwrap()] {
+                let item: Item = http.get_json("/start", &[]).await.unwrap();
+                assert_eq!(item.id, 5);
+                let received = other.received_requests().await.unwrap();
+                let received = &received[seen..];
+                let paths: Vec<_> = received.iter().map(|r| r.url.path()).collect();
+                assert_eq!(paths, ["/a", "/b"]);
+                assert!(
+                    received
+                        .iter()
+                        .all(|r| !r.headers.contains_key("authorization"))
+                );
+
+                // Nothing that is written goes to another origin.
+                for err in [
+                    http.post_json::<_, Item>("/start", &1).await.unwrap_err(),
+                    http.post_form_empty("/moved", &[]).await.unwrap_err(),
+                    http.post_bytes_empty("/moved", "text/plain", vec![1])
+                        .await
+                        .unwrap_err(),
+                ] {
+                    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+                }
+                seen += 2;
+            }
+        }
     }
 
     #[tokio::test]
