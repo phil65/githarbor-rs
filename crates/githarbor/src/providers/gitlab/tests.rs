@@ -972,7 +972,7 @@ async fn gitlab_owner_list_repository_summaries_graphql() {
                         "pageInfo": { "hasNextPage": false, "endCursor": null },
                         "nodes": [
                             {
-                                "name": "app",
+                                "name": "My App",
                                 "fullPath": "grp/app",
                                 "description": "GitLab project",
                                 "visibility": "private",
@@ -1062,12 +1062,70 @@ async fn gitlab_owner_list_repository_summaries_graphql() {
     assert_eq!(summaries.len(), 1);
     let s = &summaries[0];
     assert_eq!(s.forge, ForgeKind::GitLab);
+    assert_eq!(s.info.name, "app");
     assert_eq!(s.info.full_name, "grp/app");
     assert_eq!(s.ci_state, CommitStatusState::Success);
     assert_eq!(s.latest_release.as_ref().unwrap().tag_name, "v1.2.0");
     assert_eq!(s.open_pr_count, 1);
     assert_eq!(s.open_prs[0].ci_state, CommitStatusState::Pending);
     assert_eq!(s.open_issue_count, 2);
+}
+
+#[tokio::test]
+async fn gitlab_listed_projects_are_opened_and_deleted_by_name() {
+    let server = MockServer::start().await;
+    let project = |name: &str, slug: &str| {
+        serde_json::json!({
+            "name": name,
+            "path": slug,
+            "path_with_namespace": format!("team/{slug}"),
+            "namespace": {"full_path": "team"},
+            "web_url": format!("https://gitlab.com/team/{slug}")
+        })
+    };
+    // The display name of the second project is the path of the third.
+    let site = project("My Website", "my-website");
+    let projects = [
+        site.clone(),
+        project("api", "api-old"),
+        project("API v2", "api"),
+    ];
+    Mock::given(method("GET"))
+        .and(path("/groups/team/projects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(projects))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/projects/team%2Fmy-website"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(site))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/projects/team%2Fapi-old"))
+        .respond_with(ResponseTemplate::new(202))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let owner = crate::open_owner(
+        "https://gitlab.com/team",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("gltok"),
+    )
+    .unwrap();
+    let listed = owner
+        .list_repositories(&ListOwnerReposOpts::default())
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["my-website", "api-old", "api"]);
+
+    let opened = owner.open_repository(&listed[0].name).unwrap();
+    let info = opened.get_info().await.unwrap();
+    assert_eq!(info.name, "my-website");
+    assert_eq!(info.full_name, "team/my-website");
+    owner.delete_repository(&listed[1].name).await.unwrap();
 }
 
 #[test]

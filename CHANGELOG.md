@@ -19,6 +19,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timed out for large ones.
 
 ### Changed
+- GitLab: `RepoInfo.name` was the display name of a project. It is now the name in the URL, as on the
+  other forges, so that a listed project can be opened or deleted by it.
 - Rust: `Changes` has the new field `older`.
 
 ## [0.14.0] - 2026-12-23
