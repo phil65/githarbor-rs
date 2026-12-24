@@ -15,7 +15,6 @@ pub(super) struct GlNamespace {
 
 #[derive(Deserialize)]
 pub(super) struct GlProject {
-    pub(super) name: String,
     pub(super) path_with_namespace: String,
     pub(super) namespace: Option<GlNamespace>,
     pub(super) description: Option<String>,
@@ -42,10 +41,15 @@ impl GlProject {
                 .map(|(o, _)| o.to_string())
                 .unwrap_or_default()
         });
+        // Not the `name` of the API: that is a display name, which no URL contains.
+        let name = match self.path_with_namespace.rsplit_once('/') {
+            Some((_, path)) => path.to_string(),
+            None => self.path_with_namespace.clone(),
+        };
         let edit_base_uri = format!("-/edit/{default_branch}/");
         RepoInfo {
             owner,
-            name: self.name,
+            name,
             full_name: self.path_with_namespace,
             description: self.description,
             default_branch,

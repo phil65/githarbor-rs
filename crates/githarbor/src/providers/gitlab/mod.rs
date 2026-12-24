@@ -2143,7 +2143,6 @@ impl GitLabOwner {
             r#"
             pageInfo {{ hasNextPage endCursor }}
             nodes {{
-                name
                 fullPath
                 description
                 visibility
@@ -2464,16 +2463,11 @@ fn parse_gitlab_gql_project_summary(
     };
 
     let full_path = node.get("fullPath")?.as_str()?.to_string();
-    let (owner, path_name) = match full_path.rsplit_once('/') {
+    // Not the `name` of the API: that is a display name, which no URL contains.
+    let (owner, name) = match full_path.rsplit_once('/') {
         Some((o, n)) => (o.to_string(), n.to_string()),
         None => (String::new(), full_path.clone()),
     };
-    let name = node
-        .get("name")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or(path_name);
     let html_url = node
         .get("webUrl")
         .and_then(|v| v.as_str())
