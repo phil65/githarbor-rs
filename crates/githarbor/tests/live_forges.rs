@@ -882,88 +882,88 @@ async fn live_bitbucket_public_repo() {
 }
 
 /// From a cursor in the past, so that there are events whatever happens right now.
-#[tokio::test]
-#[ignore = "hits live GitHub, GitLab and Codeberg APIs"]
-async fn live_events() {
-    let since = chrono::Utc::now() - chrono::Duration::days(2);
-    for (url, runs) in [
-        ("https://github.com/cli/cli", true),
-        ("https://gitlab.com/gitlab-org/cli", true),
-        ("https://codeberg.org/forgejo/forgejo", false),
-    ] {
-        // Without a token GitHub allows few requests. The others need none for this.
-        let opts = ClientOptions {
-            cli_credentials: url.contains("github.com"),
-            ..Default::default()
+async fn events_since(url: &str, hours: i64) {
+    let since = chrono::Utc::now() - chrono::Duration::hours(hours);
+    // Without a token GitHub allows few requests. The others need none for this.
+    let opts = ClientOptions {
+        cli_credentials: url.contains("github.com"),
+        ..Default::default()
+    };
+    let repo = open(url, opts).unwrap();
+    let name = url.to_lowercase();
+    let start = repo.poll_events(&PollEventsOpts::default()).await.unwrap();
+    assert!(start.events.is_empty());
+    let kinds = repo.event_kinds();
+    // The lists that a poll without kinds does not have.
+    let start = PollEventsOpts {
+        kinds: kinds
+            .iter()
+            .copied()
+            .filter(|kind| *kind != EventKind::WorkflowRunCompleted)
+            .collect(),
+        ..Default::default()
+    };
+    let start = repo.poll_events(&start).await.unwrap();
+    assert!(start.events.is_empty());
+    let mut cursor = format!(
+        r#"{{"v":1,"repo":"{name}","pulls":{{"newest":"{0}"}},"runs":{{"newest":"{0}"}},"comments":{{"newest":"{0}"}},"reviews":{{"newest":"{0}"}},"pushes":{{"newest":"{0}"}},"releases":{{"newest":"{1}"}}}}"#,
+        since.to_rfc3339(),
+        // Seldom, so from further back.
+        (since - chrono::Duration::days(30)).to_rfc3339(),
+    );
+    let mut ids = std::collections::HashSet::new();
+    let mut found = std::collections::BTreeMap::new();
+    for _ in 0..60 {
+        let opts = PollEventsOpts {
+            kinds: kinds.clone(),
+            cursor: Some(cursor),
+            limit: Some(150),
         };
-        let repo = open(url, opts).unwrap();
-        let name = url.to_lowercase();
-        let start = repo.poll_events(&PollEventsOpts::default()).await;
-        let mut kinds = repo.event_kinds();
-        match start {
-            Ok(start) => assert!(start.events.is_empty()),
-            // Codeberg often times out on the runs of a big repository.
-            Err(e) if !runs => {
-                eprintln!("{url}: {e}");
-                kinds.retain(|kind| *kind != EventKind::WorkflowRunCompleted);
-            }
-            Err(e) => panic!("{url}: {e}"),
+        let page = repo.poll_events(&opts).await.unwrap();
+        for event in &page.events {
+            assert!(ids.insert(event.id.clone()), "{url}: {} twice", event.id);
+            assert!(
+                event.kind == EventKind::ReleasePublished
+                    || event.timestamp >= since - chrono::Duration::minutes(1)
+            );
+            *found.entry(event.kind).or_insert(0) += 1;
         }
-        // The lists that a poll without kinds does not have.
-        let start = PollEventsOpts {
-            kinds: kinds
-                .iter()
-                .copied()
-                .filter(|kind| *kind != EventKind::WorkflowRunCompleted)
-                .collect(),
-            ..Default::default()
-        };
-        let start = repo.poll_events(&start).await.unwrap();
-        assert!(start.events.is_empty());
-        let mut cursor = format!(
-            r#"{{"v":1,"repo":"{name}","pulls":{{"newest":"{0}"}},"runs":{{"newest":"{0}"}},"comments":{{"newest":"{0}"}},"reviews":{{"newest":"{0}"}},"pushes":{{"newest":"{0}"}},"releases":{{"newest":"{1}"}}}}"#,
-            since.to_rfc3339(),
-            // Seldom, so from further back.
-            (since - chrono::Duration::days(30)).to_rfc3339(),
-        );
-        let mut ids = std::collections::HashSet::new();
-        let mut found = std::collections::BTreeMap::new();
-        for _ in 0..60 {
-            let opts = PollEventsOpts {
-                kinds: kinds.clone(),
-                cursor: Some(cursor),
-                limit: Some(150),
-            };
-            let page = repo.poll_events(&opts).await.unwrap();
-            for event in &page.events {
-                assert!(ids.insert(event.id.clone()), "{url}: {} twice", event.id);
-                assert!(
-                    event.kind == EventKind::ReleasePublished
-                        || event.timestamp >= since - chrono::Duration::minutes(1)
-                );
-                *found.entry(event.kind).or_insert(0) += 1;
-            }
-            cursor = page.cursor;
-            if !page.has_more {
-                break;
-            }
+        cursor = page.cursor;
+        if !page.has_more {
+            break;
         }
-        eprintln!(
-            "{url}: {} events, cursor {} bytes: {found:?}",
-            ids.len(),
-            cursor.len()
-        );
-        for kind in kinds {
-            // Some of them do not happen every other day.
-            if !found.contains_key(&kind) {
-                eprintln!("{url}: no {kind}");
-            }
-        }
-        assert!(!ids.is_empty(), "{url}");
-        assert!(
-            !runs || ids.iter().any(|id| id.starts_with("run:")),
-            "{url}"
-        );
-        assert!(ids.iter().any(|id| id.starts_with("pr:")), "{url}");
     }
+    eprintln!(
+        "{url}: {} events, cursor {} bytes: {found:?}",
+        ids.len(),
+        cursor.len()
+    );
+    for kind in kinds {
+        // Some of them do not happen every other day.
+        if !found.contains_key(&kind) {
+            eprintln!("{url}: no {kind}");
+        }
+    }
+    assert!(!ids.is_empty(), "{url}");
+    assert!(ids.iter().any(|id| id.starts_with("run:")), "{url}");
+    assert!(ids.iter().any(|id| id.starts_with("pr:")), "{url}");
+}
+
+#[tokio::test]
+#[ignore = "hits the live GitHub API"]
+async fn live_events_github() {
+    events_since("https://github.com/cli/cli", 48).await;
+}
+
+#[tokio::test]
+#[ignore = "hits the live GitLab API"]
+async fn live_events_gitlab() {
+    events_since("https://gitlab.com/gitlab-org/cli", 48).await;
+}
+
+/// Some seconds for each page of runs.
+#[tokio::test]
+#[ignore = "hits the live Codeberg API"]
+async fn live_events_codeberg() {
+    events_since("https://codeberg.org/forgejo/forgejo", 8).await;
 }
