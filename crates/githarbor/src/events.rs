@@ -263,6 +263,9 @@ pub struct Changes<T> {
     /// Whether a change of any item, however old, is in `items`. Without that, unfinished runs
     /// missing from it are read one by one.
     pub complete: bool,
+    /// Items from before the list, in their current state: older runs that are unfinished or were
+    /// started again. They do not say how far the list was read.
+    pub older: Vec<T>,
 }
 
 /// What [`ForgeRepository`] can list for events.
@@ -411,7 +414,7 @@ fn pull_request_events(pr: &PullRequest, state: &State) -> Vec<Candidate> {
     found
 }
 
-fn last_change(run: &WorkflowRun) -> Option<DateTime<Utc>> {
+pub(crate) fn last_change(run: &WorkflowRun) -> Option<DateTime<Utc>> {
     [
         run.created_at,
         run.started_at,
@@ -689,6 +692,8 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
     dedup(&mut runs, |run| run.id.clone());
     // Not advanced by runs read one by one: it says how far the list was read.
     let newest = runs.iter().filter_map(last_change).max();
+    runs.extend(changes.older);
+    dedup(&mut runs, |run| run.id.clone());
     let listed: HashSet<String> = runs.iter().map(|run| run.id.clone()).collect();
     let mut missing = before.pending.iter().filter(|id| !listed.contains(*id));
     let mut asked = Vec::new();

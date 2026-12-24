@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
+use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, last_change};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
@@ -1416,6 +1416,7 @@ impl ForgeRepository for GitHubRepository {
             items: raw.into_iter().map(GhPullRequest::into_model).collect(),
             truncated,
             complete: true,
+            older: Vec::new(),
         })
     }
 
@@ -1428,19 +1429,40 @@ impl ForgeRepository for GitHubRepository {
         struct RunsResp {
             workflow_runs: Vec<GhWorkflowRun>,
         }
-        let (raw, truncated) = self
-            .http
-            .paginate_link_while(
-                &self.repo_path("/actions/runs"),
-                &[("per_page", "50".to_string())],
-                max,
-                |resp: RunsResp| resp.workflow_runs,
-                |page| page.last().is_some_and(|run| run.created_at >= since),
-                |_| true,
-            )
-            .await?;
+        let path = self.repo_path("/actions/runs");
+        let list = async {
+            let query = [("per_page", "50".to_string())];
+            let more =
+                |page: &[GhWorkflowRun]| page.last().is_some_and(|run| run.created_at >= since);
+            let runs = |resp: RunsResp| resp.workflow_runs;
+            self.http
+                .paginate_link_while(&path, &query, max, runs, more, |_| true)
+                .await
+        };
+        // The list is sorted by creation: a run that is started again stays where it was.
+        let with_status = async |status: &str| {
+            let query = [
+                ("status", status.to_string()),
+                ("per_page", "100".to_string()),
+            ];
+            let resp: RunsResp = self.http.get_json(&path, &query).await?;
+            Ok(resp.workflow_runs)
+        };
+        let ((raw, truncated), running, queued) =
+            tokio::try_join!(list, with_status("in_progress"), with_status("queued"))?;
+        let items: Vec<WorkflowRun> = raw.into_iter().map(GhWorkflowRun::into_model).collect();
+        // A job waits for a runner for a day at most. Some runs stay queued forever.
+        let stuck = items
+            .iter()
+            .filter_map(last_change)
+            .max()
+            .map(|newest| newest - chrono::Duration::days(2));
+        let queued = queued.into_iter().map(GhWorkflowRun::into_model);
+        let queued = queued.filter(|run| last_change(run) >= stuck);
+        let running = running.into_iter().map(GhWorkflowRun::into_model);
         Ok(Changes {
-            items: raw.into_iter().map(GhWorkflowRun::into_model).collect(),
+            older: running.chain(queued).collect(),
+            items,
             truncated,
             complete: false,
         })

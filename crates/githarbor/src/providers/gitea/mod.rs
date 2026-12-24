@@ -5,10 +5,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP};
+use crate::events::{
+    Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP, last_change,
+};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, encode_file_path, encode_segment, parse_next_link, resolve_token,
@@ -32,6 +35,11 @@ use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use types::*;
+
+/// Tasks of a poll for events that are looked through for restarted runs.
+const MAX_TASKS: usize = 1000;
+/// Restarted runs that a poll for events reads.
+const MAX_RESTARTED: usize = 50;
 
 /// Gitea, Forgejo, and Codeberg REST v1 repository provider.
 pub struct GiteaRepository {
@@ -88,6 +96,119 @@ impl GiteaRepository {
             context: path,
             message: "the newest comment was not found".into(),
         })
+    }
+
+    /// Read pages of the runs or the tasks, the newest first, until there are `max` items to `keep` or
+    /// a page has no `more`. The flag says whether it stopped for `max` with pages left.
+    ///
+    /// Forgejo sends no `Link` header here, and *all* there ever was when no page is given.
+    async fn actions_pages<R: DeserializeOwned, T>(
+        &self,
+        list: &str,
+        max: usize,
+        convert: impl Fn(R) -> T,
+        more: impl Fn(&[T]) -> bool,
+        keep: impl Fn(&T) -> bool,
+    ) -> Result<(Vec<T>, bool)> {
+        let path = self.repo_path(&format!("/actions/{list}"));
+        let mut found = Vec::new();
+        let mut read = 0;
+        for number in 1.. {
+            let query = [("limit", "50".to_string()), ("page", number.to_string())];
+            let page: GtActions<R> = self.http.get_json(&path, &query).await?;
+            let items: Vec<T> = page
+                .workflow_runs
+                .unwrap_or_default()
+                .into_iter()
+                .map(&convert)
+                .collect();
+            read += items.len();
+            let pages_left = !items.is_empty() && page.total_count.is_some_and(|all| read < all);
+            let go_on = pages_left && more(&items);
+            found.extend(items.into_iter().filter(&keep));
+            if !go_on {
+                break;
+            }
+            if found.len() >= max {
+                return Ok((found, true));
+            }
+        }
+        Ok((found, false))
+    }
+
+    /// Runs that are not `listed`, but had a job started at or after `since`, and whether there are
+    /// more of them. The list of runs is sorted by age, the one of tasks by when a runner took them.
+    async fn restarted_runs(
+        &self,
+        listed: &[WorkflowRun],
+        since: Option<DateTime<Utc>>,
+    ) -> Result<(Vec<WorkflowRun>, bool)> {
+        // At the start: what may count as new for the next poll.
+        let start = since.is_none();
+        let Some(since) = since.or_else(|| listed.iter().filter_map(last_change).max()) else {
+            return Ok((Vec::new(), false));
+        };
+        let recent = |task: &GtTask| task.created_at.is_some_and(|at| at >= since);
+        let tasks = self
+            .actions_pages(
+                "tasks",
+                MAX_TASKS,
+                |task: GtTask| task,
+                |page| page.last().is_some_and(recent),
+                |task| recent(task) || start && task.status == "running",
+            )
+            .await;
+        let (tasks, mut truncated) = match tasks {
+            // Versions without this list.
+            Err(Error::NotFound(_)) => return Ok((Vec::new(), false)),
+            tasks => tasks?,
+        };
+        let known: HashSet<u64> = listed.iter().filter_map(|run| run.run_number).collect();
+        let mut wanted: BTreeMap<u64, String> = tasks
+            .into_iter()
+            .filter_map(|task| Some((task.run_number?, task.url)))
+            .filter(|(number, _)| !known.contains(number))
+            .collect();
+        while wanted.len() > MAX_RESTARTED {
+            wanted.pop_first();
+            truncated = true;
+        }
+        // A task has the number of its run, not the id. Pages of runs have the id in their address
+        // on Gitea, the number on Forgejo, which can filter by it. Ids are of the whole server and only
+        // get further ahead, so when they are the numbers here, they were for all older runs.
+        let last_part = |url: &str| url.rsplit('/').next().unwrap_or_default().to_string();
+        let id_is_number =
+            |run: &WorkflowRun| run.run_number.is_some_and(|n| n.to_string() == run.id);
+        let same = listed.iter().all(id_is_number);
+        let id_in_url = listed
+            .iter()
+            .any(|run| run.url.as_deref().map(last_part).as_ref() == Some(&run.id));
+        let read = async |number: u64, url: String| -> Result<Option<WorkflowRun>> {
+            let found = if same {
+                self.get_workflow_run(&number.to_string()).await.map(Some)
+            } else if id_in_url {
+                self.get_workflow_run(&last_part(&url)).await.map(Some)
+            } else {
+                let query = [("run_number", number.to_string())];
+                let path = self.repo_path("/actions/runs");
+                let resp: Result<GtActions<GtWorkflowRun>> =
+                    self.http.get_json(&path, &query).await;
+                resp.map(|resp| {
+                    let runs = resp.workflow_runs.unwrap_or_default().into_iter();
+                    runs.map(GtWorkflowRun::into_model)
+                        .find(|run| run.run_number == Some(number))
+                })
+            };
+            match found {
+                Err(Error::NotFound(_)) => Ok(None),
+                found => found,
+            }
+        };
+        let mut runs = Vec::new();
+        for (number, url) in wanted {
+            runs.extend(read(number, url).await?);
+        }
+        Ok((runs, truncated))
     }
 
     /// Comments created at or after `since`, the oldest first. Not those on a diff: they come with
@@ -1533,18 +1654,7 @@ impl ForgeRepository for GiteaRepository {
                     || same(&opts.status, run.conclusion.as_deref()))
         };
         let (mut runs, _) = self
-            .http
-            .paginate_link_while(
-                &self.repo_path("/actions/runs"),
-                &[("limit", "50".to_string())],
-                max,
-                |resp: GtWorkflowRuns| {
-                    let runs = resp.workflow_runs.unwrap_or_default();
-                    runs.into_iter().map(GtWorkflowRun::into_model).collect()
-                },
-                |_: &[WorkflowRun]| true,
-                keep,
-            )
+            .actions_pages("runs", max, GtWorkflowRun::into_model, |_| true, keep)
             .await?;
         runs.truncate(max);
         Ok(runs)
@@ -1589,6 +1699,7 @@ impl ForgeRepository for GiteaRepository {
             items,
             truncated,
             complete: true,
+            older: Vec::new(),
         })
     }
 
@@ -1598,15 +1709,10 @@ impl ForgeRepository for GiteaRepository {
         max: usize,
     ) -> Result<Changes<WorkflowRun>> {
         let (items, truncated) = self
-            .http
-            .paginate_link_while(
-                &self.repo_path("/actions/runs"),
-                &[("limit", "50".to_string())],
+            .actions_pages(
+                "runs",
                 max,
-                |resp: GtWorkflowRuns| {
-                    let runs = resp.workflow_runs.unwrap_or_default();
-                    runs.into_iter().map(GtWorkflowRun::into_model).collect()
-                },
+                GtWorkflowRun::into_model,
                 // Older Gitea versions do not say when a run was created.
                 |page: &[WorkflowRun]| {
                     let mut times = page
@@ -1619,10 +1725,12 @@ impl ForgeRepository for GiteaRepository {
                 |_| true,
             )
             .await?;
+        let (older, more_older) = self.restarted_runs(&items, since).await?;
         Ok(Changes {
             items,
-            truncated,
+            truncated: truncated || more_older,
             complete: false,
+            older,
         })
     }
 

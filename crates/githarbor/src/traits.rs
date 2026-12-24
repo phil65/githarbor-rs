@@ -184,7 +184,8 @@ pub trait ForgeRepository: Send + Sync {
         })
     }
     /// CI runs changed at or after `since`, like `changed_pull_requests`. Where the forge sorts
-    /// them by age only, those created since then (`complete: false`).
+    /// them by age only, those created since then (`complete: false`), and of the `older` ones those
+    /// that it can tell are running or were started again.
     async fn changed_workflow_runs(
         &self,
         _since: Option<DateTime<Utc>>,

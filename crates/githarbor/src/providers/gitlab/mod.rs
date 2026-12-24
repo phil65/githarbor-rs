@@ -1277,6 +1277,7 @@ impl ForgeRepository for GitLabRepository {
             truncated: raw.len() >= max,
             items: raw.into_iter().map(GlMergeRequest::into_model).collect(),
             complete: true,
+            older: Vec::new(),
         })
     }
 
@@ -1297,6 +1298,7 @@ impl ForgeRepository for GitLabRepository {
             truncated: raw.len() >= max,
             items: raw.into_iter().map(GlPipeline::into_workflow_run).collect(),
             complete: true,
+            older: Vec::new(),
         })
     }
 

@@ -215,6 +215,167 @@ async fn a_long_run_is_reported_even_when_the_list_no_longer_has_it() {
 }
 
 #[tokio::test]
+async fn github_finds_an_old_run_that_was_started_again() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::GitHub).await;
+    let mocks = async |queued: Vec<Value>, running: Vec<Value>, one: Option<Value>| {
+        server.reset().await;
+        let list = vec![gh_run(9, "completed", "12:00:00", "12:01:00")];
+        for (status, runs) in [
+            (None, list),
+            (Some("queued"), queued),
+            (Some("in_progress"), running),
+        ] {
+            let mock = Mock::given(method("GET")).and(path(GH_RUNS));
+            let mock = match status {
+                Some(status) => mock.and(query_param("status", status)),
+                None => mock.and(query_param_is_missing("status")),
+            };
+            let body = json!({"workflow_runs": runs});
+            mock.respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        if let Some(run) = one {
+            add(&server, &format!("{GH_RUNS}/{}", run["id"]), run).await;
+        }
+    };
+    // Queued since weeks, so it never gets a runner.
+    let mut stuck = gh_run(1, "queued", "08:00:00", "08:00:00");
+    for time in ["created_at", "updated_at", "run_started_at"] {
+        stuck[time] = json!("2026-12-01T08:00:00Z");
+    }
+    mocks(vec![stuck.clone()], vec![], None).await;
+    let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+    assert_eq!(start.next_poll_secs, 60);
+
+    let again = |status: &str| {
+        let mut run = gh_run(2, status, "08:00:00", "12:31:00");
+        run["run_started_at"] = json!("2026-12-23T12:30:00Z");
+        run
+    };
+    mocks(vec![stuck.clone(), again("queued")], vec![], None).await;
+    let page = repo.poll_events(&opts(&RUNS, Some(&start))).await.unwrap();
+    assert!(page.events.is_empty());
+    assert_eq!(page.next_poll_secs, 30);
+    // Known to be running from the list: not read one by one.
+    mocks(vec![stuck.clone()], vec![again("in_progress")], None).await;
+    let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty());
+    mocks(vec![stuck], vec![], Some(again("completed"))).await;
+    let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+    assert_eq!(ids(&page), ["run:2:1798029000000"]);
+    let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+    assert!(page.events.is_empty());
+}
+
+/// Answers copied from Gitea 28.5 and Forgejo 17, second repository of the server.
+#[tokio::test]
+async fn gitea_and_forgejo_find_an_old_run_that_was_started_again_and_ended() {
+    for forgejo in [false, true] {
+        let server = MockServer::start().await;
+        let repo = repo(&server, ForgeKind::Gitea).await;
+        let web = |id: u64, number: u64| {
+            let last = if forgejo { number } else { id };
+            format!("https://git.example.com/o/r/actions/runs/{last}")
+        };
+        let run = |id: u64, number: u64, start: &str, end: &str| {
+            let at = |time: &str| format!("2026-12-23T{time}Z");
+            if forgejo {
+                json!({"id": id, "workflow_id": "ci.yml", "title": "Fix", "status": "success",
+                       "index_in_repo": number, "html_url": web(id, number),
+                       "created": at("08:00:00"), "started": at(start), "stopped": at(end)})
+            } else {
+                json!({"id": id, "path": "ci.yml@refs/heads/main", "status": "completed",
+                       "conclusion": "success", "run_number": number, "html_url": web(id, number),
+                       "created_at": at("08:00:00"), "started_at": at(start), "completed_at": at(end)})
+            }
+        };
+        let task = |id: u64, run: u64, number: u64, at: &str| {
+            json!({"id": id, "run_number": number, "url": web(run, number), "status": "success",
+                   "created_at": format!("2026-12-23T{at}Z")})
+        };
+        let mocks = async |tasks: Vec<Value>, old: Option<Value>| {
+            server.reset().await;
+            if let Some(old) = old {
+                add(&server, &format!("{GH_RUNS}/6"), old.clone()).await;
+                // Gitea does not know this filter.
+                if forgejo {
+                    Mock::given(method("GET"))
+                        .and(path(GH_RUNS))
+                        .and(query_param("run_number", "1"))
+                        .respond_with(
+                            ResponseTemplate::new(200)
+                                .set_body_json(json!({"workflow_runs": [old]})),
+                        )
+                        .mount(&server)
+                        .await;
+                }
+            }
+            let list = json!({"workflow_runs": [run(9, 4, "12:00:00", "12:01:00")]});
+            add(&server, GH_RUNS, list).await;
+            let tasks = json!({"workflow_runs": tasks});
+            add(&server, "/repos/o/r/actions/tasks", tasks).await;
+        };
+        let first = [
+            task(12, 9, 4, "12:00:00"),
+            task(11, 7, 2, "08:00:20"),
+            task(10, 6, 1, "08:00:00"),
+        ];
+        mocks(first.to_vec(), None).await;
+        let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+        assert!(start.events.is_empty());
+        let mut tasks = vec![task(13, 6, 1, "12:30:00")];
+        tasks.extend(first);
+        mocks(tasks, Some(run(6, 1, "12:30:00", "12:30:05"))).await;
+        let page = repo.poll_events(&opts(&RUNS, Some(&start))).await.unwrap();
+        assert_eq!(ids(&page), ["run:6:1798029000000"], "forgejo: {forgejo}");
+        let last = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
+        assert!(last.events.is_empty());
+        // Done before the start, which is not news.
+        let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+        let page = repo.poll_events(&opts(&RUNS, Some(&start))).await.unwrap();
+        assert!(page.events.is_empty(), "forgejo: {forgejo}, {page:?}");
+    }
+}
+
+/// Forgejo sends everything when no page is given, and has no `Link` header here.
+#[tokio::test]
+async fn forgejo_runs_are_read_by_page_number() {
+    let server = MockServer::start().await;
+    let repo = repo(&server, ForgeKind::Gitea).await;
+    let all: Vec<Value> = (1..=120)
+        .rev()
+        .map(|id| {
+            json!({"id": id, "workflow_id": "ci.yml", "title": "Fix", "status": "success",
+                   "index_in_repo": id, "created": "2026-12-23T10:00:00Z",
+                   "started": "2026-12-23T10:00:00Z", "stopped": "2026-12-23T10:01:00Z"})
+        })
+        .collect();
+    for (i, runs) in all.chunks(50).enumerate() {
+        Mock::given(method("GET"))
+            .and(path(GH_RUNS))
+            .and(query_param("page", (i + 1).to_string()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"total_count": 120, "workflow_runs": runs})),
+            )
+            .expect(if i == 2 { 1 } else { 2 })
+            .mount(&server)
+            .await;
+    }
+    for (limit, count) in [(None, 120), (Some(60), 60)] {
+        let opts = crate::ListWorkflowRunsOpts {
+            limit,
+            ..Default::default()
+        };
+        let runs = repo.list_workflow_runs(&opts).await.unwrap();
+        assert_eq!(runs.len(), count);
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn an_unfinished_run_stays_known_when_its_event_has_to_wait_or_it_was_deleted() {
     let server = MockServer::start().await;
     let repo = repo(&server, ForgeKind::GitHub).await;

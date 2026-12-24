@@ -7,6 +7,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `poll_events` missed runs that were started again when they were older than the last 50. Gitea and
+  Forgejo now find all of them, GitHub those that are queued or running at the time of a poll.
+- Forgejo, Codeberg: `list_workflow_runs` and `poll_events` loaded every run of the repository, which
+  timed out for large ones.
+
+### Changed
+- Rust: `Changes` has the new field `older`.
+
 ## [0.14.0] - 2026-12-23
 
 ### Added

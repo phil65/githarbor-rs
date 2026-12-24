@@ -341,6 +341,8 @@ while True:
 - `limit` (default 100) loses nothing: with `has_more`, the next page has the rest.
 - `truncated` means that more changed than one call reads (300 items of a list), so older events are
   missing.
+- On GitHub, a run older than the last 50 that is started again is found while it is queued or running. If
+  all of that happens between two calls, it is missed.
 - `pull_request` and `workflow_run` are as they are now, not as they were at the time of the event.
   The other kinds have a `comment`, `review`, `release` or `push`, and `number` is the issue or pull
   request.

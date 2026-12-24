@@ -44,8 +44,22 @@ the extension is in Beta), and code can use the same from Rust, Python and TypeS
   ETag cache, which does not count against the rate limit.
 - **Webhook delivery is out.** It needs a server on the internet with users; ours is stdio.
 
-Known gap: a run on GitHub or Gitea that ended before the last 50 runs and is started again *and* ends
-between two polls can be missed, as nothing in the list shows it.
+- **Runs that are started again** stay where they were in lists sorted by age. Gitea and Forgejo have a
+  list of tasks, sorted by when a runner took them, with a new one for each attempt: it leads to all of
+  them. GitHub has no such list, but filters by status: those queued or in progress are found, and
+  followed until they end. Runs that are queued for more than two days are left out: they never end.
+
+Known gap on GitHub: a run older than the last 50 that is started again *and* ends between two polls is
+missed, as nothing shows it but all pages of the list. On Gitea / Forgejo only one that never got to a
+runner is (all jobs skipped, or cancelled before).
+
+Tried on real servers with a runner (2026-12-24): Gitea 28.5, Forgejo 15.0 and 17.0, all kinds, and runs
+started again that the first page did not have. Found there, not in the docs:
+
+- Forgejo sends all runs and tasks that there ever were when a request has no `page`, whatever `limit`
+  says, and no `Link` header.
+- A task has the number of its run, not the id. Its `url` ends with the id on Gitea, with the number on
+  Forgejo.
 
 ## Lists
 
@@ -55,7 +69,7 @@ older pages until it is back at the known position):
 | | GitHub | GitLab | Gitea / Forgejo |
 |---|---|---|---|
 | `pull_request.opened`, `updated`, `merged`, `closed` | `pulls`, 1 | `merge_requests`, 1 | `pulls`, 1 |
-| `workflow_run.completed` | `actions/runs`, 1 + up to 10 unfinished ones | `pipelines`, 1 | `actions/runs`, 1 + up to 10 |
+| `workflow_run.completed` | `actions/runs`, 3 + up to 10 unfinished ones | `pipelines`, 1 | `actions/runs` and `actions/tasks`, 2 + up to 10, + those started again |
 | `issue.commented`, `pull_request.commented` | `issues/comments` and `pulls/comments`, 2 | `events?action=commented`, 1 | `issues/comments`, 1 (3 at the start) |
 | `pull_request.reviewed` | `pulls`, and `pulls/N/reviews` of those that changed, 1 + up to 20 | no | the same |
 | `release.published` | `releases`, 1 | `releases`, 1 | `releases`, 1 |

@@ -700,9 +700,24 @@ impl GtRelease {
     }
 }
 
+/// A page of runs or tasks.
 #[derive(Deserialize)]
-pub(super) struct GtWorkflowRuns {
-    pub(super) workflow_runs: Option<Vec<GtWorkflowRun>>,
+pub(super) struct GtActions<T> {
+    pub(super) total_count: Option<usize>,
+    pub(super) workflow_runs: Option<Vec<T>>,
+}
+
+/// A job taken by a runner. Each attempt is a new one.
+#[derive(Deserialize)]
+pub(super) struct GtTask {
+    pub(super) run_number: Option<u64>,
+    /// Web page of the run.
+    #[serde(default)]
+    pub(super) url: String,
+    #[serde(default)]
+    pub(super) status: String,
+    #[serde(default, deserialize_with = "crate::http::deserialize_opt_datetime")]
+    pub(super) created_at: Option<DateTime<Utc>>,
 }
 
 /// A CI run. Gitea copies GitHub's names, Forgejo has its own (the aliases).
