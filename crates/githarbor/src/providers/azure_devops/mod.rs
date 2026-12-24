@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
+use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::head::confirm_if_expected;
 use crate::http::{HttpClient, encode_segment};
@@ -36,8 +37,8 @@ use crate::repository::Repository;
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
 use client::{
-    API_VERSION, PAGE, api_path, encode_path, make_http, map_concurrent, not_supported,
-    paginate_skip, paginate_token, split_owner,
+    API_VERSION, PAGE, api_path, encode_path, make_http, not_supported, paginate_skip,
+    paginate_token, split_owner,
 };
 use patch::FileDiff;
 use pulls::parse_comment_key;

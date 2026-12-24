@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,7 +16,7 @@ class NotSupportedError(GitHarborError): ...
 class ValidationError(GitHarborError): ...
 
 class HeadMovedError(GitHarborError):
-    """The head of the pull request is not `expected_head_sha`: read it again."""
+    """The head of the pull request or branch is not `expected_head_sha`: read it again."""
 
     expected: str
     actual: str | None
@@ -526,6 +526,21 @@ class Repository:
         *,
         draft: bool = False,
     ) -> PullRequest: ...
+    async def commit_files(
+        self,
+        branch: str,
+        expected_head_sha: str,
+        message: str,
+        *,
+        write: Mapping[str, str | bytes] = ...,
+        delete: Sequence[str] = (),
+    ) -> Commit:
+        """Write and delete several files of a branch in one commit.
+
+        For GitHub, GitLab and Gitea / Forgejo. Raises `HeadMovedError` and changes nothing when the
+        branch is not at `expected_head_sha` any more.
+        """
+
     async def create_pull_request_from_diff(
         self,
         title: str,

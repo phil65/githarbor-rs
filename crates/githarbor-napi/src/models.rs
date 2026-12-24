@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use githarbor::*;
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{Buffer, Either};
 use napi_derive::napi;
 
 use crate::{JsWorkspaceStatus, dt_opt};
@@ -741,6 +741,41 @@ pub struct JsCreatePullRequestFromDiffInput {
     pub diff: String,
     pub head_branch: Option<String>,
     pub draft: Option<bool>,
+}
+
+#[napi(object)]
+pub struct JsCommitFilesInput {
+    pub branch: String,
+    /// The commit the branch must be at: a full SHA or a prefix of at least 7 digits.
+    pub expected_head_sha: String,
+    pub message: String,
+    /// Files to create or replace, by their path in the repository.
+    pub write: Option<HashMap<String, Either<String, Buffer>>>,
+    /// Paths of files to delete.
+    pub delete: Option<Vec<String>>,
+}
+
+impl From<JsCommitFilesInput> for CommitFiles {
+    fn from(input: JsCommitFilesInput) -> Self {
+        let mut writes: Vec<_> = input.write.unwrap_or_default().into_iter().collect();
+        writes.sort_by(|a, b| a.0.cmp(&b.0));
+        let writes = writes.into_iter().map(|(path, content)| FileChange::Write {
+            path,
+            content: match content {
+                Either::A(text) => text.into_bytes(),
+                Either::B(bytes) => bytes.into(),
+            },
+        });
+        let deletes = input.delete.unwrap_or_default().into_iter();
+        Self {
+            branch: input.branch,
+            expected_head_sha: input.expected_head_sha,
+            message: input.message,
+            changes: writes
+                .chain(deletes.map(|path| FileChange::Delete { path }))
+                .collect(),
+        }
+    }
 }
 
 #[napi(object)]

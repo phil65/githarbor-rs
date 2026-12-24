@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Commits without a checkout**: `commit_files` (TypeScript `commitFiles`) writes and deletes several
+  files of a branch in one commit, on GitHub, GitLab and Gitea / Forgejo. It needs the head of the
+  branch that was read, and fails with `HeadMoved` instead of overwriting someone else's change.
+
 ### Fixed
 - `poll_events` missed runs that were started again when they were older than the last 50. Gitea and
   Forgejo now find all of them, GitHub those that are queued or running at the time of a poll.

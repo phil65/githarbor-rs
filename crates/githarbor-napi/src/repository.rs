@@ -362,6 +362,17 @@ impl JsRepository {
             .map_err(to_napi_err)
     }
 
+    /// Write and delete several files of a branch in one commit (GitHub, GitLab, Gitea / Forgejo).
+    /// Fails without a change when the branch is not at `expectedHeadSha` any more.
+    #[napi]
+    pub async fn commit_files(&self, input: JsCommitFilesInput) -> napi::Result<JsCommit> {
+        self.inner
+            .commit_files(&input.into())
+            .await
+            .map(Into::into)
+            .map_err(to_napi_err)
+    }
+
     #[napi]
     pub async fn create_pull_request_from_diff(
         &self,

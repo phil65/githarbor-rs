@@ -24,7 +24,8 @@ pub enum Error {
     #[error("validation error: {0}")]
     Validation(String),
 
-    /// The head of a pull request is not the commit that was expected (`expected_head_sha`).
+    /// The head of a pull request or branch is not the commit that was expected
+    /// (`expected_head_sha`).
     #[error("{}", head_moved(.expected, .actual.as_deref()))]
     HeadMoved {
         expected: String,
@@ -93,8 +94,8 @@ fn head_moved(expected: &str, actual: Option<&str>) -> String {
         None => "the forge says it changed".to_string(),
     };
     format!(
-        "the head of the pull request is not {expected} any more: {now}. Read the pull request \
-         again before you merge or review it"
+        "the head is not {expected} any more: {now}. Read the pull request again before you merge \
+         or review, or the branch before you write"
     )
 }
 

@@ -4,11 +4,11 @@ use chrono::{DateTime, Utc};
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, LogPage};
 use crate::model::{
-    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitStatus, CompareResult,
-    CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment,
-    CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow, FileContent, FileEntry,
-    ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats,
-    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitFiles, CommitStatus,
+    CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
+    CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
+    FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label,
+    LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
     ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
     MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release, RepoInfo, RepoSummary,
     Review, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
@@ -230,6 +230,14 @@ pub trait ForgeRepository: Send + Sync {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value>;
+
+    /// Change several files in one commit. [`Repository::commit_files`] has checked the request.
+    async fn commit_files(&self, _req: &CommitFiles) -> Result<Commit> {
+        Err(Error::NotSupported {
+            feature: "commit_files",
+            forge: self.forge(),
+        })
+    }
 
     /// Create or update a file on a branch (used by `create_pull_request_from_diff`).
     async fn upsert_file(

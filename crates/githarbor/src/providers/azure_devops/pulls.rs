@@ -6,9 +6,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::AzureDevOpsRepository;
-use super::client::{map_concurrent, paginate_skip, paginate_token};
+use super::client::{paginate_skip, paginate_token};
 use super::patch::{FileDiff, file_diff};
 use super::types::*;
+use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::head::explain_refusal;
 use crate::model::{

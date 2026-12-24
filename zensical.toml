@@ -22,6 +22,7 @@ nav = [
     { "Tokens and hosts" = "authentication.md" },
     { "Merging what was read" = "merging.md" },
     { "Reviews with line comments" = "reviews.md" },
+    { "Commits without a checkout" = "commits.md" },
     { "Events" = "events.md" },
     { "Errors" = "errors.md" },
   ] },

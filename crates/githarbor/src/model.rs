@@ -829,6 +829,40 @@ pub struct CreatePullRequestReviewComment {
     pub side: DiffSide,
 }
 
+/// Request to change several files of a branch in one commit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CommitFiles {
+    /// Existing branch the commit goes on.
+    pub branch: String,
+    /// Commit the changes were made for, the head of the branch: a SHA, or at least 7 characters of
+    /// one. When the branch has another head by now, nothing is written
+    /// ([`Error::HeadMoved`](crate::Error::HeadMoved)).
+    pub expected_head_sha: String,
+    pub message: String,
+    pub changes: Vec<FileChange>,
+}
+
+/// What a commit does to one file. Paths are relative to the root of the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileChange {
+    /// Create the file, or replace all of its content. On GitHub, Gitea and Forgejo an
+    /// executable file stays executable.
+    Write { path: String, content: Vec<u8> },
+    /// Delete the file, which has to exist.
+    Delete { path: String },
+}
+
+impl FileChange {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Write { path, .. } | Self::Delete { path } => path,
+        }
+    }
+}
+
 /// Request to create a pull / merge request directly from a unified diff.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

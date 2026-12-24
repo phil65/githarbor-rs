@@ -8,6 +8,8 @@ use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::commit_files::confirm_branch;
+use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{
     Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP, last_change,
@@ -18,18 +20,18 @@ use crate::http::{
     total_count,
 };
 use crate::model::{
-    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
-    CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
-    CreatePullRequest, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile,
-    DispatchWorkflow, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
-    IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
-    ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
-    PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review,
-    ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
-    normalize_reaction_content,
+    Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
+    CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
+    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
+    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
+    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
+    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release,
+    RepoInfo, Review, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue,
+    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob,
+    WorkflowRun, normalize_reaction_content,
 };
 use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -2305,6 +2307,76 @@ impl ForgeRepository for GiteaRepository {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         self.http.request_json(method, path, body).await
+    }
+
+    async fn commit_files(&self, req: &CommitFiles) -> Result<Commit> {
+        #[derive(Serialize)]
+        struct Operation {
+            operation: &'static str,
+            path: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            content: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sha: Option<String>,
+        }
+        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        // Gitea and Forgejo do not compare the head of the branch, only the blob of each file.
+        let files = map_concurrent(req.changes.clone(), |change| {
+            let http = self.http.clone();
+            let api_path =
+                self.repo_path(&format!("/contents/{}", encode_file_path(change.path())));
+            let query = [("ref", head.clone())];
+            async move {
+                let existing = match http.get_json(&api_path, &query).await {
+                    Ok(GtContents::File(file)) => Some(file.sha),
+                    Ok(GtContents::Directory(_)) => {
+                        return Err(Error::Validation(format!(
+                            "'{}' is a directory, not a file",
+                            change.path()
+                        )));
+                    }
+                    Err(Error::NotFound(_)) => None,
+                    Err(err) => return Err(err),
+                };
+                Ok(match change {
+                    FileChange::Write { path, content } => Operation {
+                        operation: if existing.is_some() {
+                            "update"
+                        } else {
+                            "create"
+                        },
+                        path,
+                        content: Some(BASE64.encode(content)),
+                        sha: existing,
+                    },
+                    FileChange::Delete { path } if existing.is_none() => {
+                        return Err(Error::Validation(format!(
+                            "cannot delete '{path}': there is no such file"
+                        )));
+                    }
+                    FileChange::Delete { path } => Operation {
+                        operation: "delete",
+                        path,
+                        content: None,
+                        sha: existing,
+                    },
+                })
+            }
+        })
+        .await?;
+        let committed: Result<GtFilesResponse> = self
+            .http
+            .post_json(
+                &self.repo_path("/contents"),
+                &serde_json::json!({
+                    "branch": req.branch, "message": req.message, "files": files
+                }),
+            )
+            .await;
+        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        explain_refusal(committed, Some(&head), None, current)
+            .await
+            .map(|resp| resp.commit.into_model())
     }
 
     async fn upsert_file(

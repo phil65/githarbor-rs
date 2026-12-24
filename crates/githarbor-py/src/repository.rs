@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use githarbor::{
-    CiTriageOpts, ContributorSort, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
-    CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest,
-    DispatchWorkflow, DownloadOpts, EventKind, GetLatestReleaseOpts, IssueState, IssueStateFilter,
-    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
-    MergeMethod, MergePullRequest, Owner, PollEventsOpts, PrContextOpts, PullRequestStateFilter,
-    Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset,
+    CiTriageOpts, CommitFiles, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
+    CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease,
+    CreateRepoRequest, DispatchWorkflow, DownloadOpts, EventKind, FileChange, GetLatestReleaseOpts,
+    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Owner, PollEventsOpts, PrContextOpts,
+    PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
+    SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest, UploadReleaseAsset,
 };
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 
 use crate::error::err_to_py;
 use crate::model::{
@@ -21,6 +22,12 @@ use crate::model::{
     PyRelease, PyRepoInfo, PyRepoSummary, PyReviewLineComment, PyReviewThread, PyTag, PyUser,
     PyWorkflow, PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
 };
+
+#[derive(FromPyObject)]
+pub enum FileText {
+    Text(String),
+    Bytes(PyBackedBytes),
+}
 
 #[pyclass(name = "Repository")]
 #[derive(Clone)]
@@ -743,6 +750,39 @@ impl PyRepository {
             repo.create_pull_request(&req)
                 .await
                 .map(PyPullRequest::from)
+                .map_err(err_to_py)
+        })
+    }
+
+    #[pyo3(signature = (branch, expected_head_sha, message, *, write = BTreeMap::new(), delete = Vec::new()))]
+    fn commit_files<'py>(
+        &self,
+        py: Python<'py>,
+        branch: String,
+        expected_head_sha: String,
+        message: String,
+        write: BTreeMap<String, FileText>,
+        delete: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        let writes = write.into_iter().map(|(path, content)| FileChange::Write {
+            path,
+            content: match content {
+                FileText::Text(text) => text.into_bytes(),
+                FileText::Bytes(bytes) => bytes.to_vec(),
+            },
+        });
+        let deletes = delete.into_iter().map(|path| FileChange::Delete { path });
+        let req = CommitFiles {
+            branch,
+            expected_head_sha,
+            message,
+            changes: writes.chain(deletes).collect(),
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            repo.commit_files(&req)
+                .await
+                .map(PyCommit::from)
                 .map_err(err_to_py)
         })
     }

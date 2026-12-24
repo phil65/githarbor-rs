@@ -892,3 +892,58 @@ describe("githarbor-napi", () => {
     await expect(bitbucket.listIssues()).rejects.toThrow(/not supported/i);
   });
 });
+
+test("commitFiles writes and deletes files in one commit", async () => {
+  const head = "a".repeat(40);
+  const done = "c".repeat(40);
+  const writes: Record<string, any> = {};
+  const forge = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const route = new URL(req.url).pathname.replace("/repos/phil65/notes", "");
+      if (req.method !== "GET") writes[route] = await req.json();
+      const answers: Record<string, unknown> = {
+        "/branches/main": { name: "main", commit: { sha: head, commit: { message: "Start" } } },
+        [`/git/commits/${head}`]: { sha: head, message: "Start", tree: { sha: "root" } },
+        "/git/trees/root": {
+          tree: [{ path: "old.md", mode: "100644", type: "blob", sha: "b1" }],
+        },
+        "/git/blobs": { sha: "blob" },
+        "/git/trees": { sha: "tree" },
+        "/git/commits": { sha: done, message: "Sync", tree: { sha: "tree" }, parents: [{ sha: head }] },
+        "/git/refs/heads/main": { ref: "refs/heads/main", object: { sha: done } },
+      };
+      const answer = answers[route];
+      return answer
+        ? Response.json(answer)
+        : Response.json({ message: "Not Found" }, { status: 404 });
+    },
+  });
+  try {
+    const repo = open("https://github.com/phil65/notes", {
+      baseUrl: `http://127.0.0.1:${forge.port}`,
+      token: "test-tok",
+    });
+    const input = { branch: "main", expectedHeadSha: head, message: "Sync" };
+    const commit = await repo.commitFiles({
+      ...input,
+      write: { "b.bin": Buffer.from([0xff]), "a.md": "# Ä\n" },
+      delete: ["old.md"],
+    });
+    expect(commit.sha).toBe(done);
+    expect(commit.parents).toEqual([head]);
+    expect(writes["/git/blobs"].content).toBe("/w==");
+    expect(writes["/git/trees"].tree).toEqual([
+      { path: "a.md", mode: "100644", type: "blob", content: "# Ä\n" },
+      { path: "b.bin", mode: "100644", type: "blob", sha: "blob" },
+      { path: "old.md", mode: "100644", type: "blob", sha: null },
+    ]);
+
+    await expect(
+      repo.commitFiles({ ...input, expectedHeadSha: "b".repeat(40), write: { "a.md": "" } }),
+    ).rejects.toMatchObject({ code: "Cancelled", message: expect.stringContaining("the branch") });
+    await expect(repo.commitFiles(input)).rejects.toThrow();
+  } finally {
+    forge.stop(true);
+  }
+});

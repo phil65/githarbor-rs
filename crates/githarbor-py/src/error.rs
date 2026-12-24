@@ -44,7 +44,7 @@ create_exception!(
     githarbor_rs,
     HeadMovedError,
     GitHarborError,
-    "The head of the pull request is not `expected_head_sha`. `expected` and `actual` (None when \
+    "The head of the pull request or branch is not `expected_head_sha`. `expected` and `actual` (None when \
      unknown) name both commits."
 );
 

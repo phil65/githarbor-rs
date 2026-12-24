@@ -50,6 +50,11 @@ export declare class Repository {
   getPullRequest(number: number): Promise<JsPullRequest>
   listPullRequests(options?: JsListPullRequestsOptions | undefined | null): Promise<Array<JsPullRequest>>
   createPullRequest(input: JsCreatePullRequestInput): Promise<JsPullRequest>
+  /**
+   * Write and delete several files of a branch in one commit (GitHub, GitLab, Gitea / Forgejo).
+   * Fails without a change when the branch is not at `expectedHeadSha` any more.
+   */
+  commitFiles(input: JsCommitFilesInput): Promise<JsCommit>
   createPullRequestFromDiff(input: JsCreatePullRequestFromDiffInput): Promise<JsPullRequest>
   addPrComment(number: number, body: string): Promise<JsComment>
   addPrReviewComment(input: JsCreateReviewCommentInput): Promise<JsComment>
@@ -229,6 +234,17 @@ export interface JsCommitBrief {
   author?: string
   committedAt?: string
   url?: string
+}
+
+export interface JsCommitFilesInput {
+  branch: string
+  /** The commit the branch must be at: a full SHA or a prefix of at least 7 digits. */
+  expectedHeadSha: string
+  message: string
+  /** Files to create or replace, by their path in the repository. */
+  write?: Record<string, string | Buffer>
+  /** Paths of files to delete. */
+  delete?: Array<string>
 }
 
 export interface JsCommitStats {

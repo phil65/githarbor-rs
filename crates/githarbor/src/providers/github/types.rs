@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::events::{EventKind, ForgeEvent};
 use crate::model::*;
@@ -273,6 +273,55 @@ pub(super) struct GhVerification {
     pub(super) verified: bool,
 }
 
+/// A commit of the Git database API.
+#[derive(Deserialize)]
+pub(super) struct GhGitCommit {
+    pub(super) sha: String,
+    pub(super) tree: GhShaRef,
+    pub(super) parents: Option<Vec<GhShaRef>>,
+    pub(super) html_url: Option<String>,
+    #[serde(flatten)]
+    pub(super) commit: GhCommitInner,
+}
+
+impl GhGitCommit {
+    pub(super) fn into_model(self) -> Commit {
+        GhCommit {
+            sha: self.sha,
+            commit: self.commit,
+            author: None,
+            committer: None,
+            parents: self.parents,
+            html_url: self.html_url,
+            stats: None,
+            files: None,
+        }
+        .into_model()
+    }
+}
+
+/// A file of a tree to create.
+#[derive(Serialize)]
+pub(super) struct GhNewTreeEntry {
+    pub(super) path: String,
+    pub(super) mode: &'static str,
+    pub(super) r#type: &'static str,
+    #[serde(flatten)]
+    pub(super) data: GhNewTreeData,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum GhNewTreeData {
+    Content {
+        content: String,
+    },
+    /// `null` deletes the file.
+    Sha {
+        sha: Option<String>,
+    },
+}
+
 #[derive(Deserialize)]
 pub(super) struct GhCommitStats {
     pub(super) additions: u64,
@@ -398,6 +447,8 @@ pub(super) struct GhContentEntry {
 
 #[derive(Deserialize)]
 pub(super) struct GhGitTreeResp {
+    #[serde(default)]
+    pub(super) truncated: bool,
     pub(super) tree: Vec<GhGitTreeEntry>,
 }
 
