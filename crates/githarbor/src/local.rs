@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::url::without_credentials;
 
 /// Locate the `.git` directory (and common git dir for worktrees) starting from `path`.
 fn find_git_config(start: &Path) -> Result<PathBuf> {
@@ -91,7 +92,7 @@ fn strip_git_comment(s: &str) -> &str {
     s.trim_end()
 }
 
-/// Parse `[remote "<name>"]` URLs from a git config file's contents.
+/// Parse `[remote "<name>"]` URLs from a git config file's contents, without credentials in them.
 fn parse_remotes(config_text: &str) -> BTreeMap<String, String> {
     let mut remotes = BTreeMap::new();
     let mut current_remote: Option<String> = None;
@@ -112,7 +113,7 @@ fn parse_remotes(config_text: &str) -> BTreeMap<String, String> {
             && let Some((key, value)) = line.split_once('=')
             && key.trim().eq_ignore_ascii_case("url")
         {
-            let cleaned = value.trim().trim_matches('"').to_string();
+            let cleaned = without_credentials(value.trim().trim_matches('"'));
             if !cleaned.is_empty() {
                 remotes.entry(remote_name.clone()).or_insert(cleaned);
             }
@@ -138,6 +139,7 @@ fn parse_remote_header(header: &str) -> Option<String> {
 /// Resolve `(remote_name, remote_url)` from a local Git checkout.
 ///
 /// If `remote` is `None`, prefers `"origin"` and falls back to the first configured remote.
+/// Credentials in the URL are left out.
 pub fn resolve_local_remote_with_name(
     path: impl AsRef<Path>,
     remote: Option<&str>,
@@ -175,6 +177,7 @@ pub fn resolve_local_remote_with_name(
 /// submodule, or bare repo).
 ///
 /// If `remote` is `None`, prefers `"origin"` and falls back to the first configured remote.
+/// Credentials in the URL are left out.
 pub fn resolve_local_remote(path: impl AsRef<Path>, remote: Option<&str>) -> Result<String> {
     resolve_local_remote_with_name(path, remote).map(|(_, url)| url)
 }
@@ -286,6 +289,16 @@ mod tests {
             remotes.get("upstream").map(String::as_str),
             Some("https://github.com/up/repo.git#keep-in-quotes")
         );
+    }
+
+    #[test]
+    fn leaves_out_credentials_in_remote_urls() {
+        let remotes = parse_remotes(
+            "[remote \"origin\"]\n\turl = https://me:s3cret@github.com/o/r.git\n\
+             [remote \"ssh\"]\n\turl = git@github.com:o/r.git\n",
+        );
+        assert_eq!(remotes["origin"], "https://github.com/o/r.git");
+        assert_eq!(remotes["ssh"], "git@github.com:o/r.git");
     }
 
     #[test]

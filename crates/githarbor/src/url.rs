@@ -47,6 +47,46 @@ impl OwnerRef {
     }
 }
 
+/// Host and path of an SCP-style SSH URL (`git@host:path`: no `://`, an `@` before the `:`).
+fn split_scp_url(url: &str) -> Option<(&str, &str)> {
+    if url.contains("://") {
+        return None;
+    }
+    let (user_host, path) = url.split_once(':')?;
+    let (_, host) = user_host.split_once('@')?;
+    (!host.is_empty() && !path.is_empty()).then_some((host, path))
+}
+
+/// `raw` without a user name, password or token in it, for everything that is shown or handed out:
+/// requests take their token from [`crate::http::resolve_token`], never from the URL. The user name
+/// of an SSH URL stays, as it is needed and no secret.
+pub(crate) fn without_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if split_scp_url(trimmed).is_some() {
+        return trimmed.to_string();
+    }
+    match Url::parse(trimmed) {
+        Ok(mut url) if url.has_authority() => {
+            let is_ssh = url.scheme() == "ssh";
+            if url.password().is_none() && (is_ssh || url.username().is_empty()) {
+                return trimmed.to_string();
+            }
+            // Both fail only for a URL without a host, which has no credentials.
+            let _ = url.set_password(None);
+            if !is_ssh {
+                let _ = url.set_username("");
+            }
+            url.into()
+        }
+        _ if crate::local::looks_like_local_path(trimmed) => trimmed.to_string(),
+        // Not a valid URL, so nobody knows where the credentials end: at the last `@` at most.
+        _ => match trimmed.rsplit_once('@') {
+            Some((_, rest)) => format!("***@{rest}"),
+            None => trimmed.to_string(),
+        },
+    }
+}
+
 /// Normalize SCP-style SSH URLs (`git@host:owner/repo.git`) into a parseable `Url`.
 fn parse_git_url(raw: &str) -> Result<Url> {
     let trimmed = raw.trim();
@@ -54,25 +94,25 @@ fn parse_git_url(raw: &str) -> Result<Url> {
         return Err(Error::InvalidUrl("empty URL".into()));
     }
 
-    // Handle SCP-style `git@host:path` (no `://`, has `@` before `:`)
-    if !trimmed.contains("://")
-        && let Some((user_host, path)) = trimmed.split_once(':')
-        && let Some((_, host)) = user_host.split_once('@')
-        && !host.is_empty()
-        && !path.is_empty()
-    {
+    if let Some((host, path)) = split_scp_url(trimmed) {
         let normalized = format!("https://{host}/{}", path.trim_start_matches('/'));
         return Url::parse(&normalized)
             .map_err(|e| Error::InvalidUrl(format!("invalid SSH URL '{trimmed}': {e}")));
     }
 
-    let url = Url::parse(trimmed)
-        .map_err(|e| Error::InvalidUrl(format!("invalid URL '{trimmed}': {e}")))?;
+    let url = Url::parse(trimmed).map_err(|e| {
+        Error::InvalidUrl(format!(
+            "invalid URL '{}': {e}",
+            without_credentials(trimmed)
+        ))
+    })?;
 
     match url.scheme() {
         "http" | "https" | "ssh" | "git" => Ok(url),
-        scheme => Err(Error::InvalidUrl(format!(
-            "unsupported URL scheme '{scheme}' in '{trimmed}'"
+        // The scheme is not named: in `user:password@host` it is the user.
+        _ => Err(Error::InvalidUrl(format!(
+            "unsupported URL scheme in '{}'",
+            without_credentials(trimmed)
         ))),
     }
 }
@@ -165,7 +205,9 @@ fn ensure_bitbucket_cloud(forge: ForgeKind, host: &str, opts: &ClientOptions) ->
         return Err(bitbucket_data_center_error(host));
     }
     match opts.base_url {
-        Some(ref base) if base.contains("/rest/api") => Err(bitbucket_data_center_error(base)),
+        Some(ref base) if base.contains("/rest/api") => {
+            Err(bitbucket_data_center_error(&without_credentials(base)))
+        }
         _ => Ok(()),
     }
 }
@@ -391,9 +433,10 @@ fn without_owner_mark(segment: &str) -> String {
 }
 
 fn host_with_port(url: &Url) -> Result<(String, String)> {
-    let raw_host = url
-        .host_str()
-        .ok_or_else(|| Error::InvalidUrl(format!("URL missing host: '{url}'")))?;
+    let raw_host = url.host_str().ok_or_else(|| {
+        let shown = without_credentials(url.as_str());
+        Error::InvalidUrl(format!("URL missing host: '{shown}'"))
+    })?;
     let host = canonical_default_host(raw_host);
     // Only preserve explicit ports from HTTP(S) URLs; SSH/Git ports (e.g. :22 or :2222) are not
     // the HTTPS API port.
@@ -417,6 +460,8 @@ fn web_scheme(url: &Url, is_default_host: bool) -> &'static str {
 /// Parse a repository URL (HTTPS or SSH) into a [`RepoRef`].
 pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
     let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
+    // From here on only for error messages.
+    let raw = &without_credentials(raw);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     ensure_bitbucket_cloud(forge, &host, opts)?;
@@ -511,6 +556,8 @@ pub fn parse_repo_url(raw: &str, opts: &ClientOptions) -> Result<RepoRef> {
 /// Parse an owner (user / organization / group) URL into an [`OwnerRef`].
 pub fn parse_owner_url(raw: &str, opts: &ClientOptions) -> Result<OwnerRef> {
     let url = rewrite_cursor_origin_web_url(parse_git_url(raw)?);
+    // From here on only for error messages.
+    let raw = &without_credentials(raw);
     let (host, hwp) = host_with_port(&url)?;
     let (forge, is_default_host) = detect_forge(&host, opts.forge)?;
     ensure_bitbucket_cloud(forge, &host, opts)?;
@@ -624,6 +671,85 @@ mod tests {
         let ssh_scheme = parse_repo_url("ssh://git@github.com/phil65/githarbor", &opts).unwrap();
         assert_eq!(ssh_scheme.owner, "phil65");
         assert_eq!(ssh_scheme.name, "githarbor");
+    }
+
+    #[test]
+    fn credentials_are_removed_from_urls() {
+        for (raw, shown) in [
+            ("https://github.com/o/r.git", "https://github.com/o/r.git"),
+            (
+                "https://me:SECRET@github.com/o/r.git",
+                "https://github.com/o/r.git",
+            ),
+            ("https://SECRET@github.com/o/r", "https://github.com/o/r"),
+            ("https://:SECRET@github.com/o/r", "https://github.com/o/r"),
+            (
+                "https://me:SEC@RET@github.com/o/r",
+                "https://github.com/o/r",
+            ),
+            ("https:/me:SECRET@github.com/o/r", "https://github.com/o/r"),
+            (
+                "http://me:SECRET@127.0.0.1:3000/o/r",
+                "http://127.0.0.1:3000/o/r",
+            ),
+            (
+                "https://source.tanstack.com/@o/r",
+                "https://source.tanstack.com/@o/r",
+            ),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("ssh://git@github.com:22/o/r", "ssh://git@github.com:22/o/r"),
+            (
+                "ssh://git:SECRET@github.com/o/r",
+                "ssh://git@github.com/o/r",
+            ),
+            ("me:SECRET@github.com/o/r", "***@github.com/o/r"),
+            ("me:SECRET@github.com:o/r", "***@github.com:o/r"),
+            ("SECRET@github.com/o/r", "***@github.com/o/r"),
+            (
+                "https://me:SECRET@github.com:port/o/r",
+                "***@github.com:port/o/r",
+            ),
+            ("/srv/git@home/r.git", "/srv/git@home/r.git"),
+            ("../r.git", "../r.git"),
+        ] {
+            assert_eq!(without_credentials(raw), shown, "{raw}");
+        }
+    }
+
+    #[test]
+    fn errors_do_not_quote_credentials() {
+        let opts = ClientOptions::default();
+        let base = |base: &str| ClientOptions::default().with_base_url(base);
+        for (url, opts) in [
+            ("https://me:s3cret@github.com/onlyowner", &opts),
+            ("https://me:s3cret@github.com", &opts),
+            ("https://me:s3cret@gitlab.com/-/x", &opts),
+            ("https://me:s3cret@github.com/o/.git", &opts),
+            ("https://me:s3cret@github.com:port/o/r", &opts),
+            ("https://me:s3cret@origin.cursor.com/git/o", &opts),
+            ("https://me:s3cret@dev.azure.com/o/p", &opts),
+            ("https://me:s3cret@dev.azure.com/o/%2F/_git/r", &opts),
+            ("https://me:s3cret@git.corp.example/o/r", &opts),
+            ("ftp://me:s3cret@github.com/o/r", &opts),
+            ("me:s3cret@github.com/o/r", &opts),
+            ("s3cret:x-oauth-basic@github.com/o/r", &opts),
+            ("s3cret@github.com/o/r", &opts),
+            (
+                "https://bitbucket.org/o/r",
+                &base("https://me:s3cret@b.example/rest/api/1.0"),
+            ),
+        ] {
+            let err = parse_repo_url(url, opts).unwrap_err().to_string();
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        for url in [
+            "https://me:s3cret@github.com",
+            "https://me:s3cret@source.tanstack.com/@",
+            "https://me:s3cret@dev.azure.com",
+        ] {
+            let err = parse_owner_url(url, &opts).unwrap_err().to_string();
+            assert!(!err.contains("s3cret"), "{err}");
+        }
     }
 
     #[test]

@@ -62,6 +62,7 @@ where
 
 use crate::error::{Error, Result};
 use crate::model::{ClientOptions, ForgeKind, RateLimit};
+use crate::url::without_credentials;
 
 const DEFAULT_USER_AGENT: &str = concat!("githarbor-rs/", env!("CARGO_PKG_VERSION"));
 
@@ -1119,8 +1120,10 @@ impl HttpClient {
     /// Resolve a pagination target (`Link: rel="next"` or a body `next` URL) against
     /// `self.base_url` and verify same-origin.
     pub fn resolve_next_link(&self, next_url: &str) -> Result<String> {
-        let base = url::Url::parse(&format!("{}/", self.base_url))
-            .map_err(|e| Error::InvalidUrl(format!("invalid base URL '{}': {e}", self.base_url)))?;
+        let base = url::Url::parse(&format!("{}/", self.base_url)).map_err(|e| {
+            let base = without_credentials(&self.base_url);
+            Error::InvalidUrl(format!("invalid base URL '{base}': {e}"))
+        })?;
         let resolved = base
             .join(next_url)
             .map_err(|e| Error::Validation(format!("invalid pagination link '{next_url}': {e}")))?;
@@ -1987,7 +1990,9 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
         && let Ok(val) = resp.json::<serde_json::Value>().await
         && val.get("displayName").and_then(|v| v.as_str()) == Some("Bitbucket")
     {
-        return Err(crate::url::bitbucket_data_center_error(base));
+        return Err(crate::url::bitbucket_data_center_error(
+            &without_credentials(base),
+        ));
     }
 
     if gitlab_401_fallback {
@@ -1995,7 +2000,8 @@ pub async fn probe_forge(origin: &str, opts: &ClientOptions) -> Result<ForgeKind
     }
 
     Err(Error::InvalidUrl(format!(
-        "could not auto-detect forge at '{base}'; pass ClientOptions::with_forge(...)"
+        "could not auto-detect forge at '{}'; pass ClientOptions::with_forge(...)",
+        without_credentials(base)
     )))
 }
 

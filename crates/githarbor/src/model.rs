@@ -1220,6 +1220,7 @@ pub struct WorkspaceStatus {
     pub dirty: bool,
     pub changes: Vec<WorkspaceChange>,
     pub remote_name: String,
+    /// Without credentials that the configured URL may have.
     pub remote_url: String,
     pub forge: ForgeKind,
     pub owner: String,

@@ -133,7 +133,7 @@ impl Workspace {
         &self.remote_name
     }
 
-    /// URL of the paired Git remote.
+    /// URL of the paired Git remote, without credentials in it.
     pub fn remote_url(&self) -> &str {
         &self.remote_url
     }
@@ -682,6 +682,20 @@ mod tests {
         std::fs::write(dir.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
         git(dir, &["add", "hello.txt"]);
         git(dir, &["commit", "-m", "initial"]);
+    }
+
+    #[cfg(feature = "github")]
+    #[test]
+    fn status_has_no_credentials_of_the_remote_url() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        let url = "https://me:s3cret@github.com/o/r.git";
+        git(dir.path(), &["remote", "set-url", "origin", url]);
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        assert_eq!(ws.remote_url(), "https://github.com/o/r.git");
+        let status = serde_json::to_string(&ws.status().unwrap()).unwrap();
+        assert!(!status.contains("s3cret"), "{status}");
+        assert!(status.contains("https://github.com/o/r.git"), "{status}");
     }
 
     #[cfg(feature = "github")]

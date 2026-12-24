@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   named one (`remote`), or a checkout with such a remote (`path`). It now goes only to the scheme, host and
   port of the default repository, for every tool. Only servers with `--token` and without `--base-url` were
   affected, not tokens from environment variables or from the logins of `gh`, `glab`, `tea` and `src`.
+- **Credentials in the URL of a Git remote** (`https://user:token@host/...`) were part of the output of the
+  MCP tools `workspace_status` and `get_workspace_brief`, of the resource `githarbor://workspace/brief`, the
+  prompt `workspace-brief`, `ws-status --json` and `brief --json`, of `remote_url` and
+  `resolve_local_remote` in all languages, and of some errors about invalid URLs. They are left out now.
 
 ### Fixed
 - `create_pr_from_local_diff` failed when the change added or renamed a file, or filled an empty one.
@@ -36,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - GitLab: `RepoInfo.name` was the display name of a project. It is now the name in the URL, as on the
   other forges, so that a listed project can be opened or deleted by it.
+- `remote_url` and `resolve_local_remote` give the URL of a remote without credentials in it. Only the user
+  name of an SSH URL (`git@`) stays.
 - MCP server: the host that `--token` is for is read once, when the server starts. Without a repository
   there, the token is not used, and the server says so on stderr.
 - Rust: `Changes` has the new field `older`.
