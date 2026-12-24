@@ -25,8 +25,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `resolve_local_remote` in all languages, and of some errors about invalid URLs. They are left out now,
   as are a query and a fragment.
 - **Redirects to another host**: the token was left out of the first request to that host, but sent again
-  when it redirected once more to itself. This affected every forge except GitLab. Such redirects are now
-  followed without credentials to the end, and refused for requests that write.
+  when it redirected once more to itself. This affected every forge except GitLab, and credentials in
+  `base_url`. Such redirects are now followed without credentials to the end, and refused for requests that
+  write. Errors on the way no longer contain the URL of the other host, which can be a signed one.
 
 ### Fixed
 - `create_pr_from_local_diff` failed when the change added or renamed a file, or filled an empty one.

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -460,6 +460,7 @@ impl HttpClient {
         let (client, req) = req.build_split();
         let req = req?;
         let method = req.method().clone();
+        let start = Instant::now();
         let resp = client.execute(req).await?;
         let Some(target) = cross_origin_target(&resp) else {
             return Ok(resp);
@@ -474,11 +475,15 @@ impl HttpClient {
                 target.origin().ascii_serialization()
             )));
         }
-        let req = self.anonymous_client()?.request(method, target);
-        Ok(self
-            .apply_headers(req, extra_req_headers, false)
+        let req = self
+            .anonymous_client()?
+            .request(method, target)
+            .timeout(self.timeout.saturating_sub(start.elapsed()));
+        // The URL is left out of the error: that of a storage is often signed, thus a secret.
+        self.apply_headers(req, extra_req_headers, false)
             .send()
-            .await?)
+            .await
+            .map_err(|e| Error::Http(e.without_url()))
     }
 
     fn no_redirect_client(&self) -> Result<&reqwest::Client> {
@@ -812,7 +817,10 @@ impl HttpClient {
             if !current_query.is_empty() {
                 req = req.query(current_query);
             }
-            let resp = req.send().await.map_err(Error::Http)?;
+            let resp = req.send().await.map_err(|e| {
+                // The URL of a storage is often signed, thus a secret
+                Error::Http(if include_auth { e } else { e.without_url() })
+            })?;
             if include_auth {
                 self.record_rate_limit(resp.headers());
             }
@@ -1601,11 +1609,12 @@ fn is_sign_in_url(url: &url::Url) -> bool {
         .is_some_and(|last| last.eq_ignore_ascii_case("_signin"))
 }
 
+/// Never [`CrossOrigin::Follow`]: without a token the base URL can still have credentials in it.
 fn cross_origin_redirects(auth_scheme: AuthScheme, has_token: bool) -> CrossOrigin {
-    match (has_token, auth_scheme) {
-        (false, _) => CrossOrigin::Follow,
-        (true, AuthScheme::PrivateToken) => CrossOrigin::Refuse,
-        (true, _) => CrossOrigin::Stop,
+    if has_token && auth_scheme == AuthScheme::PrivateToken {
+        CrossOrigin::Refuse
+    } else {
+        CrossOrigin::Stop
     }
 }
 
@@ -1614,8 +1623,10 @@ fn cross_origin_target(resp: &Response) -> Option<url::Url> {
     if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         return None;
     }
+    // Not `to_str`: some servers don't percent-encode other characters than ASCII.
     let location = resp.headers().get(reqwest::header::LOCATION)?;
-    let target = resp.url().join(location.to_str().ok()?).ok()?;
+    let location = std::str::from_utf8(location.as_bytes()).ok()?;
+    let target = resp.url().join(location).ok()?;
     (target.origin() != resp.url().origin()).then_some(target)
 }
 
@@ -2830,6 +2841,91 @@ mod tests {
                     assert!(matches!(err, Error::Validation(_)), "{err:?}");
                 }
                 seen += 2;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_of_the_base_url_do_not_follow_redirects_either() {
+        let home = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(path("/start"))
+            .and(wiremock::matchers::header_exists("authorization"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/a/\u{fc}", other.uri()).as_bytes()),
+            )
+            .mount(&home)
+            .await;
+        Mock::given(path("/a/%C3%BC")) // Sent as it is, not percent-encoded
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/b"))
+            .mount(&other)
+            .await;
+        Mock::given(path("/b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 5})))
+            .mount(&other)
+            .await;
+        let http = HttpClient::new(
+            home.uri().replace("://", "://me:secret@"),
+            AuthScheme::Token,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+        let item: Item = http.get_json("/start", &[]).await.unwrap();
+        assert_eq!(item.id, 5);
+        let received = other.received_requests().await.unwrap();
+        assert_eq!(received.len(), 2);
+        assert!(
+            received
+                .iter()
+                .all(|r| !r.headers.contains_key("authorization"))
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_to_a_storage_share_the_timeout_and_keep_its_url_out_of_errors() {
+        let home = MockServer::start().await;
+        let storage = MockServer::start().await;
+        let delay = Duration::from_millis(400);
+        for (at, to) in [
+            ("/slow", format!("{}/slow?sig=SIGNED", storage.uri())),
+            ("/dead", "http://127.0.0.1:1/x?sig=SIGNED".to_string()),
+        ] {
+            Mock::given(path(at))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", to)
+                        .set_delay(delay),
+                )
+                .mount(&home)
+                .await;
+        }
+        Mock::given(path("/slow"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay))
+            .mount(&storage)
+            .await;
+        for scheme in [AuthScheme::Bearer, AuthScheme::PrivateToken] {
+            let opts = ClientOptions::default().with_max_retries(0);
+            let http = HttpClient::new(
+                home.uri(),
+                scheme,
+                Some("secret".into()),
+                HeaderMap::new(),
+                &ClientOptions {
+                    timeout: Duration::from_millis(600),
+                    ..opts
+                },
+            )
+            .unwrap();
+            let err = http.get_bytes("/dead", &[]).await.unwrap_err();
+            assert!(matches!(err, Error::Http(_)), "{err:?}");
+            assert!(!format!("{err} {err:?}").contains("SIGNED"), "{err:?}");
+            if scheme == AuthScheme::Bearer {
+                let err = http.get_bytes("/slow", &[]).await.unwrap_err();
+                assert!(matches!(&err, Error::Http(e) if e.is_timeout()), "{err:?}");
+                assert!(!format!("{err} {err:?}").contains("SIGNED"), "{err:?}");
             }
         }
     }

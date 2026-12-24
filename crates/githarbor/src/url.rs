@@ -67,6 +67,8 @@ pub(crate) fn without_credentials(raw: &str) -> String {
         return trimmed.to_string();
     }
     match Url::parse(trimmed) {
+        // A path, in which `#` and `?` may be part of a name
+        Ok(url) if url.scheme() == "file" => trimmed.to_string(),
         Ok(mut url) if url.has_authority() => {
             let is_ssh = url.scheme() == "ssh";
             if url.password().is_none()
@@ -90,8 +92,9 @@ pub(crate) fn without_credentials(raw: &str) -> String {
         // nowhere (`https://user:token`).
         _ => match (trimmed.rsplit_once('@'), trimmed.split_once("://")) {
             (Some((_, rest)), _) => format!("***@{}", rest.split(['?', '#']).next().unwrap_or("")),
-            (None, Some((scheme, _))) => format!("{scheme}://***"),
-            (None, None) => trimmed.to_string(),
+            // Not the URL of a remote helper (`codecommit::us-east-1://repo`)
+            (None, Some((scheme, _))) if !scheme.contains("::") => format!("{scheme}://***"),
+            (None, _) => trimmed.to_string(),
         },
     }
 }
@@ -729,6 +732,11 @@ mod tests {
             ),
             ("https://me:SECRET%40github.com/o/r", "https://***"),
             ("https://me:SECRET", "https://***"),
+            ("file:///srv/c#/r.git", "file:///srv/c#/r.git"),
+            (
+                "codecommit::us-east-1://repo",
+                "codecommit::us-east-1://repo",
+            ),
             ("/srv/git@home/r.git", "/srv/git@home/r.git"),
             ("../r.git", "../r.git"),
         ] {
