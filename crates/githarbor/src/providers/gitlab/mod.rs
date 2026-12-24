@@ -362,6 +362,7 @@ impl ForgeRepository for GitLabRepository {
         struct GlStatus {
             name: String,
             status: String,
+            allow_failure: Option<bool>,
             description: Option<String>,
             target_url: Option<String>,
             created_at: Option<DateTime<Utc>>,
@@ -377,18 +378,32 @@ impl ForgeRepository for GitLabRepository {
             .first()
             .and_then(|s| s.sha.clone())
             .unwrap_or_else(|| git_ref.to_string());
-        let checks: Vec<StatusCheck> = raw
-            .into_iter()
-            .map(|s| StatusCheck {
+        // What each check means for the commit, by the rules GitLab has for the status of a pipeline.
+        let mut effects = Vec::with_capacity(raw.len());
+        let mut checks = Vec::with_capacity(raw.len());
+        for s in raw {
+            let allow_failure = s.allow_failure.unwrap_or(false);
+            let state = match s.status.as_str() {
+                "skipped" => CommitStatusState::Success,
+                "scheduled" => CommitStatusState::Pending,
+                // The pipeline waits for somebody to start it.
+                "manual" if !allow_failure => CommitStatusState::Pending,
+                other => CommitStatusState::parse_loose(other),
+            };
+            effects.push(match s.status.as_str() {
+                "failed" | "canceled" | "manual" if allow_failure => CommitStatusState::Success,
+                _ => state,
+            });
+            checks.push(StatusCheck {
                 context: s.name,
-                state: CommitStatusState::parse_loose(&s.status),
+                state,
                 description: s.description,
                 target_url: s.target_url,
                 created_at: s.created_at,
                 updated_at: s.finished_at,
-            })
-            .collect();
-        let state = aggregate_status(&checks);
+            });
+        }
+        let state = aggregate_status(&effects);
         Ok(CommitStatus { sha, state, checks })
     }
 
@@ -2423,27 +2438,25 @@ impl ForgeOwner for GitLabOwner {
     }
 }
 
-fn aggregate_status(checks: &[StatusCheck]) -> CommitStatusState {
-    if checks.is_empty() {
+fn aggregate_status(states: &[CommitStatusState]) -> CommitStatusState {
+    if states.is_empty() {
         return CommitStatusState::Unknown;
     }
-    if checks.iter().any(|c| {
-        matches!(
-            c.state,
-            CommitStatusState::Failure | CommitStatusState::Error
-        )
-    }) {
+    if states
+        .iter()
+        .any(|s| matches!(s, CommitStatusState::Failure | CommitStatusState::Error))
+    {
         return CommitStatusState::Failure;
     }
-    if checks
+    if states
         .iter()
-        .any(|c| matches!(c.state, CommitStatusState::Pending))
+        .any(|s| matches!(s, CommitStatusState::Pending))
     {
         return CommitStatusState::Pending;
     }
-    if checks
+    if states
         .iter()
-        .all(|c| matches!(c.state, CommitStatusState::Success))
+        .all(|s| matches!(s, CommitStatusState::Success))
     {
         return CommitStatusState::Success;
     }
