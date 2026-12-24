@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - `poll_events` missed runs that were started again when they were older than the last 50. Gitea and
   Forgejo now find all of them, GitHub those that are queued or running at the time of a poll.
+- GitLab: `get_commit_status` follows the rules of pipelines. Jobs that are allowed to fail and optional
+  manual jobs no longer make a commit `Failure` or `Unknown`, skipped jobs count as success, and delayed
+  jobs and manual ones that block the pipeline as pending.
 - Forgejo, Codeberg: `list_workflow_runs` and `poll_events` loaded every run of the repository, which
   timed out for large ones.
 

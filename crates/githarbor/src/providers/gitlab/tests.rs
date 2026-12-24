@@ -325,6 +325,48 @@ async fn gitlab_ci_loop_and_labels_milestones() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_status_follows_the_pipeline_rules() {
+    use CommitStatusState::{Error, Failure, Pending, Success, Unknown};
+
+    // Next to a job that passed: status, `allow_failure`, state of the check, state of the commit.
+    for (status, allow_failure, check, commit) in [
+        ("success", false, Success, Success),
+        ("failed", false, Failure, Failure),
+        ("failed", true, Failure, Success),
+        ("canceled", false, Error, Failure),
+        ("canceled", true, Error, Success),
+        ("skipped", false, Success, Success),
+        ("manual", true, Unknown, Success),
+        ("manual", false, Pending, Pending),
+        ("scheduled", false, Pending, Pending),
+        ("running", true, Pending, Pending),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/projects/grp%2Fapp/repository/commits/abc/statuses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"name": "test", "status": "success", "allow_failure": false, "sha": "abc"},
+                {"name": "other", "status": status, "allow_failure": allow_failure, "sha": "abc"}
+            ])))
+            .mount(&server)
+            .await;
+        let repo = crate::open(
+            "https://gitlab.com/grp/app",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("gltok"),
+        )
+        .unwrap();
+        let found = repo.get_commit_status("abc").await.unwrap();
+        assert_eq!(
+            (found.checks[1].state, found.state),
+            (check, commit),
+            "{status}, allow_failure: {allow_failure}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn gitlab_issue_and_mr_reactions() {
     let server = MockServer::start().await;
 
