@@ -13,6 +13,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   branch that was read, and fails with `HeadMoved` instead of overwriting someone else's change.
 
 ### Fixed
+- `create_pr_from_local_diff` failed when the change added or renamed a file, or filled an empty one.
+  `local_diff` now gives the range of an empty side as `0,0`, like Git.
 - `poll_events` missed runs that were started again when they were older than the last 50. Gitea and
   Forgejo now find all of them, GitHub those that are queued or running at the time of a poll.
 - Forgejo, Codeberg: `list_workflow_runs` and `poll_events` loaded every run of the repository, which
