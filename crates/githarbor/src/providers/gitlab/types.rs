@@ -515,6 +515,9 @@ impl GlMergeRequest {
 pub(super) struct GlNote {
     pub(super) id: u64,
     pub(super) body: String,
+    /// Written by GitLab about a change, such as "added 3 commits".
+    #[serde(default)]
+    pub(super) system: bool,
     pub(super) author: GlUser,
     pub(super) created_at: DateTime<Utc>,
     pub(super) updated_at: Option<DateTime<Utc>>,

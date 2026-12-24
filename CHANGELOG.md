@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Forgejo now find all of them, GitHub those that are queued or running at the time of a poll.
 - Forgejo, Codeberg: `list_workflow_runs` and `poll_events` loaded every run of the repository, which
   timed out for large ones.
+- GitLab: `create_release` ignored `draft` and `prerelease` and published the release at once. It is now
+  `NotSupported`, as GitLab has neither.
+- GitLab: `list_issue_comments` and `list_pr_comments` no longer list system notes such as "added 3
+  commits".
 
 ### Changed
 - Rust: `Changes` has the new field `older`.
