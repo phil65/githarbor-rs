@@ -81,6 +81,17 @@ impl GitLabRepository {
         format!("/projects/{}{suffix}", self.project_id)
     }
 
+    /// The comments among the notes of an issue or merge request.
+    async fn list_comments(&self, notes: &str) -> Result<Vec<Comment>> {
+        let raw: Vec<GlNote> = self
+            .http
+            .paginate_next_page_filtered(&self.project_path(notes), &[], None, |n: &GlNote| {
+                !n.system
+            })
+            .await?;
+        Ok(raw.into_iter().map(GlNote::into_model).collect())
+    }
+
     async fn resolve_user_ids(&self, usernames: &[String]) -> Result<Vec<u64>> {
         let mut ids = Vec::with_capacity(usernames.len());
         for username in usernames {
@@ -788,9 +799,7 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_issue_comments(&self, number: u64) -> Result<Vec<Comment>> {
-        let path = self.project_path(&format!("/issues/{number}/notes"));
-        let raw: Vec<GlNote> = self.http.paginate_next_page(&path, &[], None).await?;
-        Ok(raw.into_iter().map(GlNote::into_model).collect())
+        self.list_comments(&format!("/issues/{number}/notes")).await
     }
 
     async fn add_issue_comment(&self, number: u64, body_text: &str) -> Result<Comment> {
@@ -947,9 +956,8 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_pr_comments(&self, number: u64) -> Result<Vec<Comment>> {
-        let path = self.project_path(&format!("/merge_requests/{number}/notes"));
-        let raw: Vec<GlNote> = self.http.paginate_next_page(&path, &[], None).await?;
-        Ok(raw.into_iter().map(GlNote::into_model).collect())
+        self.list_comments(&format!("/merge_requests/{number}/notes"))
+            .await
     }
 
     async fn add_pr_comment(&self, number: u64, body_text: &str) -> Result<Comment> {
@@ -1103,6 +1111,18 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn create_release(&self, req: &CreateRelease) -> Result<Release> {
+        // The API has neither attribute: GitLab would publish the release at once.
+        let unsupported = match (req.draft, req.prerelease) {
+            (true, _) => Some("draft releases"),
+            (_, true) => Some("pre-releases"),
+            _ => None,
+        };
+        if let Some(feature) = unsupported {
+            return Err(Error::NotSupported {
+                feature,
+                forge: ForgeKind::GitLab,
+            });
+        }
         #[derive(Serialize)]
         struct Body<'a> {
             tag_name: &'a str,

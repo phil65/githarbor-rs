@@ -915,6 +915,92 @@ async fn gitlab_comment_lifecycle_and_review_threads() {
 }
 
 #[tokio::test]
+async fn gitlab_system_notes_are_no_comments() {
+    let server = MockServer::start().await;
+    let note = |id: u64, body: &str, system: bool| {
+        serde_json::json!({
+            "id": id,
+            "body": body,
+            "system": system,
+            "author": {"username": "alice"},
+            "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let notes = [
+        note(1, "Looks good", false),
+        note(2, "added 3 commits", true),
+        note(3, "changed the description", true),
+        note(4, "Thanks", false),
+    ];
+    for kind in ["issues", "merge_requests"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/grp%2Fapp/{kind}/5/notes")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&notes))
+            .mount(&server)
+            .await;
+    }
+
+    let repo = crate::open(
+        "https://gitlab.com/grp/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("gltok"),
+    )
+    .unwrap();
+    for comments in [
+        repo.list_issue_comments(5).await.unwrap(),
+        repo.list_pr_comments(5).await.unwrap(),
+    ] {
+        let bodies: Vec<&str> = comments.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, ["Looks good", "Thanks"]);
+    }
+}
+
+#[tokio::test]
+async fn gitlab_refuses_draft_and_prerelease_releases() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/projects/grp%2Fapp/releases"))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({"tag_name": "v2"})),
+        )
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://gitlab.com/grp/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("gltok"),
+    )
+    .unwrap();
+    for (draft, prerelease, expected) in [
+        (true, false, "draft releases"),
+        (false, true, "pre-releases"),
+        (true, true, "draft releases"),
+    ] {
+        let result = repo
+            .create_release(&CreateRelease {
+                tag_name: "v2".into(),
+                name: None,
+                body: "Notes".into(),
+                target_commitish: Some("main".into()),
+                draft,
+                prerelease,
+            })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::NotSupported { feature, forge: ForgeKind::GitLab }) if feature == expected
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn gitlab_pipeline_artifacts() {
     let server = MockServer::start().await;
 
