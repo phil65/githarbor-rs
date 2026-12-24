@@ -249,9 +249,11 @@ async fn github_finds_an_old_run_that_was_started_again() {
     let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
     assert_eq!(start.next_poll_secs, 60);
 
+    let now = Utc::now();
     let again = |status: &str| {
         let mut run = gh_run(2, status, "08:00:00", "12:31:00");
-        run["run_started_at"] = json!("2026-12-23T12:30:00Z");
+        run["run_started_at"] = json!(now.to_rfc3339());
+        run["updated_at"] = json!(now.to_rfc3339());
         run
     };
     mocks(vec![stuck.clone(), again("queued")], vec![], None).await;
@@ -264,7 +266,7 @@ async fn github_finds_an_old_run_that_was_started_again() {
     assert!(page.events.is_empty());
     mocks(vec![stuck], vec![], Some(again("completed"))).await;
     let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
-    assert_eq!(ids(&page), ["run:2:1798029000000"]);
+    assert_eq!(ids(&page), [format!("run:2:{}", now.timestamp_millis())]);
     let page = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
     assert!(page.events.is_empty());
 }
@@ -332,6 +334,9 @@ async fn gitea_and_forgejo_find_an_old_run_that_was_started_again_and_ended() {
         assert_eq!(ids(&page), ["run:6:1798029000000"], "forgejo: {forgejo}");
         let last = repo.poll_events(&opts(&RUNS, Some(&page))).await.unwrap();
         assert!(last.events.is_empty());
+        // Nothing new in the list of runs, but it need not be read again.
+        let state: Value = serde_json::from_str(&last.cursor).unwrap();
+        assert_eq!(state["runs"]["newest"], json!("2026-12-23T12:30:00Z"));
         // Done before the start, which is not news.
         let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
         let page = repo.poll_events(&opts(&RUNS, Some(&start))).await.unwrap();
@@ -373,6 +378,39 @@ async fn forgejo_runs_are_read_by_page_number() {
         assert_eq!(runs.len(), count);
     }
     server.verify().await;
+}
+
+#[tokio::test]
+async fn gitea_and_forgejo_start_with_old_runs_that_are_running() {
+    for (names, status) in [("running", "running"), ("in_progress", "in_progress")] {
+        let server = MockServer::start().await;
+        let repo = repo(&server, ForgeKind::Gitea).await;
+        let run = |id: u64, status: &str| {
+            json!({"id": id, "run_number": id, "path": "ci.yml", "status": status,
+                   "created_at": "2026-12-23T08:00:00Z"})
+        };
+        let answer = |code: u16, runs: Vec<Value>| {
+            ResponseTemplate::new(code).set_body_json(json!({"workflow_runs": runs}))
+        };
+        Mock::given(path(GH_RUNS))
+            .and(query_param_is_missing("status"))
+            .respond_with(answer(200, vec![run(90, "success")]))
+            .mount(&server)
+            .await;
+        Mock::given(path(GH_RUNS))
+            .and(query_param("status", names))
+            .respond_with(answer(200, vec![run(2, status)]))
+            .mount(&server)
+            .await;
+        // The names of the other forge.
+        Mock::given(path(GH_RUNS))
+            .respond_with(answer(400, vec![]))
+            .mount(&server)
+            .await;
+        let start = repo.poll_events(&opts(&RUNS, None)).await.unwrap();
+        let state: Value = serde_json::from_str(&start.cursor).unwrap();
+        assert_eq!(state["runs"]["pending"], json!(["2"]), "{names}");
+    }
 }
 
 #[tokio::test]

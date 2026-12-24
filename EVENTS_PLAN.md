@@ -50,7 +50,8 @@ the extension is in Beta), and code can use the same from Rust, Python and TypeS
   followed until they end. Runs that are queued for more than two days are left out: they never end.
 
 Known gap on GitHub: a run older than the last 50 that is started again *and* ends between two polls is
-missed, as nothing shows it but all pages of the list. On Gitea / Forgejo only one that never got to a
+missed, as nothing shows it but all pages of the list. So is one that waits for the approval of a
+deployment and is refused (`waiting` is not asked for). On Gitea / Forgejo only one that never got to a
 runner is (all jobs skipped, or cancelled before).
 
 Tried on real servers with a runner (2026-12-24): Gitea 28.5, Forgejo 15.0 and 17.0, all kinds, and runs
@@ -58,6 +59,8 @@ started again that the first page did not have. Found there, not in the docs:
 
 - Forgejo sends all runs and tasks that there ever were when a request has no `page`, whatever `limit`
   says, and no `Link` header.
+- Both can filter runs by status, but with other names (`running`, `waiting`; `in_progress`, `queued`),
+  and answer 400 to those they do not know. The first poll finds older runs in progress that way.
 - A task has the number of its run, not the id. Its `url` ends with the id on Gitea, with the number on
   Forgejo.
 

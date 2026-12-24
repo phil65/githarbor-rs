@@ -1417,6 +1417,7 @@ impl ForgeRepository for GitHubRepository {
             truncated,
             complete: true,
             older: Vec::new(),
+            older_until: None,
         })
     }
 
@@ -1445,23 +1446,22 @@ impl ForgeRepository for GitHubRepository {
                 ("status", status.to_string()),
                 ("per_page", "100".to_string()),
             ];
-            let resp: RunsResp = self.http.get_json(&path, &query).await?;
-            Ok(resp.workflow_runs)
+            let runs = |resp: RunsResp| resp.workflow_runs;
+            self.http
+                .paginate_link_while(&path, &query, MAX_ITEMS, runs, |_| true, |_| true)
+                .await
         };
-        let ((raw, truncated), running, queued) =
+        let ((raw, truncated), (running, _), (queued, _)) =
             tokio::try_join!(list, with_status("in_progress"), with_status("queued"))?;
         let items: Vec<WorkflowRun> = raw.into_iter().map(GhWorkflowRun::into_model).collect();
         // A job waits for a runner for a day at most. Some runs stay queued forever.
-        let stuck = items
-            .iter()
-            .filter_map(last_change)
-            .max()
-            .map(|newest| newest - chrono::Duration::days(2));
+        let stuck = Some(Utc::now() - chrono::Duration::days(2));
         let queued = queued.into_iter().map(GhWorkflowRun::into_model);
         let queued = queued.filter(|run| last_change(run) >= stuck);
         let running = running.into_iter().map(GhWorkflowRun::into_model);
         Ok(Changes {
             older: running.chain(queued).collect(),
+            older_until: None,
             items,
             truncated,
             complete: false,

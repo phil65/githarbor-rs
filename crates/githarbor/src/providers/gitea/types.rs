@@ -714,8 +714,6 @@ pub(super) struct GtTask {
     /// Web page of the run.
     #[serde(default)]
     pub(super) url: String,
-    #[serde(default)]
-    pub(super) status: String,
     #[serde(default, deserialize_with = "crate::http::deserialize_opt_datetime")]
     pub(super) created_at: Option<DateTime<Utc>>,
 }

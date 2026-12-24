@@ -266,6 +266,8 @@ pub struct Changes<T> {
     /// Items from before the list, in their current state: older runs that are unfinished or were
     /// started again. They do not say how far the list was read.
     pub older: Vec<T>,
+    /// Newest time up to which `older` has all that were started again, by the clock of the forge.
+    pub older_until: Option<DateTime<Utc>>,
 }
 
 /// What [`ForgeRepository`] can list for events.
@@ -692,6 +694,7 @@ async fn read_runs(repo: &dyn ForgeRepository, before: Option<State>) -> Result<
     dedup(&mut runs, |run| run.id.clone());
     // Not advanced by runs read one by one: it says how far the list was read.
     let newest = runs.iter().filter_map(last_change).max();
+    let newest = newest.max(changes.older_until);
     runs.extend(changes.older);
     dedup(&mut runs, |run| run.id.clone());
     let listed: HashSet<String> = runs.iter().map(|run| run.id.clone()).collect();

@@ -41,6 +41,16 @@ const MAX_TASKS: usize = 1000;
 /// Restarted runs that a poll for events reads.
 const MAX_RESTARTED: usize = 50;
 
+/// Older runs that were started again.
+#[derive(Default)]
+struct Restarted {
+    runs: Vec<WorkflowRun>,
+    /// When the newest task was started.
+    until: Option<DateTime<Utc>>,
+    /// There are more of them.
+    truncated: bool,
+}
+
 /// Gitea, Forgejo, and Codeberg REST v1 repository provider.
 pub struct GiteaRepository {
     http: HttpClient,
@@ -136,79 +146,103 @@ impl GiteaRepository {
         Ok((found, false))
     }
 
-    /// Runs that are not `listed`, but had a job started at or after `since`, and whether there are
-    /// more of them. The list of runs is sorted by age, the one of tasks by when a runner took them.
+    /// All runs that a runner has or that wait for one.
+    async fn unfinished_runs(&self) -> Result<Vec<WorkflowRun>> {
+        // Forgejo and Gitea have other names, and refuse those they do not know.
+        for names in [["running", "waiting"], ["in_progress", "queued"]] {
+            let mut query = vec![("limit", "50".to_string()), ("page", "1".to_string())];
+            query.extend(names.map(|name| ("status", name.to_string())));
+            let path = self.repo_path("/actions/runs");
+            let page: Result<GtActions<GtWorkflowRun>> = self.http.get_json(&path, &query).await;
+            match page {
+                Ok(page) => {
+                    let runs = page.workflow_runs.unwrap_or_default().into_iter();
+                    let runs = runs.map(GtWorkflowRun::into_model);
+                    // Older versions ignore the filter.
+                    return Ok(runs.filter(|run| !run.is_finished()).collect());
+                }
+                Err(Error::Validation(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Runs that are not `listed`, but had a job started at or after `since`.
+    ///
+    /// The list of runs is sorted by age, the one of tasks by when a runner took them.
     async fn restarted_runs(
         &self,
         listed: &[WorkflowRun],
         since: Option<DateTime<Utc>>,
-    ) -> Result<(Vec<WorkflowRun>, bool)> {
+    ) -> Result<Restarted> {
         // At the start: what may count as new for the next poll.
-        let start = since.is_none();
         let Some(since) = since.or_else(|| listed.iter().filter_map(last_change).max()) else {
-            return Ok((Vec::new(), false));
+            return Ok(Restarted::default());
         };
         let recent = |task: &GtTask| task.created_at.is_some_and(|at| at >= since);
+        let more = |page: &[GtTask]| page.last().is_some_and(recent);
         let tasks = self
-            .actions_pages(
-                "tasks",
-                MAX_TASKS,
-                |task: GtTask| task,
-                |page| page.last().is_some_and(recent),
-                |task| recent(task) || start && task.status == "running",
-            )
+            .actions_pages("tasks", MAX_TASKS, |task: GtTask| task, more, recent)
             .await;
         let (tasks, mut truncated) = match tasks {
             // Versions without this list.
-            Err(Error::NotFound(_)) => return Ok((Vec::new(), false)),
+            Err(Error::NotFound(_)) => return Ok(Restarted::default()),
             tasks => tasks?,
         };
-        let known: HashSet<u64> = listed.iter().filter_map(|run| run.run_number).collect();
-        let mut wanted: BTreeMap<u64, String> = tasks
+        let until = tasks.iter().filter_map(|task| task.created_at).max();
+        let mut known: HashSet<u64> = listed.iter().filter_map(|run| run.run_number).collect();
+        let mut wanted: Vec<(u64, String)> = tasks
             .into_iter()
             .filter_map(|task| Some((task.run_number?, task.url)))
-            .filter(|(number, _)| !known.contains(number))
+            .filter(|(number, _)| known.insert(*number))
             .collect();
-        while wanted.len() > MAX_RESTARTED {
-            wanted.pop_first();
-            truncated = true;
-        }
+        // The newest are first.
+        truncated |= wanted.len() > MAX_RESTARTED;
+        wanted.truncate(MAX_RESTARTED);
         // A task has the number of its run, not the id. Pages of runs have the id in their address
         // on Gitea, the number on Forgejo, which can filter by it. Ids are of the whole server and only
         // get further ahead, so when they are the numbers here, they were for all older runs.
-        let last_part = |url: &str| url.rsplit('/').next().unwrap_or_default().to_string();
-        let id_is_number =
-            |run: &WorkflowRun| run.run_number.is_some_and(|n| n.to_string() == run.id);
-        let same = listed.iter().all(id_is_number);
+        let last_part = |url: &str| url.rsplit('/').next()?.parse::<u64>().ok();
+        let id = |run: &WorkflowRun| run.id.parse::<u64>().ok();
+        let same = listed.iter().all(|run| run.run_number == id(run));
         let id_in_url = listed
             .iter()
-            .any(|run| run.url.as_deref().map(last_part).as_ref() == Some(&run.id));
-        let read = async |number: u64, url: String| -> Result<Option<WorkflowRun>> {
-            let found = if same {
-                self.get_workflow_run(&number.to_string()).await.map(Some)
-            } else if id_in_url {
-                self.get_workflow_run(&last_part(&url)).await.map(Some)
+            .any(|run| run.url.as_deref().and_then(last_part) == id(run));
+        let mut runs = Vec::new();
+        for (number, url) in wanted {
+            let known_id = match (same, id_in_url) {
+                (true, _) => Some(number),
+                (_, true) => last_part(&url),
+                _ => None,
+            };
+            let found = if let Some(id) = known_id {
+                self.get_workflow_run(&id.to_string()).await.map(Some)
             } else {
-                let query = [("run_number", number.to_string())];
+                let query = [
+                    ("run_number", number.to_string()),
+                    ("limit", "50".to_string()),
+                    ("page", "1".to_string()),
+                ];
                 let path = self.repo_path("/actions/runs");
-                let resp: Result<GtActions<GtWorkflowRun>> =
+                let page: Result<GtActions<GtWorkflowRun>> =
                     self.http.get_json(&path, &query).await;
-                resp.map(|resp| {
-                    let runs = resp.workflow_runs.unwrap_or_default().into_iter();
+                page.map(|page| {
+                    let runs = page.workflow_runs.unwrap_or_default().into_iter();
                     runs.map(GtWorkflowRun::into_model)
                         .find(|run| run.run_number == Some(number))
                 })
             };
             match found {
-                Err(Error::NotFound(_)) => Ok(None),
-                found => found,
+                Err(Error::NotFound(_)) => {}
+                found => runs.extend(found?),
             }
-        };
-        let mut runs = Vec::new();
-        for (number, url) in wanted {
-            runs.extend(read(number, url).await?);
         }
-        Ok((runs, truncated))
+        Ok(Restarted {
+            runs,
+            until,
+            truncated,
+        })
     }
 
     /// Comments created at or after `since`, the oldest first. Not those on a diff: they come with
@@ -1700,6 +1734,7 @@ impl ForgeRepository for GiteaRepository {
             truncated,
             complete: true,
             older: Vec::new(),
+            older_until: None,
         })
     }
 
@@ -1725,12 +1760,17 @@ impl ForgeRepository for GiteaRepository {
                 |_| true,
             )
             .await?;
-        let (older, more_older) = self.restarted_runs(&items, since).await?;
+        let restarted = self.restarted_runs(&items, since).await?;
+        let mut older = restarted.runs;
+        if since.is_none() {
+            older.extend(self.unfinished_runs().await?);
+        }
         Ok(Changes {
             items,
-            truncated: truncated || more_older,
+            truncated: truncated || restarted.truncated,
             complete: false,
             older,
+            older_until: restarted.until,
         })
     }
 

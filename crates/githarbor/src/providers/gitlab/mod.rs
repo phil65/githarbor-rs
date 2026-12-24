@@ -1278,6 +1278,7 @@ impl ForgeRepository for GitLabRepository {
             items: raw.into_iter().map(GlMergeRequest::into_model).collect(),
             complete: true,
             older: Vec::new(),
+            older_until: None,
         })
     }
 
@@ -1299,6 +1300,7 @@ impl ForgeRepository for GitLabRepository {
             items: raw.into_iter().map(GlPipeline::into_workflow_run).collect(),
             complete: true,
             older: Vec::new(),
+            older_until: None,
         })
     }
 
