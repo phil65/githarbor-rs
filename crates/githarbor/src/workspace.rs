@@ -611,11 +611,19 @@ fn append_file_diff(
         ConsumeBinaryHunk::new(String::new(), "\n"),
         ContextSize::default(),
     );
-    let hunks = printer
+    let mut hunks = printer
         .consume()
         .map_err(|e| Error::Diff(format!("diff rendering failed for '{path}': {e}")))?;
     if hunks.is_empty() {
         return Ok(());
+    }
+    // The range of an empty side starts at 0, as in Git's diffs, where the printer writes 1. There is
+    // only one hunk then, so its header is the first match.
+    if old_text.is_empty() {
+        hunks = hunks.replacen("@@ -1,0 ", "@@ -0,0 ", 1);
+    }
+    if new_text.is_empty() {
+        hunks = hunks.replacen(" +1,0 @@", " +0,0 @@", 1);
     }
 
     let old_header = if old_bytes.is_some() {
@@ -729,6 +737,67 @@ mod tests {
         let diff_with_untracked = ws.local_diff(None, true).unwrap();
         assert!(diff_with_untracked.contains("+++ b/extra.txt"));
         assert!(diff_with_untracked.contains("+new-file"));
+    }
+
+    #[cfg(all(feature = "github", feature = "diff"))]
+    #[test]
+    fn local_diff_of_added_renamed_and_emptied_files_can_be_applied() {
+        use crate::diff::{FileChangeKind, apply_hunks, parse_unified_diff};
+
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        let before = BTreeMap::from([
+            ("blank.txt", ""),
+            ("moved-from.txt", "m1\nm2\nm3\n"),
+            ("wiped.txt", "w1\nw2\n"),
+        ]);
+        for (name, text) in &before {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "more files"]);
+
+        git(dir.path(), &["mv", "moved-from.txt", "moved-to.txt"]);
+        std::fs::write(dir.path().join("staged.txt"), "s1\ns2\n").unwrap();
+        git(dir.path(), &["add", "staged.txt"]);
+        std::fs::write(dir.path().join("untracked.txt"), "u1\n").unwrap();
+        std::fs::write(dir.path().join("blank.txt"), "b1\nb2\n").unwrap();
+        std::fs::write(dir.path().join("wiped.txt"), "").unwrap();
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(None, true).unwrap();
+        let headers: Vec<&str> = diff.lines().filter(|l| l.starts_with("@@")).collect();
+        assert_eq!(
+            headers,
+            [
+                "@@ -0,0 +1,2 @@", // blank.txt
+                "@@ -1,3 +0,0 @@", // moved-from.txt
+                "@@ -0,0 +1,3 @@", // moved-to.txt
+                "@@ -0,0 +1,2 @@", // staged.txt
+                "@@ -0,0 +1,1 @@", // untracked.txt
+                "@@ -1,2 +0,0 @@", // wiped.txt
+            ]
+        );
+
+        let applied: Vec<(String, FileChangeKind, String)> = parse_unified_diff(&diff)
+            .unwrap()
+            .into_iter()
+            .map(|patch| {
+                let old = before.get(patch.path.as_str()).copied().unwrap_or_default();
+                let new = apply_hunks(old, &patch.hunks).unwrap();
+                (patch.path, patch.kind, new)
+            })
+            .collect();
+        let expected = [
+            ("blank.txt", FileChangeKind::Modified, "b1\nb2\n"),
+            ("moved-from.txt", FileChangeKind::Deleted, ""),
+            ("moved-to.txt", FileChangeKind::Added, "m1\nm2\nm3\n"),
+            ("staged.txt", FileChangeKind::Added, "s1\ns2\n"),
+            ("untracked.txt", FileChangeKind::Added, "u1\n"),
+            ("wiped.txt", FileChangeKind::Modified, ""),
+        ]
+        .map(|(path, kind, text)| (path.to_string(), kind, text.to_string()));
+        assert_eq!(applied, expected);
     }
 
     #[cfg(feature = "gitea")]
