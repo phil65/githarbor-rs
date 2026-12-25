@@ -1954,3 +1954,27 @@ async fn gitlab_links_of_a_code_search_are_encoded() {
         Some("https://gitlab.com/o/r/-/blob/fix/%237/docs/50%25%20a%23b%3F.md#L3")
     );
 }
+
+#[tokio::test]
+async fn gitlab_commit_status_without_checks_names_the_commit() {
+    let server = MockServer::start().await;
+    for (route, body) in [
+        ("commits/main/statuses", serde_json::json!([])),
+        (
+            "commits/main",
+            serde_json::json!({ "id": "abc", "title": "t" }),
+        ),
+    ] {
+        Mock::given(path(format!("/projects/o%2Fr/repository/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let status = repo.get_commit_status("main").await.unwrap();
+    assert_eq!(status.sha, "abc");
+    assert!(status.checks.is_empty());
+}

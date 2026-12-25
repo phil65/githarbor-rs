@@ -422,10 +422,15 @@ impl ForgeRepository for GitLabRepository {
             encode_id(git_ref)
         ));
         let raw: Vec<GlStatus> = self.http.paginate_next_page(&path, &[], None).await?;
-        let sha = raw
-            .first()
-            .and_then(|s| s.sha.clone())
-            .unwrap_or_else(|| git_ref.to_string());
+        let sha = match raw.first().and_then(|s| s.sha.clone()) {
+            Some(sha) => sha,
+            None if matches!(git_ref.len(), 40 | 64)
+                && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                git_ref.to_ascii_lowercase()
+            }
+            None => self.get_commit(git_ref).await?.sha,
+        };
         // What each check means for the commit, by the rules GitLab has for the status of a pipeline.
         let mut effects = Vec::with_capacity(raw.len());
         let mut checks = Vec::with_capacity(raw.len());
