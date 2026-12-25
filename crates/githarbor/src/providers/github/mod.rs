@@ -271,6 +271,15 @@ impl GitHubRepository {
         )
     }
 
+    /// The full SHA of a commit that may be given as the name of a branch or tag, or shortened.
+    async fn commit_sha(&self, git_ref: &str) -> Result<String> {
+        let is_full = matches!(git_ref.len(), 40 | 64);
+        if is_full && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(git_ref.to_string());
+        }
+        Ok(self.get_commit(git_ref).await?.sha)
+    }
+
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
@@ -537,9 +546,10 @@ impl ForgeRepository for GitHubRepository {
             sha: String,
         }
 
+        let base_commit = self.commit_sha(base_commit).await?;
         let body = Body {
             r#ref: format!("refs/heads/{name}"),
-            sha: base_commit,
+            sha: &base_commit,
         };
         let resp: Resp = self
             .http

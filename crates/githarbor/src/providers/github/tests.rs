@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -774,7 +774,7 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
     .await
     .unwrap();
 
-    let br = repo.create_branch("feat/new", "deadbeef").await.unwrap();
+    let br = repo.create_branch("feat/new", &"d".repeat(40)).await.unwrap();
     assert_eq!(br.name, "feat/new");
     assert_eq!(br.sha, "deadbeef");
 
@@ -1739,4 +1739,42 @@ async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
     for result in refused {
         assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
     }
+}
+
+#[tokio::test]
+async fn a_branch_is_created_from_a_name_as_well_as_a_sha() {
+    let server = MockServer::start().await;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/commits/release%2F1.x"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "sha": sha, "commit": { "message": "m" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/git/refs"))
+        .and(body_json(
+            serde_json::json!({ "ref": "refs/heads/feat/x", "sha": sha }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({ "object": { "sha": sha } })),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for base in ["release/1.x", sha] {
+        let branch = repo.create_branch("feat/x", base).await.unwrap();
+        assert_eq!((branch.name.as_str(), branch.sha.as_str()), ("feat/x", sha));
+    }
+    // Nothing is written for an unknown name.
+    let unknown = repo.create_branch("feat/x", "nope").await;
+    assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
 }
