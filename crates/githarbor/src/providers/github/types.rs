@@ -411,6 +411,8 @@ pub(super) struct GhSearchCommitsResp {
 pub(super) struct GhCompare {
     pub(super) ahead_by: u64,
     pub(super) behind_by: u64,
+    #[serde(default)]
+    pub(super) total_commits: Option<u64>,
     pub(super) commits: Vec<GhCommit>,
     pub(super) files: Option<Vec<GhCompareFile>>,
 }

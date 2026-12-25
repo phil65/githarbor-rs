@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
+use crate::commit_search;
 use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
@@ -31,6 +32,7 @@ use crate::model::{
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
+use diffs::FileDiff;
 use types::*;
 
 /// How GitLab refuses to merge or approve another head than `sha`.
@@ -111,6 +113,41 @@ impl GitLabRepository {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    /// GitLab's search has no filter for paths.
+    async fn search_listed_commits(
+        &self,
+        query: &str,
+        path: &str,
+        opts: &SearchCommitsOpts,
+    ) -> Result<Vec<Commit>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut params = vec![("per_page", "100".to_string()), ("path", path.to_string())];
+        if let Some(ref branch) = opts.branch {
+            params.push(("ref_name", branch.clone()));
+        }
+        let mut matching = 0;
+        let matches = |c: &&GlCommit| {
+            let message = c.message.as_deref().or(c.title.as_deref());
+            commit_search::matches(message.unwrap_or_default(), query)
+        };
+        let (read, beyond) = self
+            .http
+            .paginate_numbered_while(
+                &self.project_path("/repository/commits"),
+                &params,
+                commit_search::MAX_COMMITS,
+                |page: &[GlCommit], _| {
+                    matching += page.iter().filter(matches).count();
+                    opts.limit.is_none_or(|limit| matching < limit)
+                },
+            )
+            .await?;
+        let read = read.into_iter().map(GlCommit::into_model).collect();
+        commit_search::found(read, query, opts.limit, beyond)
     }
 
     async fn resolve_default_branch(&self) -> Result<String> {
@@ -455,21 +492,13 @@ impl ForgeRepository for GitLabRepository {
                 let (adds, dels) = count_diff_lines(d.diff.as_deref().unwrap_or(""));
                 total_additions += adds;
                 total_deletions += dels;
-                let status = if d.new_file.unwrap_or(false) {
-                    "added"
-                } else if d.deleted_file.unwrap_or(false) {
-                    "removed"
-                } else if d.renamed_file.unwrap_or(false) {
-                    "renamed"
-                } else {
-                    "modified"
-                };
                 DiffFile {
-                    path: d.new_path,
-                    status: status.to_string(),
+                    status: d.status().to_string(),
                     additions: adds,
                     deletions: dels,
-                    patch: d.diff,
+                    // There is no other source, unlike for merge requests.
+                    patch: if d.is_left_out() { None } else { d.diff },
+                    path: d.new_path,
                 }
             })
             .collect();
@@ -540,6 +569,9 @@ impl ForgeRepository for GitLabRepository {
         query_str: &str,
         opts: &SearchCommitsOpts,
     ) -> Result<Vec<Commit>> {
+        if let Some(path) = opts.path.as_deref().filter(|path| !path.is_empty()) {
+            return self.search_listed_commits(query_str, path, opts).await;
+        }
         let mut query = vec![
             ("scope", "commits".to_string()),
             ("search", query_str.to_string()),
@@ -918,37 +950,25 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
-        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
-        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
-        Ok(raw
+        let diffs = self.merge_request_diffs(number).await?;
+        Ok(diffs
             .into_iter()
             .map(|d| {
-                let (adds, dels) = count_diff_lines(d.diff.as_deref().unwrap_or(""));
-                let status = if d.new_file.unwrap_or(false) {
-                    "added"
-                } else if d.deleted_file.unwrap_or(false) {
-                    "removed"
-                } else if d.renamed_file.unwrap_or(false) {
-                    "renamed"
-                } else {
-                    "modified"
-                };
+                let (adds, dels) = count_diff_lines(d.hunks.as_deref().unwrap_or(""));
                 DiffFile {
-                    path: d.new_path,
-                    status: status.to_string(),
+                    path: d.file.new_path.clone(),
+                    status: d.file.status().to_string(),
                     additions: adds,
                     deletions: dels,
-                    patch: d.diff,
+                    patch: d.into_patch(),
                 }
             })
             .collect())
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
-        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
-        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
         let mut out = String::new();
-        for d in raw {
+        for FileDiff { file: d, hunks } in self.merge_request_diffs(number).await? {
             let old_header = if d.new_file.unwrap_or(false) {
                 "/dev/null".to_string()
             } else {
@@ -960,11 +980,13 @@ impl ForgeRepository for GitLabRepository {
                 format!("b/{}", d.new_path)
             };
             out.push_str(&format!("--- {old_header}\n+++ {new_header}\n"));
-            if let Some(patch) = d.diff {
+            if let Some(patch) = hunks {
                 out.push_str(&patch);
                 if !patch.ends_with('\n') {
                     out.push('\n');
                 }
+            } else if d.is_left_out() {
+                out.push_str("# diff left out by GitLab because of its size\n");
             }
         }
         Ok(out)
@@ -2182,6 +2204,7 @@ impl GitLabOwner {
                 description
                 visibility
                 archived
+                isForked
                 webUrl
                 httpUrlToRepo
                 starCount
@@ -2261,11 +2284,13 @@ impl GitLabOwner {
         let mut matched_root = false;
 
         loop {
+            // The first page can be all forks.
+            let first = if cursor.is_none() { page_size } else { 20 };
             let payload = serde_json::json!({
                 "query": query,
                 "variables": {
                     "fullPath": self.owner_ref.name,
-                    "first": page_size,
+                    "first": first,
                     "after": cursor,
                 }
             });
@@ -2308,6 +2333,9 @@ impl GitLabOwner {
                         attribute_graphql_errors(errors, root, index, &mut summary.warnings);
                     }
                     if !opts.include_archived && summary.info.archived {
+                        continue;
+                    }
+                    if opts.exclude_forks && summary.info.fork {
                         continue;
                     }
                     summaries.push(summary);
@@ -2417,8 +2445,20 @@ impl ForgeOwner for GitLabOwner {
         }
         let group_path = format!("/groups/{}", encode_gitlab_segment(&self.owner_ref.name));
         let namespace_id = match self.http.get_json::<GlGroup>(&group_path, &[]).await {
-            Ok(group) => group.id,
-            Err(Error::NotFound(_)) => None,
+            Ok(group) => Some(group.id.ok_or_else(|| Error::Decode {
+                context: format!("GitLab group '{}'", self.owner_ref.name),
+                message: "missing group id".to_string(),
+            })?),
+            Err(Error::NotFound(_)) => {
+                let me: GlUser = self.http.get_json("/user", &[]).await?;
+                if !me.username.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "GitLab group '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.username
+                    )));
+                }
+                None
+            }
             Err(e) => return Err(e),
         };
         let body = Body {
@@ -2466,16 +2506,18 @@ fn aggregate_status(states: &[CommitStatusState]) -> CommitStatusState {
 fn count_diff_lines(patch: &str) -> (u64, u64) {
     let mut adds = 0u64;
     let mut dels = 0u64;
-    for line in patch.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
+    // Older servers write the `---` and `+++` lines, too. In a hunk these are lines of the file.
+    for line in patch.lines().skip_while(|l| !l.starts_with("@@")) {
+        if line.starts_with('+') {
             adds += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             dels += 1;
         }
     }
     (adds, dels)
 }
 
+mod diffs;
 mod review;
 #[cfg(test)]
 mod tests;
@@ -2555,7 +2597,10 @@ fn parse_gitlab_gql_project_summary(
             .get("archived")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        fork: false,
+        fork: node
+            .get("isForked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         stars: node.get("starCount").and_then(|v| v.as_u64()).unwrap_or(0),
         forks: node.get("forksCount").and_then(|v| v.as_u64()).unwrap_or(0),
         open_issues_count: open_issue_count,

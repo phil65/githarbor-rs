@@ -290,6 +290,28 @@ pub(super) struct GlDiff {
     pub(super) too_large: Option<bool>,
 }
 
+impl GlDiff {
+    /// Older versions do not say so, and only leave the diff empty.
+    pub(super) fn is_left_out(&self) -> bool {
+        if self.collapsed.is_some() || self.too_large.is_some() {
+            return self.collapsed == Some(true) || self.too_large == Some(true);
+        }
+        self.renamed_file != Some(true) && self.diff.as_ref().is_some_and(String::is_empty)
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        if self.new_file.unwrap_or(false) {
+            "added"
+        } else if self.deleted_file.unwrap_or(false) {
+            "removed"
+        } else if self.renamed_file.unwrap_or(false) {
+            "renamed"
+        } else {
+            "modified"
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct GlTag {
     pub(super) name: String,

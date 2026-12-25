@@ -6,6 +6,8 @@ mod commit_author;
 mod commit_files;
 #[cfg(all(test, feature = "all"))]
 mod commit_files_tests;
+#[cfg(any(feature = "github", feature = "gitlab"))]
+mod commit_search;
 pub mod composite;
 #[cfg(any(
     feature = "github",

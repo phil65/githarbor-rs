@@ -472,8 +472,12 @@ impl GitCafeRepository {
                 _ => {}
             }
             if !poller.wait().await {
+                let waiting = outcome
+                    .waiting
+                    .map(|w| format!(" ({})", w.reason))
+                    .unwrap_or_default();
                 return Err(poller.timed_out(&format!(
-                    "merge operation {} of pull request #{number}",
+                    "merge operation {} of pull request #{number}{waiting}",
                     outcome.id
                 )));
             }
@@ -965,6 +969,7 @@ impl ForgeRepository for GitCafeRepository {
         let sha = self.resolve_commit(git_ref).await?;
         let path = self.repo_path(&format!("/commits/{sha}/checks"));
         let mut checks = Vec::new();
+        let mut unstarted = Vec::new();
         let mut summary_state = None;
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
@@ -976,6 +981,7 @@ impl ForgeRepository for GitCafeRepository {
             let page: CafeChecksPage = self.http.get_json(&path, &q).await?;
             if summary_state.is_none() {
                 summary_state = page.summary.map(|s| s.state);
+                unstarted = page.unstarted;
             }
             checks.extend(page.items.into_iter().map(CafeCheck::into_model));
             match page.next {
@@ -990,12 +996,21 @@ impl ForgeRepository for GitCafeRepository {
                 _ => break,
             }
         }
+        let unstarted: Vec<_> = unstarted
+            .into_iter()
+            .map(CafeCheck::into_unstarted_model)
+            .collect();
+        let any = |state| unstarted.iter().any(|c| c.state == state);
+        // The summary counts no unstarted runs: a commit with one is not green yet.
         let state = match summary_state.as_deref() {
-            Some("success") => CommitStatusState::Success,
             Some("failure") => CommitStatusState::Failure,
+            _ if any(CommitStatusState::Failure) => CommitStatusState::Failure,
             Some("pending") => CommitStatusState::Pending,
+            _ if any(CommitStatusState::Pending) => CommitStatusState::Pending,
+            Some("success") => CommitStatusState::Success,
             _ => CommitStatusState::Unknown,
         };
+        checks.extend(unstarted);
         Ok(CommitStatus { sha, state, checks })
     }
 
@@ -1701,6 +1716,8 @@ impl ForgeRepository for GitCafeRepository {
                     old_path: None,
                     status: f.status,
                     binary: f.binary,
+                    too_large: f.too_large,
+                    hunks_omitted: false,
                     hunks: Vec::new(),
                 }
                 .unified_diff(),

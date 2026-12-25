@@ -373,12 +373,19 @@ pub struct Commit {
 pub struct DiffFile {
     pub path: String,
     pub status: String,
+    /// 0, like `deletions`, when GitLab leaves out the diff of a large file in a comparison. `patch`
+    /// is `None` then.
     pub additions: u64,
     pub deletions: u64,
+    /// `None` when the forge has none for the file or leaves it out because of its size.
     pub patch: Option<String>,
 }
 
 /// Result of comparing two branches or commits.
+///
+/// On GitHub, commits are paginated across all pages while the `files` list is capped at 300 by
+/// the GitHub REST API (so `files`, `total_additions`, and `total_deletions` only reflect those
+/// first 300 files for very large comparisons).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompareResult {
@@ -717,6 +724,10 @@ pub struct ListCommitsOpts {
 }
 
 /// Options for searching commits.
+///
+/// Where the forge's own search lacks a filter (GitHub: `path`, and any `branch` but the default one;
+/// GitLab: `path`), the messages of the listed commits are searched for every word of the query. That
+/// is an error when 5000 commits do not have as many matches as `limit` asks for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchCommitsOpts {
@@ -1488,13 +1499,15 @@ pub struct RepoSummary {
     pub unreleased_commits: Option<u64>,
     /// `true` when `unreleased_commits` is a lower bound (e.g. exceeded a GraphQL history window).
     pub unreleased_capped: bool,
+    /// GitHub, GitLab (GraphQL) and Gitea report the total. Elsewhere this is the length of `open_prs`,
+    /// with a warning when that reached `max_prs_per_repo`.
     pub open_pr_count: u64,
     pub open_prs: Vec<PullRequestBrief>,
     pub open_issue_count: u64,
     pub open_issues: Vec<IssueBrief>,
     /// `true` when a REST-only forge skipped per-repo enrichment because `known_updated_at` matched.
     pub unchanged: bool,
-    /// What could not be read. The matching fields are then empty because of the error, not
-    /// because the repository has none.
+    /// What could not be read, or only in part. The matching fields are then empty because of the
+    /// error, not because the repository has none.
     pub warnings: Vec<String>,
 }

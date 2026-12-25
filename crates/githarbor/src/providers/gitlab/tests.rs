@@ -689,6 +689,15 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 1,
+            "username": "alice"
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/projects"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -1042,6 +1051,175 @@ async fn gitlab_refuses_draft_and_prerelease_releases() {
     }
 }
 
+/// A small file and two that GitLab leaves out, with or without saying so.
+async fn repo_with_left_out_diffs(
+    server: &MockServer,
+    says_so: bool,
+    raw: bool,
+) -> crate::Repository {
+    let file = |name: &str, diff: &str, left_out: &str| {
+        let mut file = serde_json::json!({
+            "old_path": name, "new_path": name, "diff": diff, "new_file": false,
+            "deleted_file": false, "renamed_file": false
+        });
+        if says_so {
+            file["collapsed"] = (left_out == "collapsed").into();
+            file["too_large"] = (left_out == "too_large").into();
+        }
+        file
+    };
+    let diffs = serde_json::json!([
+        file("small.rs", "@@ -1 +1 @@\n-a\n+b\n", ""),
+        file("big.rs", "", "collapsed"),
+        file("huge.json", "", "too_large"),
+    ]);
+    let compared = serde_json::json!({ "commits": [], "diffs": diffs });
+    for (at, answer) in [
+        ("/merge_requests/7/diffs", diffs),
+        ("/repository/compare", compared),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/g%2Fr{at}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(server)
+            .await;
+    }
+    if raw {
+        let section = |name: &str, hunks: &str| {
+            format!("diff --git a/{name} b/{name}\nindex 1..2\n--- a/{name}\n+++ b/{name}\n{hunks}")
+        };
+        let huge = format!("@@ -0,0 +1,30000 @@\n{}", "+123456789\n".repeat(30_000));
+        let text = [
+            section("big.rs", "@@ -1,2 +1 @@\n-c\n-d\n+e\n"),
+            section("huge.json", &huge),
+            section("small.rs", "@@ -1 +1 @@\n-a\n+b\n"),
+        ]
+        .concat();
+        Mock::given(method("GET"))
+            .and(path("/projects/g%2Fr/merge_requests/7/raw_diffs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text))
+            .mount(server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    open_url("https://gitlab.com/g/r", opts).unwrap()
+}
+
+#[tokio::test]
+async fn gitlab_left_out_diffs_are_read_from_the_raw_diff() {
+    for says_so in [true, false] {
+        let server = MockServer::start().await;
+        let repo = repo_with_left_out_diffs(&server, says_so, true).await;
+        let files = repo.list_pr_files(7).await.unwrap();
+        let found: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.as_str(),
+                    f.additions,
+                    f.deletions,
+                    f.patch.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("small.rs", 1, 1, Some("@@ -1 +1 @@\n-a\n+b\n")),
+                ("big.rs", 1, 2, Some("@@ -1,2 +1 @@\n-c\n-d\n+e\n")),
+                ("huge.json", 30_000, 0, None),
+            ]
+        );
+        let diff = repo.get_pr_diff(7).await.unwrap();
+        assert!(diff.contains("+++ b/big.rs\n@@ -1,2 +1 @@\n-c\n-d\n+e\n--- a/huge.json\n"));
+        assert_eq!(diff.matches("+123456789\n").count(), 30_000);
+    }
+}
+
+#[test]
+fn lines_that_look_like_a_file_header_are_counted() {
+    let hunk = "@@ -1,2 +1,2 @@\n--- old\n-x\n+++ new\n+++i;\n";
+    assert_eq!(count_diff_lines(hunk), (2, 2));
+    let with_header = format!("--- a/f\n+++ b/f\n{hunk}");
+    assert_eq!(count_diff_lines(&with_header), (2, 2));
+}
+
+#[tokio::test]
+async fn gitlab_raw_diffs_are_read_up_to_a_limit() {
+    let server = MockServer::start().await;
+    let head = |name: &str| format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n");
+    let mut text = head("big.rs") + "@@ -1 +1 @@\n-c\n+d\n" + &head("huge.json");
+    text.push_str("@@ -0,0 +1,2 @@\n+a\n+");
+    text.push_str(&"b".repeat(super::diffs::MAX_RAW_BYTES));
+    Mock::given(method("GET"))
+        .and(path("/projects/g%2Fr/merge_requests/7/raw_diffs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(text))
+        .mount(&server)
+        .await;
+    let repo = repo_with_left_out_diffs(&server, true, false).await;
+    let files = repo.list_pr_files(7).await.unwrap();
+    let patches: Vec<_> = files.iter().map(|f| f.patch.as_deref()).collect();
+    let small = Some("@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(patches, [small, Some("@@ -1 +1 @@\n-c\n+d\n"), None]);
+    let diff = repo.get_pr_diff(7).await.unwrap();
+    assert_eq!(diff.matches("# diff left out by GitLab").count(), 1);
+}
+
+#[tokio::test]
+async fn gitlab_diffs_that_cannot_be_read_are_marked() {
+    for says_so in [true, false] {
+        let server = MockServer::start().await;
+        let repo = repo_with_left_out_diffs(&server, says_so, false).await;
+        let compared = repo.compare_branches("a", "b").await.unwrap();
+        for files in [repo.list_pr_files(7).await.unwrap(), compared.files] {
+            let patches: Vec<bool> = files.iter().map(|f| f.patch.is_some()).collect();
+            assert_eq!(patches, [true, false, false]);
+        }
+        let diff = repo.get_pr_diff(7).await.unwrap();
+        assert_eq!(diff.matches("# diff left out by GitLab").count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_search_respects_the_path() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let commit = |message: &str| serde_json::json!({ "id": message, "message": message });
+    let listed = |page: &str, next: &str, commits: Vec<serde_json::Value>| {
+        Mock::given(method("GET"))
+            .and(path("/projects/g%2Fr/repository/commits"))
+            .and(query_param("path", "src"))
+            .and(query_param("ref_name", "dev"))
+            .and(query_param("page", page))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-next-page", next)
+                    .set_body_json(commits),
+            )
+    };
+    listed("1", "2", vec![commit("Fix 1"), commit("docs")])
+        .mount(&server)
+        .await;
+    listed("2", "", vec![commit("fix 2")]).mount(&server).await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/g/r", opts).unwrap();
+    for (limit, expected) in [(None, vec!["Fix 1", "fix 2"]), (Some(1), vec!["Fix 1"])] {
+        let opts = SearchCommitsOpts {
+            branch: Some("dev".into()),
+            path: Some("src".into()),
+            limit,
+        };
+        let found = repo.search_commits("fix", &opts).await.unwrap();
+        let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, expected);
+    }
+}
+
 #[tokio::test]
 async fn gitlab_pipeline_artifacts() {
     let server = MockServer::start().await;
@@ -1200,6 +1378,63 @@ async fn gitlab_owner_list_repository_summaries_graphql() {
 }
 
 #[tokio::test]
+async fn gitlab_summaries_know_forks() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    let project = |name: &str, fork: bool| {
+        serde_json::json!({
+            "fullPath": format!("grp/{name}"), "visibility": "public", "archived": false,
+            "webUrl": "x", "isForked": fork
+        })
+    };
+    let page = |nodes: [serde_json::Value; 2], next: Option<&str>| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "group": {
+            "projects": {
+                "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+                "nodes": nodes
+            }
+        } } }))
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("isForked"))
+        .and(body_string_contains(r#""after":"c1""#))
+        .respond_with(page([project("lib", false), project("tool", false)], None))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("isForked"))
+        .respond_with(page(
+            [project("fork", true), project("app", false)],
+            Some("c1"),
+        ))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(format!("{}/api/v4", server.uri()))
+        .with_token("t");
+    let owner = crate::open_owner("https://gitlab.com/grp", opts).unwrap();
+    for (exclude_forks, limit, expected) in [
+        (true, None, vec!["app", "lib", "tool"]),
+        (true, Some(2), vec!["app", "lib"]),
+        (false, Some(2), vec!["fork", "app"]),
+    ] {
+        let opts = crate::ListRepoSummariesOpts {
+            exclude_forks,
+            limit,
+            ..Default::default()
+        };
+        let found = owner.list_repository_summaries(&opts).await.unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.info.name.as_str()).collect();
+        assert_eq!(names, expected);
+        assert!(found.iter().all(|s| s.info.fork == (s.info.name == "fork")));
+    }
+}
+
+#[tokio::test]
 async fn gitlab_listed_projects_are_opened_and_deleted_by_name() {
     let server = MockServer::start().await;
     let project = |name: &str, slug: &str| {
@@ -1353,4 +1588,106 @@ async fn gitlab_summaries_paginate_past_300_repositories() {
         .unwrap();
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
+}
+
+#[tokio::test]
+async fn gitlab_create_repository_rejects_missing_group_or_other_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme-crop"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/Alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 42,
+            "full_path": "acme",
+            "name": "Acme"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 7,
+            "username": "alice"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "alice/tool",
+            "namespace": {"full_path": "alice"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public",
+            "namespace_id": 42
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "acme/tool",
+            "namespace": {"full_path": "acme"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/acme/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Missing group must be rejected without calling POST /projects.
+    let typo = crate::open_owner("https://gitlab.com/acme-crop", opts.clone()).unwrap();
+    let err = typo.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Validation(_)),
+        "{err:?}"
+    );
+
+    // Authenticated user (case-insensitive) succeeds.
+    let myself = crate::open_owner("https://gitlab.com/Alice", opts.clone()).unwrap();
+    myself.create_repository(&req).await.unwrap();
+
+    // Existing group succeeds with its namespace_id.
+    let group = crate::open_owner("https://gitlab.com/acme", opts).unwrap();
+    group.create_repository(&req).await.unwrap();
 }

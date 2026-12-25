@@ -354,6 +354,9 @@ beforeAll(() => {
       if (req.method === "GET" && url.pathname === "/repos/phil65/githarbor/issues/429") {
         return Response.json({ message: "API rate limit exceeded" }, { status: 429 });
       }
+      if (req.method === "GET" && url.pathname === "/user") {
+        return Response.json({ login: "phil65" });
+      }
       if (req.method === "GET" && url.pathname === "/users/phil65") {
         return Response.json({
           login: "phil65",

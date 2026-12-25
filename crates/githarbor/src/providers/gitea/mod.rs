@@ -326,6 +326,13 @@ impl GiteaRepository {
         )
     }
 
+    /// A branch without `default`, which takes another request.
+    async fn read_branch(&self, name: &str) -> Result<Branch> {
+        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
+        let raw: GtBranch = self.http.get_json(&path, &[]).await?;
+        Ok(raw.into_model(false))
+    }
+
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
@@ -359,6 +366,21 @@ impl GiteaRepository {
         }
         Ok(ids)
     }
+}
+
+/// Whether an issue has all of these labels. The server leaves out those that the repository does not
+/// have, a misspelled one or one of the organization, and then lists issues without them.
+fn has_labels(issue: &GtIssue, wanted: &[String]) -> bool {
+    let has = |name: &str| {
+        // Some databases compare names without case.
+        let name = name.trim().to_lowercase();
+        let mut labels = issue.labels.iter().flatten();
+        name.is_empty() || labels.any(|label| label.name.trim().to_lowercase() == name)
+    };
+    // The server takes one list separated by commas.
+    wanted
+        .iter()
+        .all(|name| has(name) || name.split(',').all(has))
 }
 
 /// A comment of a review. Its two line fields are named like GitHub's diff positions, but hold line
@@ -430,7 +452,25 @@ struct GtReviewComment {
     resolver: Option<serde_json::Value>,
 }
 
+/// Side of a diff.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Old,
+    New,
+}
+
+/// Number of a line, and the file it counts in.
+type DiffLine = (u64, Side);
+
 impl GtReviewComment {
+    /// Of the two fields, the one for the other side is 0.
+    fn line(&self) -> Option<DiffLine> {
+        let given = |line: Option<u64>| line.filter(|&n| n > 0);
+        given(self.position)
+            .map(|line| (line, Side::New))
+            .or_else(|| given(self.original_position).map(|line| (line, Side::Old)))
+    }
+
     fn into_model(self, reply_to: Option<String>) -> Comment {
         Comment {
             id: self.id.to_string(),
@@ -465,6 +505,47 @@ impl GiteaRepository {
         }
         let server: Version = self.http.get_json("/version", &[]).await?;
         Ok(server.version)
+    }
+
+    /// The line comment that was just posted as the `review` at this path. The answer to the POST is
+    /// the review, which has another id than the comment.
+    async fn posted_line_comment(
+        &self,
+        review: &str,
+        comment: &ReviewLineComment,
+    ) -> Result<Comment> {
+        let listed: Result<Vec<GtReviewComment>> =
+            self.http.get_json(&format!("{review}/comments"), &[]).await;
+        let first = comment.range_start().unwrap_or(comment.line);
+        let line = if comment.is_old_side() {
+            (first, Side::Old)
+        } else {
+            (first, Side::New)
+        };
+        let found = listed.map(|listed| {
+            // Pending comments of the same author are published with it, and this one is the newest.
+            let same = |c: &GtReviewComment| {
+                c.path.as_deref() == Some(comment.path.as_str())
+                    && c.line() == Some(line)
+                    && c.body.trim() == comment.body.trim()
+            };
+            // The only one is it, also when the server stored its text or path in another form.
+            if listed.len() == 1 {
+                return listed.into_iter().next();
+            }
+            listed.into_iter().filter(same).max_by_key(|c| c.id)
+        });
+        let problem = match found {
+            Ok(Some(posted)) => return Ok(posted.into_model(None)),
+            Ok(None) => "the review does not list it".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let mut written = Written::of(std::slice::from_ref(comment));
+        written.unknown = 1;
+        Err(written.fail(Error::Decode {
+            context: "the id of the line comment, which was posted".into(),
+            message: problem,
+        }))
     }
 
     /// An older server answers 404 for a route it does not have, as for an unknown comment.
@@ -786,9 +867,10 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
-        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
-        let raw: GtBranch = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model(false))
+        let (branch, default) = tokio::join!(self.read_branch(name), self.resolve_default_branch());
+        let mut branch = branch?;
+        branch.default = default.is_ok_and(|default| default == branch.name);
+        Ok(branch)
     }
 
     async fn list_branches(&self) -> Result<Vec<Branch>> {
@@ -1140,7 +1222,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &query, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &query, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -1162,7 +1246,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &params, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &params, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -1402,10 +1488,6 @@ impl ForgeRepository for GiteaRepository {
         #[derive(Deserialize)]
         struct ReviewResp {
             id: u64,
-            body: Option<String>,
-            user: Option<GtUser>,
-            submitted_at: Option<DateTime<Utc>>,
-            html_url: Option<String>,
         }
         let comment = req.line_comment();
         self.check_ranges(std::slice::from_ref(&comment)).await?;
@@ -1415,19 +1497,9 @@ impl ForgeRepository for GiteaRepository {
             event: "COMMENT",
             comments: [line_comment(&comment)],
         };
-        let resp: ReviewResp = self.http.post_json(&path, &body).await?;
-        Ok(Comment {
-            id: resp.id.to_string(),
-            body: resp
-                .body
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| req.body.clone()),
-            author: resp.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
-            created_at: resp.submitted_at.unwrap_or_else(Utc::now),
-            updated_at: None,
-            reply_to: None,
-            url: resp.html_url,
-        })
+        let review: ReviewResp = self.http.post_json(&path, &body).await?;
+        self.posted_line_comment(&format!("{path}/{}", review.id), &comment)
+            .await
     }
 
     /// The forge does not refuse a review of an older commit (it marks an approval as stale), so
@@ -2217,7 +2289,10 @@ impl ForgeRepository for GiteaRepository {
             .http
             .paginate_link(&reviews_path, &[("limit", "50".to_string())], None)
             .await?;
-        let mut grouped: BTreeMap<(Option<String>, Option<u64>), ReviewThread> = BTreeMap::new();
+        // As the forge groups them: answers belong to the review of what they answer. Its next review
+        // of the same line starts another thread.
+        let mut grouped: BTreeMap<(Option<String>, Option<DiffLine>, u64), ReviewThread> =
+            BTreeMap::new();
         for rev in reviews {
             let comments_path =
                 self.repo_path(&format!("/pulls/{number}/reviews/{}/comments", rev.id));
@@ -2227,13 +2302,8 @@ impl ForgeRepository for GiteaRepository {
                 Err(e) => return Err(e),
             };
             for item in items {
-                // Gitea serializes `position: 0` for comments on deleted/old lines; ignore 0 so we
-                // fall back to `original_position`.
-                let line = item
-                    .position
-                    .filter(|&n| n > 0)
-                    .or_else(|| item.original_position.filter(|&n| n > 0));
-                let key = (item.path.clone(), line);
+                let line = item.line();
+                let key = (item.path.clone(), line, rev.id);
                 let is_resolved = item.resolver.is_some();
                 let id = item.id.to_string();
                 let path = item.path.clone();
@@ -2241,13 +2311,14 @@ impl ForgeRepository for GiteaRepository {
                 grouped
                     .entry(key)
                     .and_modify(|t| {
+                        // Only the comment that was resolved says so, not its answers.
                         t.is_resolved = t.is_resolved || is_resolved;
                         t.comments.push(comment.clone());
                     })
                     .or_insert_with(|| ReviewThread {
                         id,
                         path,
-                        line,
+                        line: line.map(|(number, _)| number),
                         is_resolved,
                         is_outdated: false,
                         comments: vec![comment],
@@ -2319,7 +2390,10 @@ impl ForgeRepository for GiteaRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             sha: Option<String>,
         }
-        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        let head = confirm_branch(
+            &req.expected_head_sha,
+            &self.read_branch(&req.branch).await?,
+        )?;
         // Gitea and Forgejo do not compare the head of the branch, only the blob of each file.
         let files = map_concurrent(req.changes.clone(), |change| {
             let http = self.http.clone();
@@ -2373,7 +2447,7 @@ impl ForgeRepository for GiteaRepository {
                 }),
             )
             .await;
-        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        let current = async { self.read_branch(&req.branch).await.map(|b| Some(b.sha)) };
         explain_refusal(committed, Some(&head), None, current)
             .await
             .map(|resp| resp.commit.into_model())
@@ -2468,6 +2542,18 @@ impl GiteaOwner {
         )?;
         Ok(Self { http, owner_ref })
     }
+
+    async fn repositories(&self, limit: Option<usize>) -> Result<Vec<GtRepo>> {
+        let user_path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
+        let query = vec![("limit", "50".to_string())];
+        match self.http.paginate_link(&user_path, &query, limit).await {
+            Err(Error::NotFound(_)) => {
+                let org_path = format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name));
+                self.http.paginate_link(&org_path, &query, limit).await
+            }
+            listed => listed,
+        }
+    }
 }
 
 #[async_trait]
@@ -2502,24 +2588,23 @@ impl ForgeOwner for GiteaOwner {
     }
 
     async fn list_repositories(&self, opts: &ListOwnerReposOpts) -> Result<Vec<RepoInfo>> {
-        let user_path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
-        let query = vec![("limit", "50".to_string())];
-        match self
-            .http
-            .paginate_link::<GtRepo>(&user_path, &query, opts.limit)
-            .await
-        {
-            Ok(repos) => Ok(repos.into_iter().map(GtRepo::into_model).collect()),
-            Err(Error::NotFound(_)) => {
-                let org_path = format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name));
-                let repos: Vec<GtRepo> = self
-                    .http
-                    .paginate_link(&org_path, &query, opts.limit)
-                    .await?;
-                Ok(repos.into_iter().map(GtRepo::into_model).collect())
-            }
-            Err(e) => Err(e),
-        }
+        let repos = self.repositories(opts.limit).await?;
+        Ok(repos.into_iter().map(GtRepo::into_model).collect())
+    }
+
+    async fn list_repository_summaries(
+        &self,
+        opts: &crate::model::ListRepoSummariesOpts,
+    ) -> Result<Vec<crate::model::RepoSummary>> {
+        crate::owner::list_repository_summaries_of(self, opts, |limit| async move {
+            let repos = self.repositories(limit).await?;
+            let with_count = |repo: GtRepo| {
+                let open_prs = repo.open_pr_counter;
+                (repo.into_model(), open_prs)
+            };
+            Ok(repos.into_iter().map(with_count).collect())
+        })
+        .await
     }
 
     async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepoInfo> {
@@ -2537,7 +2622,16 @@ impl ForgeOwner for GiteaOwner {
         let org_check = format!("/orgs/{}", encode_segment(&self.owner_ref.name));
         let endpoint = match self.http.get_json::<GtOrg>(&org_check, &[]).await {
             Ok(_) => format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name)),
-            Err(Error::NotFound(_)) => "/user/repos".to_string(),
+            Err(Error::NotFound(_)) => {
+                let me: GtUser = self.http.get_json("/user", &[]).await?;
+                if !me.login.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "Gitea organization '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.login
+                    )));
+                }
+                "/user/repos".to_string()
+            }
             Err(e) => return Err(e),
         };
         let raw: GtRepo = self.http.post_json(&endpoint, &body).await?;

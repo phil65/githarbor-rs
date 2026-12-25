@@ -437,6 +437,10 @@ impl Repository {
             });
         };
 
+        self.triage_run(run, opts).await
+    }
+
+    async fn triage_run(&self, run: WorkflowRun, opts: &CiTriageOpts) -> Result<CiTriage> {
         let jobs = self.list_workflow_jobs(&run.id).await?;
         let total_jobs = jobs.len();
         let all_failed: Vec<WorkflowJob> = jobs
@@ -519,6 +523,108 @@ impl Repository {
     }
 }
 
+/// Newest runs of a branch that are looked through for those of a commit.
+#[cfg(feature = "local")]
+const RUNS_OF_COMMIT: usize = 50;
+/// Runs of a commit whose jobs are read to find the failed ones.
+#[cfg(feature = "local")]
+const TRIAGED_RUNS: usize = 5;
+
+/// Triage the run that made the status of `commit` red, with warnings for what it does not show.
+///
+/// A commit can have several runs, one for each workflow on GitHub, so the newest one of the branch
+/// need not be the one that failed.
+#[cfg(feature = "local")]
+async fn triage_commit(
+    remote: &Repository,
+    red: &CommitStatus,
+    commit: &str,
+    opts: &CiTriageOpts,
+) -> Result<(Option<CiTriage>, Vec<String>)> {
+    let runs = remote
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            branch: opts.branch.clone(),
+            limit: Some(RUNS_OF_COMMIT),
+            ..Default::default()
+        })
+        .await?;
+    let is_of_commit = |run: &&WorkflowRun| {
+        let sha = run.commit_sha.as_deref();
+        sha.is_none_or(|sha| sha.eq_ignore_ascii_case(commit) || sha.eq_ignore_ascii_case(&red.sha))
+    };
+    let of_commit: Vec<&WorkflowRun> = runs.iter().filter(is_of_commit).collect();
+    let short = commit.get(..12).unwrap_or(commit);
+    if of_commit.is_empty()
+        && let Some(newest) = runs.first()
+    {
+        // Runs for a merge of the branch into its target have the commit of the merge.
+        let warning = format!(
+            "no CI run of commit {short} found, so the triage is of the newest run of the branch"
+        );
+        return Ok((
+            Some(remote.triage_run(newest.clone(), opts).await?),
+            vec![warning],
+        ));
+    }
+
+    // Failed ones, then stopped ones, then those that go on after a job has failed.
+    let rank = |run: &WorkflowRun| {
+        let mut outcome = [Some(run.status.as_str()), run.conclusion.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|word| word.trim().to_ascii_lowercase());
+        let stopped =
+            |word: String| matches!(word.as_str(), "cancelled" | "canceled" | "action_required");
+        if !is_failed_outcome(&run.status, run.conclusion.as_deref()) {
+            (!run.is_finished()).then_some(2)
+        } else {
+            Some(usize::from(outcome.any(stopped)))
+        }
+    };
+    let mut suspects: Vec<(usize, &WorkflowRun)> = of_commit
+        .into_iter()
+        .filter_map(|run| Some((rank(run)?, run)))
+        .collect();
+    suspects.sort_by_key(|(rank, _)| *rank);
+    let mut without_failure = None;
+    for &(_, run) in suspects.iter().take(TRIAGED_RUNS) {
+        let triage = remote.triage_run(run.clone(), opts).await?;
+        if triage.failed_job_count == 0 {
+            without_failure.get_or_insert(triage);
+            continue;
+        }
+        let others: Vec<String> = suspects
+            .iter()
+            .filter(|(rank, other)| *rank == 0 && other.id != run.id)
+            .map(|(_, other)| format!("{} ({})", other.name, other.id))
+            .collect();
+        let mut warnings = Vec::new();
+        if !others.is_empty() {
+            let others = others.join(", ");
+            warnings.push(format!(
+                "the CI triage is of one run; others of the commit failed as well: {others}"
+            ));
+        }
+        return Ok((Some(triage), warnings));
+    }
+    let failing: Vec<&str> = red
+        .checks
+        .iter()
+        .filter(|check| {
+            matches!(
+                check.state,
+                CommitStatusState::Failure | CommitStatusState::Error
+            )
+        })
+        .map(|check| check.context.as_str())
+        .collect();
+    let mut warning = format!("no CI run of commit {short} with a failed job found");
+    if !failing.is_empty() {
+        warning.push_str(&format!("; the failing checks are: {}", failing.join(", ")));
+    }
+    Ok((without_failure, vec![warning]))
+}
+
 #[cfg(feature = "local")]
 impl Workspace {
     /// Gather [`PrContext`] for the current branch's open PR, or `Ok(None)` if no open PR exists.
@@ -595,18 +701,19 @@ impl Workspace {
 
         let triage_fut = async {
             if !(opts.include_ci_triage && ci_failing && self.remote().capabilities().workflows) {
-                return Ok(None);
+                return Ok((None, Vec::new()));
             }
-            self.remote()
-                .ci_triage(&CiTriageOpts {
-                    branch: triage_branch.clone(),
-                    max_failed_jobs: opts.max_failed_jobs,
-                    max_log_bytes_per_job: opts.max_log_bytes_per_job,
-                    max_log_lines_per_job: opts.max_log_lines_per_job,
-                    ..Default::default()
-                })
-                .await
-                .map(Some)
+            let triage = CiTriageOpts {
+                branch: triage_branch.clone(),
+                max_failed_jobs: opts.max_failed_jobs,
+                max_log_bytes_per_job: opts.max_log_bytes_per_job,
+                max_log_lines_per_job: opts.max_log_lines_per_job,
+                ..Default::default()
+            };
+            match commit_status {
+                Some(ref red) => triage_commit(self.remote(), red, &status_ref, &triage).await,
+                None => Ok((None, Vec::new())),
+            }
         };
 
         let (threads_res, triage_res) = tokio::join!(threads_fut, triage_fut);
@@ -621,7 +728,10 @@ impl Workspace {
         unresolved_review_threads.retain(|t| !t.is_resolved);
 
         let ci_triage = match triage_res {
-            Ok(t) => t,
+            Ok((triage, notes)) => {
+                warnings.extend(notes);
+                triage
+            }
             Err(Error::NotSupported { .. }) => None,
             Err(e) => {
                 warnings.push(format!("CI triage unavailable: {e}"));
@@ -1136,6 +1246,120 @@ mod tests {
             triage.failed_jobs[0].log_tail.as_deref(),
             Some("warning: unused variable\n")
         );
+    }
+
+    /// Triage commit `c1` with these runs (id, commit, conclusion; none for one that goes on), of
+    /// which those in `broken` have a failed job. Returns the triaged run and the warnings.
+    #[cfg(all(feature = "github", feature = "local"))]
+    async fn triaged(
+        runs: &[(u64, &str, Option<&str>)],
+        broken: &[u64],
+    ) -> (Option<String>, Vec<String>) {
+        use crate::{ClientOptions, StatusCheck};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let listed: Vec<_> = runs
+            .iter()
+            .map(|(id, sha, conclusion)| {
+                serde_json::json!({
+                    "id": id, "workflow_id": id, "name": format!("wf{id}"), "head_sha": sha,
+                    "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+                    "conclusion": conclusion, "head_branch": "dev"
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "workflow_runs": listed })),
+            )
+            .mount(&server)
+            .await;
+        for (id, ..) in runs {
+            let conclusion = if broken.contains(id) {
+                "failure"
+            } else {
+                "success"
+            };
+            let jobs = serde_json::json!({ "jobs": [{
+                "id": id, "run_id": id, "name": "job", "status": "completed",
+                "conclusion": conclusion
+            }] });
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/actions/runs/{id}/jobs")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(jobs))
+                .mount(&server)
+                .await;
+        }
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t");
+        let repo = crate::open_url("https://github.com/o/r", opts).unwrap();
+        let red = CommitStatus {
+            sha: "c1".into(),
+            state: CommitStatusState::Failure,
+            checks: vec![StatusCheck {
+                context: "external/ci".into(),
+                state: CommitStatusState::Failure,
+                description: None,
+                target_url: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        };
+        let opts = CiTriageOpts {
+            branch: Some("dev".into()),
+            ..Default::default()
+        };
+        let (triage, warnings) = triage_commit(&repo, &red, "c1", &opts).await.unwrap();
+        (triage.and_then(|t| t.run).map(|run| run.id), warnings)
+    }
+
+    #[cfg(all(feature = "github", feature = "local"))]
+    #[tokio::test]
+    async fn the_failed_run_of_the_commit_is_triaged() {
+        let (ok, failed) = (Some("success"), Some("failure"));
+        // Not the newest run, and not one of another commit.
+        let runs = [
+            (4, "c2", failed),
+            (3, "c1", ok),
+            (2, "c1", failed),
+            (1, "c0", failed),
+        ];
+        let (run, warnings) = triaged(&runs, &[4, 2, 1]).await;
+        assert_eq!((run.as_deref(), warnings.len()), (Some("2"), 0));
+
+        // One that goes on with a failed job, after a cancelled one without.
+        let runs = [(3, "c1", None), (2, "c1", Some("cancelled")), (1, "c1", ok)];
+        let (run, warnings) = triaged(&runs, &[3]).await;
+        assert_eq!((run.as_deref(), warnings.len()), (Some("3"), 0));
+
+        let (run, warnings) = triaged(&[(2, "c1", failed), (1, "c1", failed)], &[1, 2]).await;
+        assert_eq!(run.as_deref(), Some("2"));
+        assert!(warnings[0].contains("wf1 (1)"), "{warnings:?}");
+    }
+
+    #[cfg(all(feature = "github", feature = "local"))]
+    #[tokio::test]
+    async fn a_triage_that_does_not_explain_the_status_says_so() {
+        let (run, warnings) = triaged(&[(1, "c1", Some("success"))], &[]).await;
+        assert_eq!(run, None);
+        assert!(
+            warnings[0].contains("checks are: external/ci"),
+            "{warnings:?}"
+        );
+
+        let (run, warnings) = triaged(&[(1, "merge", Some("failure"))], &[1]).await;
+        assert_eq!(run.as_deref(), Some("1"));
+        assert!(
+            warnings[0].contains("no CI run of commit c1 found"),
+            "{warnings:?}"
+        );
+
+        assert_eq!(triaged(&[], &[]).await.0, None);
     }
 
     #[test]
