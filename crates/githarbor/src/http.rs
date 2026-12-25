@@ -594,6 +594,27 @@ impl HttpClient {
         json_body: Option<&serde_json::Value>,
         extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
+        self.send_with_retries(
+            method,
+            path_or_url,
+            query,
+            json_body,
+            extra_req_headers,
+            false,
+        )
+        .await
+    }
+
+    /// `leave_origin`: follow redirects of a `GET` with [`Self::follow_redirects`].
+    async fn send_with_retries(
+        &self,
+        method: Method,
+        path_or_url: &str,
+        query: &[(&str, String)],
+        json_body: Option<&serde_json::Value>,
+        extra_req_headers: Option<&HeaderMap>,
+        leave_origin: bool,
+    ) -> Result<Response> {
         let url = self.build_url(path_or_url);
         let include_auth = same_origin(&self.base_url, &url);
         let idempotent = method == Method::GET || method == Method::HEAD;
@@ -604,16 +625,20 @@ impl HttpClient {
         };
 
         for attempt in 0..max_attempts {
-            let mut req = self.client.request(method.clone(), &url);
-            req = self.apply_headers(req, extra_req_headers, include_auth);
-            if !query.is_empty() {
-                req = req.query(query);
-            }
-            if let Some(body) = json_body {
-                req = req.json(body);
-            }
-
-            let resp = match self.send(req, extra_req_headers).await {
+            let sent = if leave_origin {
+                self.follow_redirects(&url, query, extra_req_headers).await
+            } else {
+                let mut req = self.client.request(method.clone(), &url);
+                req = self.apply_headers(req, extra_req_headers, include_auth);
+                if !query.is_empty() {
+                    req = req.query(query);
+                }
+                if let Some(body) = json_body {
+                    req = req.json(body);
+                }
+                self.send(req, extra_req_headers).await
+            };
+            let resp = match sent {
                 Ok(r) => r,
                 Err(Error::Http(err))
                     if idempotent && attempt + 1 < max_attempts && is_retryable_err(&err) =>
@@ -624,7 +649,9 @@ impl HttpClient {
                 Err(err) => return Err(err),
             };
 
-            self.record_rate_limit(resp.headers());
+            if !leave_origin {
+                self.record_rate_limit(resp.headers());
+            }
             self.check_sign_in(&resp)?;
             let status = resp.status();
 
@@ -743,7 +770,7 @@ impl HttpClient {
     pub async fn get_bytes(&self, path_or_url: &str, query: &[(&str, String)]) -> Result<Vec<u8>> {
         if self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken {
             let resp = self
-                .send_get_following_redirects_safely(path_or_url, query, None)
+                .send_with_retries(Method::GET, path_or_url, query, None, None, true)
                 .await?;
             return Ok(resp.bytes().await?.to_vec());
         }
@@ -809,7 +836,7 @@ impl HttpClient {
         let hdrs_opt = (!hdrs.is_empty()).then_some(&hdrs);
         if self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken {
             return self
-                .send_get_following_redirects_safely(path, &[], hdrs_opt)
+                .send_with_retries(Method::GET, path, &[], None, hdrs_opt, true)
                 .await;
         }
         self.send_raw(Method::GET, path, &[], None, hdrs_opt).await
@@ -818,14 +845,14 @@ impl HttpClient {
     /// Manually follow up to 10 redirects for `GET`, dropping auth headers whenever a hop leaves
     /// `self.base_url`'s origin. Used for `AuthScheme::PrivateToken` binary/text downloads where
     /// the forge redirects to signed object storage (S3/GCS).
-    async fn send_get_following_redirects_safely(
+    async fn follow_redirects(
         &self,
-        path_or_url: &str,
+        url: &str,
         query: &[(&str, String)],
         extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
         let client = self.no_redirect_client()?;
-        let mut current_url = self.build_url(path_or_url);
+        let mut current_url = url.to_string();
         let mut current_query = query;
 
         for _hop in 0..=10 {
@@ -859,13 +886,10 @@ impl HttpClient {
                 current_query = &[];
                 continue;
             }
-            if status.is_success() {
-                return Ok(resp);
-            }
-            return Err(map_error_response(resp).await);
+            return Ok(resp);
         }
         Err(Error::Validation(format!(
-            "too many redirects fetching '{path_or_url}'"
+            "too many redirects fetching '{url}'"
         )))
     }
 
@@ -2215,6 +2239,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Decode { .. }));
+    }
+
+    /// GitLab redirects job logs and artifacts to its storage, which can be busy, too.
+    #[tokio::test]
+    async fn downloads_with_a_private_token_are_retried() {
+        let storage = MockServer::start().await;
+        let forge = MockServer::start().await;
+        let busy = |status: u16| ResponseTemplate::new(status).insert_header("retry-after", "0");
+        for (server, status) in [(&forge, 503), (&forge, 429), (&storage, 503)] {
+            Mock::given(wiremock::matchers::any())
+                .respond_with(busy(status))
+                .up_to_n_times(1)
+                .mount(server)
+                .await;
+        }
+        let log = format!("{}/log", storage.uri());
+        Mock::given(path("/trace"))
+            .and(header("PRIVATE-TOKEN", "secret"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", log))
+            .mount(&forge)
+            .await;
+        Mock::given(path("/log"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("done"))
+            .mount(&storage)
+            .await;
+        let http = |retries: u32| {
+            HttpClient::new(
+                forge.uri(),
+                AuthScheme::PrivateToken,
+                Some(SecretString::from("secret")),
+                HeaderMap::new(),
+                &ClientOptions::default().with_max_retries(retries),
+            )
+            .unwrap()
+            .with_base_backoff(Duration::from_millis(1))
+        };
+        assert_eq!(http(3).get_bytes("/trace", &[]).await.unwrap(), b"done");
+        assert_eq!(forge.received_requests().await.unwrap().len(), 4);
+        let asked = storage.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked
+                .iter()
+                .all(|r| !r.headers.contains_key("private-token"))
+        );
+        assert_eq!(
+            http(0).get_text_with_accept("/trace", None).await.unwrap(),
+            "done"
+        );
+        let missing = http(3).get_bytes("/missing", &[]).await;
+        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
     }
 
     /// A clear no is not an answer that could not be read, after which a write may have happened.
