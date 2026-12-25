@@ -1262,7 +1262,7 @@ impl ForgeRepository for GitCafeRepository {
                 })
             }
             // `/blob` serves files up to 1 MiB; stream larger ones from `/raw` (no blob id).
-            Err(Error::Decode { ref context, .. }) if context.starts_with("HTTP 413") => {
+            Err(Error::Validation(ref message)) if message.starts_with("HTTP 413") => {
                 let bytes = self.http.get_bytes(&self.repo_path("/raw"), &query).await?;
                 Ok(FileContent {
                     path: clean.to_string(),

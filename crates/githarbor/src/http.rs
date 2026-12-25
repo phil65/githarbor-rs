@@ -1932,9 +1932,19 @@ async fn map_error_response(resp: Response) -> Error {
 
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::Auth(message),
-        StatusCode::NOT_FOUND => Error::NotFound(message),
+        // Gone: such as an expired artifact, or the issues of a repository that has them turned off.
+        StatusCode::NOT_FOUND | StatusCode::GONE => Error::NotFound(message),
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT => {
             Error::Validation(message)
+        }
+        // Other refusals, such as 405 for "not mergeable" and 406 for a diff that is too large. After a
+        // timeout the same request can work.
+        _ if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT => {
+            Error::Validation(if message == status.to_string() {
+                format!("HTTP {status}")
+            } else {
+                format!("HTTP {status}: {message}")
+            })
         }
         _ => Error::Decode {
             context: format!("HTTP {status}"),
@@ -2205,6 +2215,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Decode { .. }));
+    }
+
+    /// A clear no is not an answer that could not be read, after which a write may have happened.
+    #[tokio::test]
+    async fn refusals_are_not_decoding_errors() {
+        let server = MockServer::start().await;
+        for status in [402, 405, 406, 408, 410, 413, 423, 451, 501] {
+            Mock::given(path(format!("/{status}")))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({ "message": "because" })),
+                )
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/empty"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+        let http = HttpClient::new(
+            server.uri(),
+            AuthScheme::Bearer,
+            None,
+            HeaderMap::new(),
+            &ClientOptions::default().with_max_retries(0),
+        )
+        .unwrap();
+        let answer = async |path: &str| http.put_empty(path, &serde_json::json!({})).await;
+        for status in ["402", "405", "406", "413", "423", "451"] {
+            let error = answer(status).await.unwrap_err();
+            let Error::Validation(ref message) = error else {
+                panic!("{error:?}");
+            };
+            assert!(message.starts_with(&format!("HTTP {status} ")), "{message}");
+            assert!(message.ends_with(": because"), "{message}");
+        }
+        assert!(matches!(answer("410").await, Err(Error::NotFound(m)) if m == "because"));
+        assert!(matches!(answer("408").await, Err(Error::Decode { .. })));
+        assert!(matches!(answer("501").await, Err(Error::Decode { .. })));
+        let error = answer("empty").await.unwrap_err().to_string();
+        assert_eq!(error, "validation error: HTTP 405 Method Not Allowed");
     }
 
     #[tokio::test]
