@@ -205,6 +205,7 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize)> {
     Ok((old_start, old_count, new_start, new_count))
 }
 
+/// `converted`: every line of the diff got a CR, also those of Git.
 fn parse_hunks(
     lines: &[&str],
     i: &mut usize,
@@ -1262,6 +1263,19 @@ diff --git a/old.txt b/old.txt
         // The end of the file is not in the hunks, or there is no mark for how it was.
         assert_eq!(applied("a\nb\nc", "@@ -1 +1 @@\n-a\n+x\n"), "x\nb\nc");
         assert_eq!(applied("a\nb", "@@ -1,2 +1,2 @@\n a\n-b\n+c\n"), "a\nc");
+    }
+
+    #[test]
+    fn git_headers_are_read_in_a_diff_converted_to_crlf() {
+        let diff = "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n\
+                    diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n";
+        let crlf = diff.replace('\n', "\r\n");
+        assert_eq!(
+            parse_unified_diff(&crlf).unwrap(),
+            parse_unified_diff(diff).unwrap()
+        );
+        let binary = "diff --git a/i b/i\r\nindex 1..2 100644\r\nGIT binary patch\r\n";
+        assert!(parse_unified_diff(binary).is_err());
     }
 
     #[test]
