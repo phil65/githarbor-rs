@@ -7,6 +7,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **Paths and names with `..`** in the URL of a request led to another endpoint of the forge, with the token
+  of the caller. Most of all, a diff with a path such as `../pulls/17/merge` made
+  `create_pull_request_from_diff` send that request on GitHub, Gitea, Forgejo and TanStack Source. On most
+  forges the same was possible with names and ids: `delete_label("..")` on GitLab was a request to delete
+  the project. Such requests are refused before anything is sent, with a `ValidationError` in Python and
+  `"InvalidArg"` in TypeScript. A redirect of a request that writes is only followed to the same endpoint.
+- **Searches on GitHub and TanStack Source** also found issues, code and commits of other repositories that
+  the token can read, when their text had a `repo:` of its own, as the title of an issue can. These
+  results are left out.
+- **CLI**: control characters in titles, comments, names and files are shown as `\u001b` in a terminal. They
+  could clear it, forge lines or fill the clipboard. Logs of jobs keep their colours. Nothing changes for
+  pipes and files.
+
+### Fixed
+- CLI: `githarbor issues | head` ended with a panic when `head` was done first.
+
 ## [0.15.0] - 2026-12-24
 
 ### Added

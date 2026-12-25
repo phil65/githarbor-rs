@@ -275,7 +275,7 @@ pub(crate) async fn run_workspace_and_ci_commands(
             if as_json {
                 print_json(&serde_json::json!({ "job_id": job_id, "logs": logs }))?;
             } else {
-                print!("{logs}");
+                crate::output::log(&logs);
             }
         }
         WorkspaceCiCommand::DispatchWorkflow {
