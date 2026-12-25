@@ -227,15 +227,10 @@ fn parse_hunks(
             if l.starts_with('\\') {
                 // "\ No newline at end of file", about the line before.
                 match hunk_lines.last() {
-                    Some(HunkLine::Context(_)) => {
-                        no_newline = NoFinalNewline {
-                            old: true,
-                            new: true,
-                        };
-                    }
                     Some(HunkLine::Remove(_)) => no_newline.old = true,
                     Some(HunkLine::Add(_)) => no_newline.new = true,
-                    None => {}
+                    // The same on both sides, so the file stays as it is.
+                    Some(HunkLine::Context(_)) | None => {}
                 }
                 *i += 1;
                 continue;
@@ -480,6 +475,7 @@ fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Resul
             .collect()
     };
     let had_trailing_newline = original.ends_with('\n');
+    let has_ending = |idx: usize| idx + usize::from(!had_trailing_newline) < orig_lines.len();
 
     let mut out: Vec<NewLine> = Vec::with_capacity(orig_lines.len());
     let mut orig_idx: usize = 0; // 0-based index into orig_lines
@@ -524,7 +520,9 @@ fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Resul
                             actual
                         )));
                     }
-                    (compared, same_endings) = (true, same_endings && actual == expected);
+                    if has_ending(orig_idx) {
+                        (compared, same_endings) = (true, same_endings && actual == expected);
+                    }
                     out.push(NewLine::Kept(orig_idx));
                     orig_idx += 1;
                 }
@@ -540,7 +538,9 @@ fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Resul
                             actual
                         )));
                     }
-                    (compared, same_endings) = (true, same_endings && actual == expected);
+                    if has_ending(orig_idx) {
+                        (compared, same_endings) = (true, same_endings && actual == expected);
+                    }
                     orig_idx += 1;
                 }
                 HunkLine::Add(added) => {
@@ -573,8 +573,7 @@ fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Resul
     // `\r` or nothing: the ending of the line before the one with this index, or of the next one.
     let ending_near = |idx: usize| {
         let near = [idx.checked_sub(1), idx.checked_sub(2), Some(idx)];
-        let has_ending = |i: &usize| *i + usize::from(!had_trailing_newline) < orig_lines.len();
-        let line = near.into_iter().flatten().find(has_ending);
+        let line = near.into_iter().flatten().find(|i| has_ending(*i));
         match line {
             Some(i) if orig_lines[i].ends_with('\r') => "\r",
             _ => "",
@@ -1227,6 +1226,22 @@ diff --git a/old.txt b/old.txt
         // The end of the file is not in the hunks, or there is no mark for how it was.
         assert_eq!(applied("a\nb\nc", "@@ -1 +1 @@\n-a\n+x\n"), "x\nb\nc");
         assert_eq!(applied("a\nb", "@@ -1,2 +1,2 @@\n a\n-b\n+c\n"), "a\nc");
+    }
+
+    #[test]
+    fn a_mark_after_a_context_line_changes_nothing() {
+        // Written by hand or by a model: the file has a final newline.
+        let marked = format!("@@ -1,2 +1,2 @@\n-a\n+x\n b\n{NO_NEWLINE}");
+        assert_eq!(applied("a\nb\n", &marked), "x\nb\n");
+        assert_eq!(applied("a\r\nb\r\n", &marked), "x\r\nb\r\n");
+    }
+
+    #[test]
+    fn a_last_line_without_an_ending_says_nothing_about_endings() {
+        assert_eq!(applied("a\r\nb", "@@ -2 +2,2 @@\n b\n+c\n"), "a\r\nb\r\nc");
+        let marked = format!("@@ -2 +2,2 @@\n-b\n{NO_NEWLINE}+b\n+c\n");
+        assert_eq!(applied("a\r\nb", &marked), "a\r\nb\r\nc\r\n");
+        assert_eq!(applied("a\nb", &marked), "a\nb\nc\n");
     }
 
     #[test]
