@@ -941,6 +941,116 @@ async fn gitea_owner_list_repository_summaries_dirty_gate() {
     assert!(clean.unchanged);
 }
 
+/// An owner with 60 forks, an archived repository, and then `app` (14 open pull requests) and `lib`.
+async fn owner_with_many_forks(server: &MockServer, counts: bool) -> crate::Owner {
+    let repo = |name: &str, fork: bool, archived: bool, open_prs: u64| {
+        let mut repo = serde_json::json!({
+            "name": name, "full_name": format!("acme/{name}"), "owner": { "login": "acme" },
+            "fork": fork, "archived": archived, "default_branch": "main",
+            "updated_at": "2026-12-01T00:00:00Z", "html_url": "x"
+        });
+        if counts {
+            repo["open_pr_counter"] = open_prs.into();
+        }
+        repo
+    };
+    let mut repos: Vec<_> = (0..60)
+        .map(|i| repo(&format!("fork{i}"), true, false, 0))
+        .collect();
+    repos.push(repo("old", false, true, 0));
+    repos.push(repo("app", false, false, 14));
+    repos.push(repo("lib", false, false, 3));
+    let listed = "/users/acme/repos";
+    let next = format!("<{}{listed}?limit=50&page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(listed))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&repos[50..]))
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(listed))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next.as_str())
+                .set_body_json(&repos[..50]),
+        )
+        .mount(server)
+        .await;
+    for (name, count) in [("app", 14), ("lib", 3)] {
+        let prs: Vec<_> = (1..=count)
+            .map(|n| {
+                serde_json::json!({
+                    "number": n, "title": "T", "state": "open",
+                    "head": { "ref": "a" }, "base": { "ref": "main" }
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/acme/{name}/pulls")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(prs))
+            .mount(server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    crate::open_owner("https://codeberg.org/acme", opts).unwrap()
+}
+
+#[tokio::test]
+async fn summaries_left_out_do_not_count_for_the_limit() {
+    let server = MockServer::start().await;
+    let owner = owner_with_many_forks(&server, true).await;
+    for (limit, include_archived, expected) in [
+        (None, false, vec!["app", "lib"]),
+        (Some(1), false, vec!["app"]),
+        (Some(2), false, vec!["app", "lib"]),
+        (Some(5), false, vec!["app", "lib"]),
+        (Some(2), true, vec!["app", "old"]),
+        (Some(0), false, vec![]),
+    ] {
+        let opts = crate::ListRepoSummariesOpts {
+            limit,
+            include_archived,
+            ..Default::default()
+        };
+        let found = owner.list_repository_summaries(&opts).await.unwrap();
+        let mut names: Vec<&str> = found.iter().map(|s| s.info.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{opts:?}");
+    }
+}
+
+#[tokio::test]
+async fn summaries_count_all_open_pull_requests() {
+    for (counts, max_prs_per_repo, expected, warned) in [
+        (true, 10, (14, 3), false),
+        (true, 0, (14, 3), false),
+        (false, 10, (10, 3), true),
+        (false, 20, (14, 3), false),
+    ] {
+        let server = MockServer::start().await;
+        let owner = owner_with_many_forks(&server, counts).await;
+        let opts = crate::ListRepoSummariesOpts {
+            include_archived: false,
+            max_prs_per_repo,
+            ..Default::default()
+        };
+        let found = owner.list_repository_summaries(&opts).await.unwrap();
+        let of = |name: &str| found.iter().find(|s| s.info.name == name).unwrap();
+        assert_eq!((of("app").open_pr_count, of("lib").open_pr_count), expected);
+        let told = |name: &str| {
+            of(name)
+                .warnings
+                .iter()
+                .any(|w| w.contains("open_pr_count"))
+        };
+        assert_eq!((told("app"), told("lib")), (warned, false));
+    }
+}
+
 #[tokio::test]
 async fn gitea_commit_status_counts_every_page() {
     let server = MockServer::start().await;
