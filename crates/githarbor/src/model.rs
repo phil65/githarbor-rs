@@ -373,8 +373,11 @@ pub struct Commit {
 pub struct DiffFile {
     pub path: String,
     pub status: String,
+    /// 0, like `deletions`, when GitLab leaves out the diff of a large file in a comparison. `patch`
+    /// is `None` then.
     pub additions: u64,
     pub deletions: u64,
+    /// `None` when the forge has none for the file or leaves it out because of its size.
     pub patch: Option<String>,
 }
 
