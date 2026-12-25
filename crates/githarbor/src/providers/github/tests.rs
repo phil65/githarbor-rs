@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path, query_param};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -774,7 +774,10 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
     .await
     .unwrap();
 
-    let br = repo.create_branch("feat/new", "deadbeef").await.unwrap();
+    let br = repo
+        .create_branch("feat/new", &"d".repeat(40))
+        .await
+        .unwrap();
     assert_eq!(br.name, "feat/new");
     assert_eq!(br.sha, "deadbeef");
 
@@ -1669,4 +1672,230 @@ async fn github_summaries_paginate_past_300_repositories() {
         .unwrap();
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
+}
+
+/// 600 is a comment of the conversation, 700 one on a line of the diff of pull request 7.
+#[tokio::test]
+async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
+    let server = MockServer::start().await;
+    let repo_path = "/repos/o/r";
+    let comment = |id: u64, body: &str| {
+        serde_json::json!({
+            "id": id, "body": body, "user": { "login": "me" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/o/r/pulls/7"
+        })
+    };
+    let reaction = serde_json::json!({ "id": 9, "content": "+1", "user": { "login": "me" } });
+    for (list, id) in [("issues", 600), ("pulls", 700)] {
+        let at = format!("{repo_path}/{list}/comments/{id}");
+        let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+        for (verb, path_of, answer) in [
+            ("GET", at.clone(), ok(comment(id, "old"))),
+            ("PATCH", at.clone(), ok(comment(id, "new"))),
+            ("DELETE", at.clone(), ResponseTemplate::new(204)),
+            ("POST", format!("{at}/reactions"), ok(reaction.clone())),
+            (
+                "GET",
+                format!("{at}/reactions"),
+                ok(serde_json::json!([reaction])),
+            ),
+            (
+                "DELETE",
+                format!("{at}/reactions/9"),
+                ResponseTemplate::new(204),
+            ),
+        ] {
+            Mock::given(method(verb))
+                .and(path(path_of))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for id in ["600", "700"] {
+        let edited = repo.update_pr_comment(7, id, "new").await.unwrap();
+        assert_eq!((edited.id.as_str(), edited.body.as_str()), (id, "new"));
+        let added = repo.add_comment_reaction(7, id, "+1", true).await.unwrap();
+        assert_eq!(added.id.as_deref(), Some("9"));
+        let listed = repo.list_comment_reactions(7, id, true).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        repo.remove_comment_reaction(7, id, "+1", true)
+            .await
+            .unwrap();
+        repo.delete_pr_comment(7, id).await.unwrap();
+    }
+
+    // Not when it is of another pull request, of none, or not asked for one.
+    let refused = [
+        repo.delete_pr_comment(17, "700").await,
+        repo.delete_pr_comment(7, "800").await,
+        repo.delete_issue_comment(7, "700").await,
+        repo.add_comment_reaction(7, "700", "+1", false)
+            .await
+            .map(|_| ()),
+    ];
+    for result in refused {
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+    }
+
+    // Nor "not found" when that is not known.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/comments/900"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let unknown = repo.delete_pr_comment(7, "900").await;
+    assert!(matches!(unknown, Err(Error::Auth(_))), "{unknown:?}");
+}
+
+#[tokio::test]
+async fn a_branch_is_created_from_a_name_as_well_as_a_sha() {
+    let server = MockServer::start().await;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/commits/release%2F1.x"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "sha": sha, "commit": { "message": "m" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/git/refs"))
+        .and(body_json(
+            serde_json::json!({ "ref": "refs/heads/feat/x", "sha": sha }),
+        ))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(serde_json::json!({ "object": { "sha": sha } })),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for base in ["release/1.x", sha] {
+        let branch = repo.create_branch("feat/x", base).await.unwrap();
+        assert_eq!((branch.name.as_str(), branch.sha.as_str()), ("feat/x", sha));
+    }
+    // Nothing is written for an unknown name.
+    let unknown = repo.create_branch("feat/x", "nope").await;
+    assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+}
+
+#[tokio::test]
+async fn get_branch_tells_the_default_branch() {
+    let server = MockServer::start().await;
+    let info = serde_json::json!({
+        "id": 1, "name": "r", "full_name": "o/r", "owner": { "login": "o" },
+        "default_branch": "main", "html_url": "https://forge/o/r"
+    });
+    let mut answers = vec![("/repos/o/r".to_string(), info)];
+    for name in ["main", "dev"] {
+        let commit = serde_json::json!({ "sha": "c1", "id": "c1", "commit": { "message": "m" } });
+        answers.push((
+            format!("/repos/o/r/branches/{name}"),
+            serde_json::json!({ "name": name, "commit": commit }),
+        ));
+    }
+    for (at, answer) in answers {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    assert!(repo.get_branch("main").await.unwrap().default);
+    assert!(!repo.get_branch("dev").await.unwrap().default);
+    let missing = repo.get_branch("nope").await;
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+}
+
+#[tokio::test]
+async fn commit_search_respects_branch_and_path() {
+    let server = MockServer::start().await;
+    let listed = |messages: &[&str]| {
+        let commits: Vec<_> = messages
+            .iter()
+            .map(|m| serde_json::json!({ "sha": m, "commit": { "message": m } }))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(commits)
+    };
+    let info = serde_json::json!({
+        "id": 1, "name": "r", "full_name": "o/r", "owner": { "login": "o" },
+        "default_branch": "main", "html_url": "x"
+    });
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(info))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "items": [{ "sha": "s", "commit": { "message": "from the search" } }]
+        })))
+        .mount(&server)
+        .await;
+    let commits = "/repos/o/r/commits";
+    let next = format!("<{}{commits}?page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("page", "2"))
+        .respond_with(listed(&["fix 3", "docs"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("sha", "release/1.x"))
+        .and(query_param("path", "src"))
+        .respond_with(
+            listed(&["Fix 1", "docs", "other: fix 2"]).insert_header("link", next.as_str()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("path", "docs"))
+        .respond_with(listed(&["fix docs"]))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for (branch, path, limit, expected) in [
+        (None, None, None, vec!["from the search"]),
+        (Some("main"), None, None, vec!["from the search"]),
+        (
+            Some("release/1.x"),
+            Some("src"),
+            None,
+            vec!["Fix 1", "other: fix 2", "fix 3"],
+        ),
+        (Some("release/1.x"), Some("src"), Some(1), vec!["Fix 1"]),
+        (None, Some("docs"), Some(5), vec!["fix docs"]),
+    ] {
+        let opts = SearchCommitsOpts {
+            branch: branch.map(String::from),
+            path: path.map(String::from),
+            limit,
+        };
+        let found = repo.search_commits("fix", &opts).await.unwrap();
+        let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, expected, "{opts:?}");
+    }
 }

@@ -1043,6 +1043,44 @@ async fn gitlab_refuses_draft_and_prerelease_releases() {
 }
 
 #[tokio::test]
+async fn gitlab_commit_search_respects_the_path() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let commit = |message: &str| serde_json::json!({ "id": message, "message": message });
+    let listed = |page: &str, next: &str, commits: Vec<serde_json::Value>| {
+        Mock::given(method("GET"))
+            .and(path("/projects/g%2Fr/repository/commits"))
+            .and(query_param("path", "src"))
+            .and(query_param("ref_name", "dev"))
+            .and(query_param("page", page))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-next-page", next)
+                    .set_body_json(commits),
+            )
+    };
+    listed("1", "2", vec![commit("Fix 1"), commit("docs")])
+        .mount(&server)
+        .await;
+    listed("2", "", vec![commit("fix 2")]).mount(&server).await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/g/r", opts).unwrap();
+    for (limit, expected) in [(None, vec!["Fix 1", "fix 2"]), (Some(1), vec!["Fix 1"])] {
+        let opts = SearchCommitsOpts {
+            branch: Some("dev".into()),
+            path: Some("src".into()),
+            limit,
+        };
+        let found = repo.search_commits("fix", &opts).await.unwrap();
+        let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, expected);
+    }
+}
+
+#[tokio::test]
 async fn gitlab_pipeline_artifacts() {
     let server = MockServer::start().await;
 

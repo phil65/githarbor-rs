@@ -8,6 +8,7 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
+use crate::commit_search;
 use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
@@ -111,6 +112,41 @@ impl GitLabRepository {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    /// GitLab's search has no filter for paths.
+    async fn search_listed_commits(
+        &self,
+        query: &str,
+        path: &str,
+        opts: &SearchCommitsOpts,
+    ) -> Result<Vec<Commit>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut params = vec![("per_page", "100".to_string()), ("path", path.to_string())];
+        if let Some(ref branch) = opts.branch {
+            params.push(("ref_name", branch.clone()));
+        }
+        let mut matching = 0;
+        let matches = |c: &&GlCommit| {
+            let message = c.message.as_deref().or(c.title.as_deref());
+            commit_search::matches(message.unwrap_or_default(), query)
+        };
+        let (read, beyond) = self
+            .http
+            .paginate_numbered_while(
+                &self.project_path("/repository/commits"),
+                &params,
+                commit_search::MAX_COMMITS,
+                |page: &[GlCommit], _| {
+                    matching += page.iter().filter(matches).count();
+                    opts.limit.is_none_or(|limit| matching < limit)
+                },
+            )
+            .await?;
+        let read = read.into_iter().map(GlCommit::into_model).collect();
+        commit_search::found(read, query, opts.limit, beyond)
     }
 
     async fn resolve_default_branch(&self) -> Result<String> {
@@ -540,6 +576,9 @@ impl ForgeRepository for GitLabRepository {
         query_str: &str,
         opts: &SearchCommitsOpts,
     ) -> Result<Vec<Commit>> {
+        if let Some(path) = opts.path.as_deref().filter(|path| !path.is_empty()) {
+            return self.search_listed_commits(query_str, path, opts).await;
+        }
         let mut query = vec![
             ("scope", "commits".to_string()),
             ("search", query_str.to_string()),

@@ -1066,14 +1066,14 @@ mod tests {
             .and(path("/repos/o/r/branches/main"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": "main",
-                "commit": {"sha": "abc123", "commit": {"message": "init"}}
+                "commit": {"sha": "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e", "commit": {"message": "init"}}
             })))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
             .and(path("/repos/o/r/git/refs"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "object": {"sha": "abc123"}
+                "object": {"sha": "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e"}
             })))
             .mount(&server)
             .await;
