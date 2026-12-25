@@ -1836,6 +1836,114 @@ async fn merge_failure_is_reported() {
 }
 
 #[tokio::test]
+async fn merge_timeout_names_what_github_still_needs() {
+    let server = MockServer::start().await;
+    let mut pull = pull_json(6, "open", 2);
+    pull["mergeRoute"] = json!("provider");
+    pull["observedBaseOid"] = json!(OID_A);
+    mount_get(&server, "/repos/alice/demo/pulls/6", pull).await;
+    let accepted = json!({
+        "id": "prmerge_3", "state": "accepted",
+        "waiting": {"reason": "provider-authority-required", "jobKind": null, "jobId": null}
+    });
+    Mock::given(method("POST"))
+        .and(path("/repos/alice/demo/pulls/6/merge"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(&accepted))
+        .mount(&server)
+        .await;
+    let poll = PollConfig {
+        timeout: Duration::ZERO,
+        ..fast_poll()
+    };
+    let error = cafe_repo_with(&server, poll)
+        .merge_pull_request(6, &MergePullRequest::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("#6 (provider-authority-required) did not finish"),
+        "{error}"
+    );
+}
+
+/// A GitHub Actions run that waits for an approval has no job, so no check: it is only in
+/// `unstarted`, and the summary does not count it.
+#[tokio::test]
+async fn commit_with_an_unstarted_run_is_not_green() {
+    use CommitStatusState::{Failure, Pending, Success, Unknown};
+    for (summary, conclusion, expected, entry) in [
+        ("success", json!("action_required"), Pending, Pending),
+        ("none", json!("action_required"), Pending, Pending),
+        ("success", Value::Null, Pending, Pending),
+        ("success", json!("startup_failure"), Failure, Failure),
+        ("failure", json!("action_required"), Failure, Pending),
+        ("success", json!("skipped"), Success, Success),
+        ("none", json!("skipped"), Unknown, Success),
+    ] {
+        let server = MockServer::start().await;
+        let checks_path = format!("/repos/alice/demo/commits/{OID_C}/checks");
+        mount_get(
+            &server,
+            &checks_path,
+            json!({
+                "commitOid": OID_C, "items": [], "next": null,
+                "unstarted": [{"id": "suite_1", "name": "CI", "status": "completed", "conclusion": conclusion}],
+                "summary": {"state": summary, "total": 0, "pending": 0, "failing": 0, "successful": 0, "skipped": 0}
+            }),
+        )
+        .await;
+        let status = cafe_repo(&server).get_commit_status(OID_C).await.unwrap();
+        assert_eq!(status.state, expected, "{summary} {conclusion}");
+        assert_eq!(status.checks.len(), 1);
+        assert_eq!(status.checks[0].context, "CI");
+        assert_eq!(status.checks[0].state, entry, "{conclusion}");
+    }
+}
+
+#[tokio::test]
+async fn pull_request_diff_marks_files_that_are_left_out() {
+    let server = MockServer::start().await;
+    mount_get(
+        &server,
+        "/repos/alice/demo/pulls/5/changes",
+        json!({
+            "id": "pr_5", "version": 9, "headOid": OID_B, "baseOid": OID_A, "comparisonBaseOid": OID_A,
+            "items": [
+                {"path": "big.json", "status": "modified", "tooLarge": true},
+                {"path": "late.txt", "status": "modified", "additions": 1, "deletions": 0},
+                {"path": "gone.json", "status": "modified", "tooLarge": true}
+            ],
+            "next": null
+        }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/alice/demo/pulls/5/diff-files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "pr_5", "version": 9, "headOid": OID_B, "baseOid": OID_A, "comparisonBaseOid": OID_A,
+            "items": [
+                {"path": "big.json", "status": "modified", "tooLarge": true},
+                {"path": "late.txt", "status": "modified", "hunksOmitted": true}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let repo = cafe_repo(&server);
+    let mark = "# changes left out by GitCafe";
+    assert_eq!(
+        repo.get_pr_diff(5).await.unwrap(),
+        format!(
+            "diff --git a/big.json b/big.json\n{mark}\n\
+             diff --git a/late.txt b/late.txt\n{mark}\n\
+             diff --git a/gone.json b/gone.json\n{mark}\n"
+        )
+    );
+    let files = repo.list_pr_files(5).await.unwrap();
+    assert!(files.iter().all(|f| f.patch.is_none()));
+}
+
+#[tokio::test]
 async fn pull_request_reactions() {
     let server = MockServer::start().await;
     mount_get(

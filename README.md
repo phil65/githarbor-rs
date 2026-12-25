@@ -403,9 +403,12 @@ only) or an explicit token; the `cafe` CLI's credential store is not read. GitCa
 creation, file commits (server-side changesets), merges and repository creation as asynchronous
 jobs: githarbor polls them (bounded, 60 s) and returns the final result. File commits need an
 author, taken (like the `cafe` CLI) from `GIT_AUTHOR_NAME` / `GIT_AUTHOR_EMAIL` or else git config
-`user.name` / `user.email`; without one they fail with a validation error. Languages, contributors,
-workflow definitions, workflow artifacts, per-path commit history and custom merge commit messages
-are not available in the GitCafe API and return `NotSupported`.
+`user.name` / `user.email`; without one they fail with a validation error. A GitHub Actions
+run that waits for an approval has no check on GitCafe; githarbor lists it in the commit status, as
+pending. Files whose changes GitCafe leaves out have no `patch`, and the diff of the pull request says
+so. Languages, contributors, workflow definitions, per-path commit history and custom merge commit
+messages are not available in the GitCafe API and return `NotSupported`; so do workflow artifacts,
+which githarbor does not support here yet.
 
 <!-- --8<-- [end:gitcafe] -->
 

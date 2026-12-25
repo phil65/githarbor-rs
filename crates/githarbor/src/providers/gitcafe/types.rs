@@ -6,7 +6,7 @@ use crate::model::*;
 
 // ---------------------------------------------------------------------------
 // Private minimal GitCafe REST DTOs (OpenAPI 3.1 `https://git.cafe/api/openapi/json`,
-// downloaded 2026-12-09, `info.version` 0.0.0). All bodies are camelCase.
+// downloaded 2026-12-25, `info.version` 0.0.0). All bodies are camelCase.
 // ---------------------------------------------------------------------------
 
 pub(super) fn unix_to_datetime(ts: i64) -> Option<DateTime<Utc>> {
@@ -401,6 +401,8 @@ pub(super) struct CafeChangedFile {
     #[serde(default)]
     pub(super) binary: bool,
     #[serde(default)]
+    pub(super) too_large: bool,
+    #[serde(default)]
     pub(super) additions: Option<u64>,
     #[serde(default)]
     pub(super) deletions: Option<u64>,
@@ -470,6 +472,11 @@ pub(super) struct CafePatchedFile {
     #[serde(default)]
     pub(super) binary: bool,
     #[serde(default)]
+    pub(super) too_large: bool,
+    /// The file's hunks were left out, e.g. because the answer would have been too long.
+    #[serde(default)]
+    pub(super) hunks_omitted: bool,
+    #[serde(default)]
     pub(super) hunks: Vec<CafeHunk>,
 }
 
@@ -514,6 +521,9 @@ impl CafePatchedFile {
         if let Some(body) = self.patch_body() {
             out.push_str(&format!("--- {from}\n+++ {to}\n"));
             out.push_str(&body);
+        }
+        if self.too_large || self.hunks_omitted {
+            out.push_str("# changes left out by GitCafe\n");
         }
         out
     }
@@ -632,6 +642,23 @@ impl CafeCheck {
             updated_at: None,
         }
     }
+
+    /// An entry of `unstarted`: a GitHub Actions run without a job, so without a check. Until
+    /// someone approves it, its conclusion is `action_required`.
+    pub(super) fn into_unstarted_model(self) -> StatusCheck {
+        let waits = matches!(self.conclusion.as_deref(), None | Some("action_required"));
+        let description = match self.conclusion.as_deref() {
+            Some("action_required") => "waiting for approval".to_string(),
+            Some(other) => other.to_string(),
+            None => "not started".to_string(),
+        };
+        let mut check = self.into_model();
+        if waits {
+            check.state = CommitStatusState::Pending;
+        }
+        check.description = Some(description);
+        check
+    }
 }
 
 #[derive(Deserialize)]
@@ -643,6 +670,9 @@ pub(super) struct CafeChecksSummary {
 pub(super) struct CafeChecksPage {
     #[serde(default)]
     pub(super) items: Vec<CafeCheck>,
+    /// Not part of `summary`.
+    #[serde(default)]
+    pub(super) unstarted: Vec<CafeCheck>,
     #[serde(default)]
     pub(super) next: Option<String>,
     #[serde(default)]
@@ -1131,6 +1161,12 @@ pub(super) struct CafeProviderMessage {
     pub(super) message: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct CafeMergeWaiting {
+    #[serde(default)]
+    pub(super) reason: String,
+}
+
 /// `MergeOutcome` (`POST /pulls/{pr}/merge`, `GET /pulls/{pr}/merge/{operation}`).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1141,6 +1177,9 @@ pub(super) struct CafeMergeOutcome {
     pub(super) reason: Option<String>,
     #[serde(default)]
     pub(super) failure: Option<String>,
+    /// What an `accepted` merge waits for on GitHub's side.
+    #[serde(default)]
+    pub(super) waiting: Option<CafeMergeWaiting>,
     #[serde(default)]
     pub(super) provider_refusal: Option<CafeProviderMessage>,
     #[serde(default)]
