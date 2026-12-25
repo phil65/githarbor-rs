@@ -48,7 +48,7 @@ type = "http-schema"
 url = "https://cursor.com/docs/api/origin/openapi.yaml"
 format = "openapi"
 normalize_json = false
-pin_sha256 = "98a238452a6cfb2f83d522ffdbb466c3b200c83bef5aa36c7cadefb0b6486aa7"
+pin_sha256 = "efa931b61db2195d421fa1c65550d56e563ac48eaa359473819a7ebc1a08691b"
 code = ["crates/githarbor/src/providers/cursor_origin/"]
 
 [[watch]]
@@ -57,7 +57,7 @@ type = "http-schema"
 url = "https://source.tanstack.com/llms.txt"
 format = "raw"
 normalize_json = false
-pin_sha256 = "2d6e4a0ecd6e3de7122759944e5ee27e53cd83ededda5c78b30dfdc944c5985d"
+pin_sha256 = "fc71f2b2d90912c1d9a5194ab54fbdc7733bad09bfce9cc0b896a95445fd31c4"
 code = ["crates/githarbor/src/providers/tanstack_source/"]
 
 [[watch]]
@@ -81,7 +81,7 @@ code = ["crates/githarbor-cli/src/mcp/"]
 name = "rmcp crate"
 type = "crate"
 package = "rmcp"
-pin = "3.15.0"
+pin = "3.17.0"
 code = ["crates/githarbor-cli/src/mcp/"]
 
 [[watch]]

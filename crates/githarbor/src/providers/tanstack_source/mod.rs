@@ -227,7 +227,7 @@ async fn owner_profile(http: &HttpClient, web: &str, name: &str) -> Result<User>
 
 /// TanStack Source (`https://source.tanstack.com`) repository provider.
 ///
-/// Targets the REST API v1 in its beta of 2026-12-13 (`/api/v1`, documented in `/llms.txt`) with
+/// Targets the REST API v1 in its beta of 2026-12-25 (`/api/v1`, documented in `/llms.txt`) with
 /// Bearer auth and `cursor` / `next` pagination.
 ///
 /// - The web and Git addresses name the owner `@owner`, the API `owner`; [`RepoRef::owner`] is the
