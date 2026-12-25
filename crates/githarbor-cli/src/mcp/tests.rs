@@ -91,18 +91,31 @@ async fn mcp_truncates_large_pr_diff_and_tree_entries() {
     assert!(diff.starts_with(&"a".repeat(50)));
     assert!(diff.contains("[truncated: showed 50 of 200 bytes"));
 
-    let tree_json = mcp
-        .list_tree(Parameters(ListTreeParam {
-            repo: None,
-            path: None,
-            git_ref: None,
-            recursive: Some(false),
-            limit: Some(2),
-        }))
-        .await
-        .unwrap();
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&tree_json).unwrap();
-    assert_eq!(entries.len(), 2);
+    for (limit, shown, notice) in [
+        (Some(2), 2, Some("[truncated: showed 2 of 3 entries")),
+        (Some(3), 3, None),
+        (None, 3, None),
+    ] {
+        let tree = mcp
+            .list_tree(Parameters(ListTreeParam {
+                repo: None,
+                path: None,
+                git_ref: None,
+                recursive: Some(false),
+                limit,
+            }))
+            .await
+            .unwrap();
+        let contents = rmcp::model::IntoContents::into_contents(tree);
+        let texts: Vec<&str> = contents
+            .iter()
+            .map(|content| content.as_text().unwrap().text.as_str())
+            .collect();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(texts[0]).unwrap();
+        assert_eq!(entries.len(), shown);
+        assert_eq!(texts.len(), 1 + usize::from(notice.is_some()));
+        assert!(notice.is_none_or(|notice| texts[1].starts_with(notice)));
+    }
 }
 
 #[tokio::test]
