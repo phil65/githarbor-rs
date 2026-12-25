@@ -359,7 +359,7 @@ impl Workspace {
         }
 
         let mut out = String::new();
-        let mut line_endings = None;
+        let mut conversion = None;
         for path in paths {
             let old_bytes = match head_tree {
                 Some(ref tree) => read_blob_at_path(tree, &path)?,
@@ -367,13 +367,8 @@ impl Workspace {
             };
             let full_path = self.root.join(&path);
             let new_bytes = if full_path.is_file() {
-                let bytes = std::fs::read(&full_path)?;
-                if bytes.contains(&b'\r') {
-                    let line_endings = line_endings.get_or_insert_with(|| LineEndings::of(&repo));
-                    Some(line_endings.of_commit(&path, bytes))
-                } else {
-                    Some(bytes)
-                }
+                let conversion = conversion.get_or_insert_with(|| Conversion::of(&repo));
+                Some(conversion.of_commit(&path, std::fs::read(&full_path)?))
             } else {
                 None
             };
@@ -477,22 +472,23 @@ impl Workspace {
     }
 }
 
-/// Git's rules for the line endings of files in the working tree (`core.autocrlf`, `.gitattributes`).
-struct LineEndings<'repo> {
+/// Git's rules for files in the working tree: line endings, encodings and `ident` (`core.autocrlf`,
+/// `.gitattributes`).
+struct Conversion<'repo> {
     repo: &'repo gix::Repository,
     /// `None` when the rules cannot be read.
-    rules: Option<LineEndingRules>,
+    rules: Option<ConversionRules>,
 }
 
-struct LineEndingRules {
+struct ConversionRules {
     pipeline: gix::filter::plumbing::Pipeline,
     attributes: gix::worktree::Stack,
     index: gix::worktree::IndexPersistedOrInMemory,
 }
 
-impl<'repo> LineEndings<'repo> {
+impl<'repo> Conversion<'repo> {
     fn of(repo: &'repo gix::Repository) -> Self {
-        let rules = || -> gix::Result<LineEndingRules> {
+        let rules = || -> gix::Result<ConversionRules> {
             let mut options = gix::filter::Pipeline::options(repo)?;
             // Only what Git does itself. A driver is another program, and may store the content
             // elsewhere (LFS).
@@ -502,7 +498,7 @@ impl<'repo> LineEndings<'repo> {
             let (pipeline, index) = repo.filter_pipeline(None)?;
             let (_, attributes) = pipeline.into_parts();
             let context = Default::default();
-            Ok(LineEndingRules {
+            Ok(ConversionRules {
                 pipeline: gix::filter::plumbing::Pipeline::new(
                     context,
                     repo.object_hash(),
@@ -1158,6 +1154,29 @@ mod tests {
             assert_eq!(String::from_utf8(staged.stdout).unwrap(), *committed);
         }
         diff
+    }
+
+    #[cfg(all(feature = "github", feature = "diff"))]
+    #[test]
+    fn local_diff_has_the_encoding_that_git_commits() {
+        // Without a CR, too. The commits have UTF-8.
+        let attributes = "*.txt text working-tree-encoding=UTF-16LE\n*.rs ident\n";
+        let wide = |text: &str| text.chars().flat_map(|c| [c, '\0']).collect::<String>();
+        let id = "$Id: 0123456789012345678901234567890123456789 $";
+        let diff = diff_that_git_applies(
+            &[],
+            &[
+                (".gitattributes", attributes, attributes, attributes),
+                ("a.txt", &wide("a\n"), &wide("a\nb\n"), "a\nb\n"),
+                (
+                    "a.rs",
+                    "// $Id$\na\n",
+                    &format!("// {id}\nb\n"),
+                    "// $Id$\nb\n",
+                ),
+            ],
+        );
+        assert!(!diff.contains(id), "{diff}");
     }
 
     #[cfg(all(feature = "github", feature = "diff"))]
