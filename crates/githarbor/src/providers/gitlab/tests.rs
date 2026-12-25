@@ -1927,3 +1927,30 @@ async fn gitlab_runs_of_a_workflow_and_reruns_without_failed_jobs() {
         ]
     );
 }
+
+#[tokio::test]
+async fn gitlab_links_of_a_code_search_are_encoded() {
+    let server = MockServer::start().await;
+    Mock::given(path("/projects/o%2Fr/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "path": "docs/50% a#b?.md", "basename": "50% a#b?", "ref": "fix/#7",
+                "startline": 3, "data": "x"
+            }])),
+        )
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let hits = repo
+        .search_code("x", &SearchCodeOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(hits[0].path, "docs/50% a#b?.md");
+    assert_eq!(
+        hits[0].url.as_deref(),
+        Some("https://gitlab.com/o/r/-/blob/fix/%237/docs/50%25%20a%23b%3F.md#L3")
+    );
+}

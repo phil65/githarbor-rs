@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
-    AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
+    AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_gitlab_segment,
     encode_segment as encode_id, graphql_errors, resolve_token,
 };
 use crate::model::{
@@ -724,8 +724,11 @@ impl ForgeRepository for GitLabRepository {
                     .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
                 let url = h.git_ref.as_deref().map(|r| {
                     let base = format!(
-                        "{web_base}/{}/{}/-/blob/{r}/{path}",
-                        self.repo_ref.owner, self.repo_ref.name
+                        "{web_base}/{}/{}/-/blob/{}/{}",
+                        self.repo_ref.owner,
+                        self.repo_ref.name,
+                        encode_file_path(r),
+                        encode_file_path(&path)
                     );
                     match h.startline {
                         Some(line) if line > 0 => format!("{base}#L{line}"),
