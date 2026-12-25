@@ -1229,6 +1229,19 @@ diff --git a/old.txt b/old.txt
     }
 
     #[test]
+    fn git_headers_are_read_in_a_diff_converted_to_crlf() {
+        let diff = "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n\
+                    diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n";
+        let crlf = diff.replace('\n', "\r\n");
+        assert_eq!(
+            parse_unified_diff(&crlf).unwrap(),
+            parse_unified_diff(diff).unwrap()
+        );
+        let binary = "diff --git a/i b/i\r\nindex 1..2 100644\r\nGIT binary patch\r\n";
+        assert!(parse_unified_diff(binary).is_err());
+    }
+
+    #[test]
     fn a_mark_after_a_context_line_changes_nothing() {
         // Written by hand or by a model: the file has a final newline.
         let marked = format!("@@ -1,2 +1,2 @@\n-a\n+x\n b\n{NO_NEWLINE}");

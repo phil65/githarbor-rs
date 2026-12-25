@@ -1429,7 +1429,9 @@ mod tests {
     fn diff_that_git_applies(config: &[&str], files: &[(&str, &str, &str, &str)]) -> String {
         let dir = tempdir().unwrap();
         init_sample_repo(dir.path());
-        for setting in config {
+        // Not the settings of the machine.
+        let defaults = ["core.autocrlf=false", "core.eol=lf"];
+        for setting in defaults.iter().chain(config) {
             let (key, value) = setting.split_once('=').unwrap();
             git(dir.path(), &["config", key, value]);
         }
