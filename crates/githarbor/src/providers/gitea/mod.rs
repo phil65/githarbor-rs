@@ -986,6 +986,9 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn list_commits(&self, opts: &ListCommitsOpts) -> Result<Vec<Commit>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut query = vec![("limit", "50".to_string())];
         if let Some(ref branch) = opts.branch {
             query.push(("sha", branch.clone()));
@@ -993,24 +996,35 @@ impl ForgeRepository for GiteaRepository {
         if let Some(ref path) = opts.path {
             query.push(("path", path.clone()));
         }
+        // Gitea knows these since 1.25, Forgejo does not.
+        if let Some(since) = opts.since {
+            query.push(("since", since.to_rfc3339()));
+        }
+        if let Some(until) = opts.until {
+            query.push(("until", until.to_rfc3339()));
+        }
+        let date = |c: &GtCommit| {
+            c.created
+                .or_else(|| c.commit.author.as_ref().and_then(|a| a.date))
+        };
+        let is_older = |c: &GtCommit| opts.since.is_some_and(|s| date(c).is_some_and(|d| d < s));
         let author_needle = opts.author.as_deref().map(str::to_ascii_lowercase);
-        let raw: Vec<GtCommit> = self
+        let max = opts.limit.unwrap_or(usize::MAX);
+        let (mut raw, _) = self
             .http
-            .paginate_link_filtered(
+            .paginate_link_while(
                 &self.repo_path("/commits"),
                 &query,
-                opts.limit,
+                max,
+                |page: Vec<GtCommit>| page,
+                // The newest come first: behind a page of older ones there is nothing.
+                |page| !page.iter().all(is_older),
                 |raw_c: &GtCommit| {
-                    let c_date = raw_c
-                        .created
-                        .or_else(|| raw_c.commit.author.as_ref().and_then(|a| a.date));
-                    if let Some(since) = opts.since
-                        && c_date.is_some_and(|d| d < since)
-                    {
+                    if is_older(raw_c) {
                         return false;
                     }
                     if let Some(until) = opts.until
-                        && c_date.is_some_and(|d| d > until)
+                        && date(raw_c).is_some_and(|d| d > until)
                     {
                         return false;
                     }
@@ -1043,6 +1057,7 @@ impl ForgeRepository for GiteaRepository {
                 },
             )
             .await?;
+        raw.truncate(max);
         Ok(raw.into_iter().map(GtCommit::into_model).collect())
     }
 

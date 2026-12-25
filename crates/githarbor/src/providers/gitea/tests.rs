@@ -1,5 +1,6 @@
 use super::*;
 use crate::{DiffSide, open_url};
+use chrono::TimeZone;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1739,4 +1740,55 @@ async fn gitea_labels_of_an_issue_are_known_before_it_changes() {
     assert_eq!(writes[1].0, "PUT");
     assert_eq!(writes[1].1, serde_json::json!({ "labels": [7, 1] }));
     assert_eq!(writes[2].1["labels"], serde_json::json!([7]));
+}
+
+/// Also on a server that does not know `since`, whose commits are read until they are too old.
+#[tokio::test]
+async fn gitea_commits_since_a_date_do_not_read_the_whole_history() {
+    let server = MockServer::start().await;
+    let date = |day: u32| Utc.with_ymd_and_hms(2026, 5, day, 0, 0, 0).unwrap();
+    for page in 1..=10u32 {
+        let commits: Vec<_> = (0..2)
+            .map(|n| {
+                serde_json::json!({
+                    "sha": format!("p{page}n{n}"), "commit": { "message": "m" },
+                    "created": date(30 - 2 * page - n)
+                })
+            })
+            .collect();
+        let url = format!("{}/repos/o/r/commits?page={}", server.uri(), page + 1);
+        let mock = Mock::given(method("GET")).and(path("/repos/o/r/commits"));
+        let answer = ResponseTemplate::new(200)
+            .set_body_json(commits)
+            .insert_header("link", format!("<{url}>; rel=\"next\""));
+        let mock = match page {
+            1 => mock.respond_with(answer).with_priority(6),
+            _ => mock
+                .and(query_param("page", page.to_string()))
+                .respond_with(answer),
+        };
+        mock.mount(&server).await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://codeberg.org/o/r", opts).unwrap();
+    let list = async |limit: Option<usize>| -> Vec<String> {
+        let opts = ListCommitsOpts {
+            since: Some(date(25)),
+            until: Some(date(27)),
+            limit,
+            ..Default::default()
+        };
+        let commits = repo.list_commits(&opts).await.unwrap();
+        commits.into_iter().map(|c| c.sha).collect()
+    };
+    assert_eq!(list(None).await, ["p1n1", "p2n0", "p2n1"]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let query: BTreeMap<_, _> = requests[0].url.query_pairs().into_owned().collect();
+    assert_eq!(query["since"], "2026-05-25T00:00:00+00:00");
+    assert_eq!(query["until"], "2026-05-27T00:00:00+00:00");
+    assert_eq!(list(Some(2)).await, ["p1n1", "p2n0"]);
+    assert!(list(Some(0)).await.is_empty());
 }
