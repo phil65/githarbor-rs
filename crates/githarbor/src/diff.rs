@@ -39,6 +39,13 @@ pub struct FilePatch {
     pub hunks: Vec<Hunk>,
 }
 
+/// Which side of a file entry has the mark `\ No newline at end of file`.
+#[derive(Debug, Clone, Copy, Default)]
+struct NoFinalNewline {
+    old: bool,
+    new: bool,
+}
+
 fn unquote_git_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -198,8 +205,14 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize)> {
     Ok((old_start, old_count, new_start, new_count))
 }
 
-fn parse_hunks(lines: &[&str], i: &mut usize) -> Result<Vec<Hunk>> {
+/// `converted`: every line of the diff got a CR, also those of Git.
+fn parse_hunks(
+    lines: &[&str],
+    i: &mut usize,
+    converted: bool,
+) -> Result<(Vec<Hunk>, NoFinalNewline)> {
     let mut hunks = Vec::new();
+    let mut no_newline = NoFinalNewline::default();
     while *i < lines.len() && lines[*i].starts_with("@@ ") {
         let (old_start, old_count, new_start, new_count) = parse_hunk_header(lines[*i])?;
         *i += 1;
@@ -207,9 +220,18 @@ fn parse_hunks(lines: &[&str], i: &mut usize) -> Result<Vec<Hunk>> {
         let mut old_rem = old_count;
         let mut new_rem = new_count;
         while *i < lines.len() {
-            let l = lines[*i];
+            let mut l = lines[*i];
+            if converted {
+                l = l.strip_suffix('\r').unwrap_or(l);
+            }
             if l.starts_with('\\') {
-                // "\ No newline at end of file"
+                // "\ No newline at end of file", about the line before.
+                match hunk_lines.last() {
+                    Some(HunkLine::Remove(_)) => no_newline.old = true,
+                    Some(HunkLine::Add(_)) => no_newline.new = true,
+                    // The same on both sides, so the file stays as it is.
+                    Some(HunkLine::Context(_)) | None => {}
+                }
                 *i += 1;
                 continue;
             }
@@ -232,8 +254,8 @@ fn parse_hunks(lines: &[&str], i: &mut usize) -> Result<Vec<Hunk>> {
                 }
                 hunk_lines.push(HunkLine::Add(rest.to_string()));
                 new_rem = new_rem.saturating_sub(1);
-            } else if l.is_empty() && old_rem > 0 && new_rem > 0 {
-                hunk_lines.push(HunkLine::Context(String::new()));
+            } else if matches!(l, "" | "\r") && old_rem > 0 && new_rem > 0 {
+                hunk_lines.push(HunkLine::Context(l.to_string()));
                 old_rem = old_rem.saturating_sub(1);
                 new_rem = new_rem.saturating_sub(1);
             } else {
@@ -249,10 +271,13 @@ fn parse_hunks(lines: &[&str], i: &mut usize) -> Result<Vec<Hunk>> {
             lines: hunk_lines,
         });
     }
-    Ok(hunks)
+    Ok((hunks, no_newline))
 }
 
-fn parse_unified_headers_and_hunks(lines: &[&str], i: &mut usize) -> Result<FilePatch> {
+fn parse_unified_headers_and_hunks(
+    lines: &[&str],
+    i: &mut usize,
+) -> Result<(FilePatch, NoFinalNewline)> {
     let old_path = strip_diff_prefix(&lines[*i][4..]);
     *i += 1;
     if *i >= lines.len() || !lines[*i].starts_with("+++ ") {
@@ -261,6 +286,8 @@ fn parse_unified_headers_and_hunks(lines: &[&str], i: &mut usize) -> Result<File
         )));
     }
     let new_path = strip_diff_prefix(&lines[*i][4..]);
+    // Git ends its own lines with LF. When this one has a CR, the whole diff was converted.
+    let converted = lines[*i].ends_with('\r');
     *i += 1;
 
     let (kind, path) = if old_path == "/dev/null" {
@@ -273,13 +300,24 @@ fn parse_unified_headers_and_hunks(lines: &[&str], i: &mut usize) -> Result<File
         (FileChangeKind::Modified, new_path)
     };
 
-    let hunks = parse_hunks(lines, i)?;
-    Ok(FilePatch { path, kind, hunks })
+    let (hunks, no_newline) = parse_hunks(lines, i, converted)?;
+    Ok((FilePatch { path, kind, hunks }, no_newline))
 }
 
 /// Parse a unified diff string into per-file patches.
+///
+/// A line keeps the `\r` of a CRLF line ending. The marks for a missing final newline are not in the
+/// result.
 pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
-    let lines: Vec<&str> = diff.lines().collect();
+    Ok(parse_files(diff)?.into_iter().map(|(p, _)| p).collect())
+}
+
+fn parse_files(diff: &str) -> Result<Vec<(FilePatch, NoFinalNewline)>> {
+    let lines: Vec<&str> = diff
+        .strip_suffix('\n')
+        .unwrap_or(diff)
+        .split('\n')
+        .collect();
     let mut patches = Vec::new();
     let mut i = 0;
 
@@ -302,7 +340,7 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
                 && !lines[i].starts_with("diff --git ")
                 && !lines[i].starts_with("--- ")
             {
-                let h = lines[i];
+                let h = lines[i].trim_end();
                 if h.starts_with("new file mode ") {
                     new_file_mode = true;
                 } else if h.starts_with("deleted file mode ") {
@@ -342,30 +380,39 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
             }
 
             if i < lines.len() && lines[i].starts_with("--- ") {
-                let mut patch = parse_unified_headers_and_hunks(&lines, &mut i)?;
+                let (mut patch, no_newline) = parse_unified_headers_and_hunks(&lines, &mut i)?;
                 if let (Some(old_path), Some(new_path)) = (rename_from, rename_to) {
                     patch.kind = FileChangeKind::Renamed { old_path };
                     patch.path = new_path;
                 }
-                patches.push(patch);
+                patches.push((patch, no_newline));
             } else if let (Some(old_path), Some(new_path)) = (rename_from, rename_to) {
-                patches.push(FilePatch {
-                    path: new_path,
-                    kind: FileChangeKind::Renamed { old_path },
-                    hunks: Vec::new(),
-                });
+                patches.push((
+                    FilePatch {
+                        path: new_path,
+                        kind: FileChangeKind::Renamed { old_path },
+                        hunks: Vec::new(),
+                    },
+                    NoFinalNewline::default(),
+                ));
             } else if new_file_mode {
-                patches.push(FilePatch {
-                    path: git_new,
-                    kind: FileChangeKind::Added,
-                    hunks: Vec::new(),
-                });
+                patches.push((
+                    FilePatch {
+                        path: git_new,
+                        kind: FileChangeKind::Added,
+                        hunks: Vec::new(),
+                    },
+                    NoFinalNewline::default(),
+                ));
             } else if deleted_file_mode {
-                patches.push(FilePatch {
-                    path: git_old,
-                    kind: FileChangeKind::Deleted,
-                    hunks: Vec::new(),
-                });
+                patches.push((
+                    FilePatch {
+                        path: git_old,
+                        kind: FileChangeKind::Deleted,
+                        hunks: Vec::new(),
+                    },
+                    NoFinalNewline::default(),
+                ));
             } else if mode_change {
                 return Err(Error::Diff(format!(
                     "file mode change is not supported: '{git_new}'"
@@ -374,7 +421,7 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
             continue;
         }
 
-        if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        if line.starts_with("Binary files ") || line.trim_end() == "GIT binary patch" {
             return Err(Error::Diff(format!(
                 "binary file change is not supported: {line}"
             )));
@@ -394,22 +441,46 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
     Ok(patches)
 }
 
+/// Line of a file or a diff without its line ending.
+fn without_cr(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// A line of the new text, up to its LF.
+enum NewLine<'a> {
+    /// Line of the original text with this index.
+    Kept(usize),
+    /// Added before the line of the original text with this index.
+    Added(&'a str, usize),
+}
+
 /// Apply parsed hunks to the original text of a file, returning the updated text.
+///
+/// Line endings are those of the diff. Where its lines match the original ones only without the
+/// `\r`, added lines get the ending of the line next to them. A final newline stays as it is, as
+/// the hunks do not say whether it changes.
 pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
-    let orig_lines: Vec<String> = if original.is_empty() {
+    apply(original, hunks, None)
+}
+
+/// [`apply_hunks`] with what the diff says about the final newline.
+fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Result<String> {
+    let orig_lines: Vec<&str> = if original.is_empty() {
         Vec::new()
     } else {
-        original.lines().map(ToString::to_string).collect()
-    };
-    let eol = if original.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+        original
+            .strip_suffix('\n')
+            .unwrap_or(original)
+            .split('\n')
+            .collect()
     };
     let had_trailing_newline = original.ends_with('\n');
+    let has_ending = |idx: usize| idx + usize::from(!had_trailing_newline) < orig_lines.len();
 
-    let mut out: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut out: Vec<NewLine> = Vec::with_capacity(orig_lines.len());
     let mut orig_idx: usize = 0; // 0-based index into orig_lines
+    // Whether there were lines to compare, and all had the same ending in the diff.
+    let (mut compared, mut same_endings) = (false, true);
 
     for hunk in hunks {
         // In unified diff format, when `old_count == 0` (zero-context insertion), `old_start`
@@ -430,7 +501,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
             )));
         }
 
-        out.extend_from_slice(&orig_lines[orig_idx..target_idx]);
+        out.extend((orig_idx..target_idx).map(NewLine::Kept));
         orig_idx = target_idx;
 
         for hl in &hunk.lines {
@@ -441,7 +512,7 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
                             "unexpected EOF while matching context line '{expected}'"
                         ))
                     })?;
-                    if actual != expected {
+                    if without_cr(actual) != without_cr(expected) {
                         return Err(Error::Diff(format!(
                             "context mismatch at line {}: expected '{}', found '{}'",
                             orig_idx + 1,
@@ -449,14 +520,17 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
                             actual
                         )));
                     }
-                    out.push(actual.clone());
+                    if has_ending(orig_idx) {
+                        (compared, same_endings) = (true, same_endings && actual == expected);
+                    }
+                    out.push(NewLine::Kept(orig_idx));
                     orig_idx += 1;
                 }
                 HunkLine::Remove(expected) => {
                     let actual = orig_lines.get(orig_idx).ok_or_else(|| {
                         Error::Diff(format!("unexpected EOF while removing line '{expected}'"))
                     })?;
-                    if actual != expected {
+                    if without_cr(actual) != without_cr(expected) {
                         return Err(Error::Diff(format!(
                             "deletion mismatch at line {}: expected '{}', found '{}'",
                             orig_idx + 1,
@@ -464,22 +538,68 @@ pub fn apply_hunks(original: &str, hunks: &[Hunk]) -> Result<String> {
                             actual
                         )));
                     }
+                    if has_ending(orig_idx) {
+                        (compared, same_endings) = (true, same_endings && actual == expected);
+                    }
                     orig_idx += 1;
                 }
                 HunkLine::Add(added) => {
-                    out.push(added.clone());
+                    out.push(NewLine::Added(added, orig_idx));
                 }
             }
         }
     }
 
-    if orig_idx < orig_lines.len() {
-        out.extend_from_slice(&orig_lines[orig_idx..]);
-    }
+    let rest_is_kept = orig_idx < orig_lines.len();
+    out.extend((orig_idx..orig_lines.len()).map(NewLine::Kept));
 
-    let mut result = out.join(eol);
-    if (had_trailing_newline || original.is_empty()) && !out.is_empty() {
-        result.push_str(eol);
+    let trailing_newline = match marks {
+        // A diff that does not mark the old side says nothing about the new one either.
+        Some(marks)
+            if !rest_is_kept && (had_trailing_newline || original.is_empty() || marks.old) =>
+        {
+            !marks.new
+        }
+        _ => had_trailing_newline || original.is_empty(),
+    };
+    let exact = if compared {
+        same_endings
+    } else {
+        original.is_empty()
+            || out
+                .iter()
+                .any(|line| matches!(line, NewLine::Added(added, _) if added.ends_with('\r')))
+    };
+    // `\r` or nothing: the ending of the line before the one with this index, or of the next one.
+    let ending_near = |idx: usize| {
+        let near = [idx.checked_sub(1), idx.checked_sub(2), Some(idx)];
+        let line = near.into_iter().flatten().find(|i| has_ending(*i));
+        match line {
+            Some(i) if orig_lines[i].ends_with('\r') => "\r",
+            _ => "",
+        }
+    };
+
+    let mut result = String::with_capacity(original.len());
+    let last = out.len().saturating_sub(1);
+    for (i, line) in out.iter().enumerate() {
+        let ends = i < last || trailing_newline;
+        let (text, near) = match *line {
+            NewLine::Kept(idx) => (orig_lines[idx], idx),
+            NewLine::Added(added, idx) if exact => (added, idx),
+            NewLine::Added(added, idx) => (without_cr(added), idx),
+        };
+        result.push_str(text);
+        let without_ending = match *line {
+            NewLine::Kept(idx) => idx + 1 == orig_lines.len() && !had_trailing_newline,
+            NewLine::Added(..) => true,
+        };
+        if ends && !exact && without_ending {
+            result.push_str(ending_near(near));
+        }
+        if ends {
+            result.push('\n');
+        }
     }
     Ok(result)
 }
@@ -506,7 +626,7 @@ pub(crate) async fn create_pr_from_diff(
     repo: &dyn ForgeRepository,
     req: &CreatePullRequestFromDiff,
 ) -> Result<PullRequest> {
-    let patches = parse_unified_diff(&req.diff)?;
+    let patches = parse_files(&req.diff)?;
     let base = repo.get_branch(&req.base_branch).await?;
     let head_branch = req
         .head_branch
@@ -515,10 +635,10 @@ pub(crate) async fn create_pr_from_diff(
 
     // Phase 1: Validate and compute all file mutations in memory against base SHA.
     let mut planned = Vec::with_capacity(patches.len());
-    for patch in &patches {
+    for (patch, no_newline) in &patches {
         match patch.kind {
             FileChangeKind::Added => {
-                let content = apply_hunks("", &patch.hunks)?;
+                let content = apply("", &patch.hunks, Some(*no_newline))?;
                 planned.push(PlannedChange::Upsert {
                     path: patch.path.clone(),
                     content: content.into_bytes(),
@@ -539,7 +659,7 @@ pub(crate) async fn create_pr_from_diff(
                 let orig_text = existing.text().map_err(|e| {
                     Error::Diff(format!("file '{}' is not valid UTF-8: {e}", patch.path))
                 })?;
-                let updated = apply_hunks(orig_text, &patch.hunks)?;
+                let updated = apply(orig_text, &patch.hunks, Some(*no_newline))?;
                 planned.push(PlannedChange::Upsert {
                     path: patch.path.clone(),
                     content: updated.into_bytes(),
@@ -555,7 +675,7 @@ pub(crate) async fn create_pr_from_diff(
                     let orig_text = existing.text().map_err(|e| {
                         Error::Diff(format!("file '{old_path}' is not valid UTF-8: {e}"))
                     })?;
-                    apply_hunks(orig_text, &patch.hunks)?.into_bytes()
+                    apply(orig_text, &patch.hunks, Some(*no_newline))?.into_bytes()
                 };
                 planned.push(PlannedChange::Upsert {
                     path: patch.path.clone(),
@@ -1080,5 +1200,95 @@ diff --git a/old.txt b/old.txt
             .await
             .unwrap();
         assert_eq!(pr.number, 99);
+    }
+
+    /// The text that a diff of one file with these hunks makes of `original`.
+    fn applied(original: &str, hunks: &str) -> String {
+        let diff = format!("--- a/f\n+++ b/f\n{hunks}");
+        let (patch, marks) = parse_files(&diff).unwrap().remove(0);
+        apply(original, &patch.hunks, Some(marks)).unwrap()
+    }
+
+    const NO_NEWLINE: &str = "\\ No newline at end of file\n";
+
+    #[test]
+    fn a_final_newline_is_added_and_removed() {
+        let added = format!("@@ -1,2 +1,2 @@\n a\n-b\n{NO_NEWLINE}+b\n");
+        assert_eq!(applied("a\nb", &added), "a\nb\n");
+        let removed = format!("@@ -1,2 +1,2 @@\n a\n-b\n+b\n{NO_NEWLINE}");
+        assert_eq!(applied("a\nb\n", &removed), "a\nb");
+        let appended = format!("@@ -1 +1,2 @@\n-a\n{NO_NEWLINE}+a\n+b\n{NO_NEWLINE}");
+        assert_eq!(applied("a", &appended), "a\nb");
+        let context = format!("@@ -1,2 +1,2 @@\n-a\n+x\n b\n{NO_NEWLINE}");
+        assert_eq!(applied("a\nb", &context), "x\nb");
+        let cut = format!("@@ -1,2 +1 @@\n-a\n-b\n+a\n{NO_NEWLINE}");
+        assert_eq!(applied("a\nb\n", &cut), "a");
+        let new_file = format!("@@ -0,0 +1,2 @@\n+a\n+b\n{NO_NEWLINE}");
+        assert_eq!(applied("", &new_file), "a\nb");
+        assert_eq!(applied("", "@@ -0,0 +1 @@\n+a\n"), "a\n");
+        // The end of the file is not in the hunks, or there is no mark for how it was.
+        assert_eq!(applied("a\nb\nc", "@@ -1 +1 @@\n-a\n+x\n"), "x\nb\nc");
+        assert_eq!(applied("a\nb", "@@ -1,2 +1,2 @@\n a\n-b\n+c\n"), "a\nc");
+    }
+
+    #[test]
+    fn git_headers_are_read_in_a_diff_converted_to_crlf() {
+        let diff = "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n\
+                    diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n";
+        let crlf = diff.replace('\n', "\r\n");
+        assert_eq!(
+            parse_unified_diff(&crlf).unwrap(),
+            parse_unified_diff(diff).unwrap()
+        );
+        let binary = "diff --git a/i b/i\r\nindex 1..2 100644\r\nGIT binary patch\r\n";
+        assert!(parse_unified_diff(binary).is_err());
+    }
+
+    #[test]
+    fn a_mark_after_a_context_line_changes_nothing() {
+        // Written by hand or by a model: the file has a final newline.
+        let marked = format!("@@ -1,2 +1,2 @@\n-a\n+x\n b\n{NO_NEWLINE}");
+        assert_eq!(applied("a\nb\n", &marked), "x\nb\n");
+        assert_eq!(applied("a\r\nb\r\n", &marked), "x\r\nb\r\n");
+    }
+
+    #[test]
+    fn a_last_line_without_an_ending_says_nothing_about_endings() {
+        assert_eq!(applied("a\r\nb", "@@ -2 +2,2 @@\n b\n+c\n"), "a\r\nb\r\nc");
+        let marked = format!("@@ -2 +2,2 @@\n-b\n{NO_NEWLINE}+b\n+c\n");
+        assert_eq!(applied("a\r\nb", &marked), "a\r\nb\r\nc\r\n");
+        assert_eq!(applied("a\nb", &marked), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn line_endings_are_those_of_the_diff() {
+        assert_eq!(applied("", "@@ -0,0 +1,2 @@\n+a\r\n+b\r\n"), "a\r\nb\r\n");
+        // Files with both, and changes of nothing else.
+        let mixed = "@@ -1,3 +1,4 @@\n a\r\n-b\n+x\r\n+y\n c\r\n";
+        assert_eq!(applied("a\r\nb\nc\r\nd\n", mixed), "a\r\nx\r\ny\nc\r\nd\n");
+        let to_lf = "@@ -1,2 +1,2 @@\n-a\r\n-b\r\n+a\n+b\n";
+        assert_eq!(applied("a\r\nb\r\n", to_lf), "a\nb\n");
+        let to_crlf = "@@ -1,2 +1,2 @@\n-a\n-b\n+a\r\n+b\r\n";
+        assert_eq!(applied("a\nb\n", to_crlf), "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn a_diff_with_other_line_endings_does_not_change_those_of_the_file() {
+        // The CR got lost on the way, as in text that was pasted.
+        let lf = "@@ -1,2 +1,3 @@\n a\n-b\n+x\n+y\n";
+        assert_eq!(applied("a\r\nb\r\n", lf), "a\r\nx\r\ny\r\n");
+        assert_eq!(applied("a\r\nb", lf), "a\r\nx\r\ny");
+        assert_eq!(applied("a\nb\r\nc\n", lf), "a\nx\r\ny\r\nc\n");
+        // The whole diff was converted to CRLF.
+        let crlf = format!("--- a/f\n+++ b/f\n{lf}").replace('\n', "\r\n");
+        for (original, expected) in [("a\nb\n", "a\nx\ny\n"), ("a\r\nb\r\n", "a\r\nx\r\ny\r\n")] {
+            let (patch, marks) = parse_files(&crlf).unwrap().remove(0);
+            assert_eq!(patch.path, "f");
+            assert_eq!(
+                apply(original, &patch.hunks, Some(marks)).unwrap(),
+                expected
+            );
+            assert_eq!(apply_hunks(original, &patch.hunks).unwrap(), expected);
+        }
     }
 }
