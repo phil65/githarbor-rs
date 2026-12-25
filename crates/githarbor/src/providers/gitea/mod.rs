@@ -2258,7 +2258,10 @@ impl ForgeRepository for GiteaRepository {
             .http
             .paginate_link(&reviews_path, &[("limit", "50".to_string())], None)
             .await?;
-        let mut grouped: BTreeMap<(Option<String>, Option<u64>), ReviewThread> = BTreeMap::new();
+        // As the forge groups them: answers belong to the review of what they answer. Its next review
+        // of the same line starts another thread.
+        let mut grouped: BTreeMap<(Option<String>, Option<DiffLine>, u64), ReviewThread> =
+            BTreeMap::new();
         for rev in reviews {
             let comments_path =
                 self.repo_path(&format!("/pulls/{number}/reviews/{}/comments", rev.id));
@@ -2268,13 +2271,8 @@ impl ForgeRepository for GiteaRepository {
                 Err(e) => return Err(e),
             };
             for item in items {
-                // Gitea serializes `position: 0` for comments on deleted/old lines; ignore 0 so we
-                // fall back to `original_position`.
-                let line = item
-                    .position
-                    .filter(|&n| n > 0)
-                    .or_else(|| item.original_position.filter(|&n| n > 0));
-                let key = (item.path.clone(), line);
+                let line = item.line();
+                let key = (item.path.clone(), line, rev.id);
                 let is_resolved = item.resolver.is_some();
                 let id = item.id.to_string();
                 let path = item.path.clone();
@@ -2282,13 +2280,14 @@ impl ForgeRepository for GiteaRepository {
                 grouped
                     .entry(key)
                     .and_modify(|t| {
+                        // Only the comment that was resolved says so, not its answers.
                         t.is_resolved = t.is_resolved || is_resolved;
                         t.comments.push(comment.clone());
                     })
                     .or_insert_with(|| ReviewThread {
                         id,
                         path,
-                        line,
+                        line: line.map(|(number, _)| number),
                         is_resolved,
                         is_outdated: false,
                         comments: vec![comment],

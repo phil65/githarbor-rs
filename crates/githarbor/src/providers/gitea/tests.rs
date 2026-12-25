@@ -1126,3 +1126,60 @@ async fn gitea_summaries_say_what_could_not_be_read() {
         "{warnings:?}"
     );
 }
+
+#[tokio::test]
+async fn a_resolved_thread_does_not_hide_another_one_with_its_line_number() {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
+    // The answer carries the id of the review that it answers, and no resolver.
+    let entry = |id: u64, new: u64, old: u64, resolved: bool| {
+        serde_json::json!({
+            "id": id, "path": "a.rs", "body": "x", "position": new, "original_position": old,
+            "resolver": resolved.then(|| serde_json::json!({ "login": "me" })),
+            "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let listed = [
+        (
+            10,
+            serde_json::json!([
+                entry(100, 5, 0, true),
+                entry(101, 5, 0, false),
+                entry(102, 0, 5, false),
+            ]),
+        ),
+        (11, serde_json::json!([entry(110, 5, 0, false)])),
+    ];
+    Mock::given(method("GET"))
+        .and(path(reviews))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{ "id": 10 }, { "id": 11 }])),
+        )
+        .mount(&server)
+        .await;
+    for (review, comments) in listed {
+        Mock::given(method("GET"))
+            .and(path(format!("{reviews}/{review}/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+            .mount(&server)
+            .await;
+    }
+    let threads = thread_repo(&server)
+        .list_pr_review_threads(2)
+        .await
+        .unwrap();
+    let mut found: Vec<(&str, Option<u64>, usize, bool)> = threads
+        .iter()
+        .map(|t| (t.id.as_str(), t.line, t.comments.len(), t.is_resolved))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("100", Some(5), 2, true),
+            ("102", Some(5), 1, false),
+            ("110", Some(5), 1, false),
+        ]
+    );
+}
