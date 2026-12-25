@@ -261,7 +261,9 @@ impl GitHubRepository {
             Ok(found) if found.pull_request_url.ends_with(&format!("/{number}")) => {
                 send(path).await
             }
-            _ => sent,
+            Ok(_) | Err(Error::NotFound(_)) => sent,
+            // Not known whether there is such a comment.
+            Err(e) => Err(e),
         }
     }
 

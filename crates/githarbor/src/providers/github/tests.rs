@@ -1742,6 +1742,15 @@ async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
     for result in refused {
         assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
     }
+
+    // Nor "not found" when that is not known.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/pulls/comments/900"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let unknown = repo.delete_pr_comment(7, "900").await;
+    assert!(matches!(unknown, Err(Error::Auth(_))), "{unknown:?}");
 }
 
 #[tokio::test]
