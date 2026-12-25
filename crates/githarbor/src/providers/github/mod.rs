@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -7,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
+use crate::commit_search;
 use crate::concurrent::map_concurrent;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, last_change};
@@ -269,6 +271,41 @@ impl GitHubRepository {
             encode_segment(&self.repo_ref.owner),
             encode_segment(&self.repo_ref.name)
         )
+    }
+
+    /// GitHub's search has no filter for paths and covers the default branch only.
+    async fn search_listed_commits(
+        &self,
+        query: &str,
+        branch: Option<String>,
+        path: Option<String>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Commit>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut params = vec![("per_page", "100".to_string())];
+        params.extend(branch.map(|branch| ("sha", branch)));
+        params.extend(path.map(|path| ("path", path)));
+        let matching = AtomicUsize::new(0);
+        let (read, beyond) = self
+            .http
+            .paginate_link_while(
+                &self.repo_path("/commits"),
+                &params,
+                commit_search::MAX_COMMITS,
+                |page: Vec<GhCommit>| page,
+                |page| {
+                    let matches = |c: &&GhCommit| commit_search::matches(&c.commit.message, query);
+                    let new = page.iter().filter(matches).count();
+                    let all = matching.fetch_add(new, Ordering::Relaxed) + new;
+                    limit.is_none_or(|limit| all < limit)
+                },
+                |_| true,
+            )
+            .await?;
+        let read = read.into_iter().map(GhCommit::into_model).collect();
+        commit_search::found(read, query, limit, beyond)
     }
 
     /// The full SHA of a commit that may be given as the name of a branch or tag, or shortened.
@@ -676,6 +713,21 @@ impl ForgeRepository for GitHubRepository {
         query_str: &str,
         opts: &SearchCommitsOpts,
     ) -> Result<Vec<Commit>> {
+        let given = |filter: &Option<String>| filter.clone().filter(|f| !f.is_empty());
+        let (branch, path) = (given(&opts.branch), given(&opts.path));
+        let by_forge = match (&branch, &path) {
+            (None, None) => true,
+            (Some(branch), None) => self
+                .resolve_default_branch()
+                .await
+                .is_ok_and(|default| default == *branch),
+            _ => false,
+        };
+        if !by_forge {
+            return self
+                .search_listed_commits(query_str, branch, path, opts.limit)
+                .await;
+        }
         let q = format!(
             "{query_str} repo:{}/{}",
             self.repo_ref.owner, self.repo_ref.name

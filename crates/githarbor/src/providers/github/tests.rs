@@ -1813,3 +1813,80 @@ async fn get_branch_tells_the_default_branch() {
     let missing = repo.get_branch("nope").await;
     assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
 }
+
+#[tokio::test]
+async fn commit_search_respects_branch_and_path() {
+    let server = MockServer::start().await;
+    let listed = |messages: &[&str]| {
+        let commits: Vec<_> = messages
+            .iter()
+            .map(|m| serde_json::json!({ "sha": m, "commit": { "message": m } }))
+            .collect();
+        ResponseTemplate::new(200).set_body_json(commits)
+    };
+    let info = serde_json::json!({
+        "id": 1, "name": "r", "full_name": "o/r", "owner": { "login": "o" },
+        "default_branch": "main", "html_url": "x"
+    });
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(info))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/search/commits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1,
+            "items": [{ "sha": "s", "commit": { "message": "from the search" } }]
+        })))
+        .mount(&server)
+        .await;
+    let commits = "/repos/o/r/commits";
+    let next = format!("<{}{commits}?page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("page", "2"))
+        .respond_with(listed(&["fix 3", "docs"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("sha", "release/1.x"))
+        .and(query_param("path", "src"))
+        .respond_with(
+            listed(&["Fix 1", "docs", "other: fix 2"]).insert_header("link", next.as_str()),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(commits))
+        .and(query_param("path", "docs"))
+        .respond_with(listed(&["fix docs"]))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for (branch, path, limit, expected) in [
+        (None, None, None, vec!["from the search"]),
+        (Some("main"), None, None, vec!["from the search"]),
+        (
+            Some("release/1.x"),
+            Some("src"),
+            None,
+            vec!["Fix 1", "other: fix 2", "fix 3"],
+        ),
+        (Some("release/1.x"), Some("src"), Some(1), vec!["Fix 1"]),
+        (None, Some("docs"), Some(5), vec!["fix docs"]),
+    ] {
+        let opts = SearchCommitsOpts {
+            branch: branch.map(String::from),
+            path: path.map(String::from),
+            limit,
+        };
+        let found = repo.search_commits("fix", &opts).await.unwrap();
+        let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, expected, "{opts:?}");
+    }
+}
