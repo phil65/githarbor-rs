@@ -57,6 +57,7 @@ pub(super) struct GtRepo {
     pub(super) stars_count: Option<u64>,
     pub(super) forks_count: Option<u64>,
     pub(super) open_issues_count: Option<u64>,
+    pub(super) open_pr_counter: Option<u64>,
     pub(super) language: Option<String>,
     pub(super) html_url: String,
     pub(super) clone_url: Option<String>,

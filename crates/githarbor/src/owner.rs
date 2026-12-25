@@ -143,22 +143,48 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
     owner: &O,
     opts: &ListRepoSummariesOpts,
 ) -> Result<Vec<RepoSummary>> {
-    let forge = owner.forge();
-    let repos = owner
-        .list_repositories(&ListOwnerReposOpts { limit: opts.limit })
-        .await?;
+    list_repository_summaries_of(owner, opts, |limit| async move {
+        let repos = owner
+            .list_repositories(&ListOwnerReposOpts { limit })
+            .await?;
+        Ok(repos.into_iter().map(|info| (info, None)).collect())
+    })
+    .await
+}
 
-    let filtered: Vec<RepoInfo> = repos
-        .into_iter()
-        .filter(|r| (!opts.exclude_forks || !r.fork) && (opts.include_archived || !r.archived))
-        .collect();
+/// The same for a `list` that tells, where the forge does, how many pull requests are open.
+pub(crate) async fn list_repository_summaries_of<O, F>(
+    owner: &O,
+    opts: &ListRepoSummariesOpts,
+    list: impl Fn(Option<usize>) -> F,
+) -> Result<Vec<RepoSummary>>
+where
+    O: ForgeOwner + ?Sized,
+    F: Future<Output = Result<Vec<(RepoInfo, Option<u64>)>>>,
+{
+    let forge = owner.forge();
+    // Forks and archived repositories do not count for the limit, so more may have to be read.
+    let mut read = opts.limit;
+    let filtered = loop {
+        let mut repos = list(read).await?;
+        let complete = read.is_none_or(|read| repos.len() < read);
+        repos.retain(|(r, _)| {
+            (!opts.exclude_forks || !r.fork) && (opts.include_archived || !r.archived)
+        });
+        let wanted = opts.limit.unwrap_or(usize::MAX);
+        if complete || repos.len() >= wanted {
+            repos.truncate(wanted);
+            break repos;
+        }
+        read = read.map(|read| read.saturating_mul(4).max(100));
+    };
 
     let concurrency = opts.concurrency.max(1);
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut join_set: JoinSet<(usize, RepoSummary)> = JoinSet::new();
     let mut results: Vec<Option<RepoSummary>> = vec![None; filtered.len()];
 
-    for (idx, info) in filtered.into_iter().enumerate() {
+    for (idx, (info, open_prs)) in filtered.into_iter().enumerate() {
         let activity_ts = info.pushed_at.or(info.updated_at);
         let key_lower = info.full_name.to_ascii_lowercase();
         let is_unchanged = match (opts.known_updated_at.get(&key_lower), activity_ts) {
@@ -203,7 +229,7 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
                     latest_release: None,
                     unreleased_commits: None,
                     unreleased_capped: false,
-                    open_pr_count: 0,
+                    open_pr_count: open_prs.unwrap_or(0),
                     open_prs: Vec::new(),
                     open_issue_count,
                     open_issues: Vec::new(),
@@ -222,7 +248,8 @@ pub(crate) async fn default_list_repository_summaries<O: ForgeOwner + ?Sized>(
         join_set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
             let summary =
-                enrich_repo_summary(forge, info, repo_handle, max_prs, max_issues, max_wfs).await;
+                enrich_repo_summary(info, open_prs, repo_handle, max_prs, max_issues, max_wfs)
+                    .await;
             (idx, summary)
         });
     }
@@ -260,8 +287,8 @@ fn or_warn<T: Default>(warnings: &mut Vec<String>, what: &str, result: Result<T>
 }
 
 async fn enrich_repo_summary(
-    forge: ForgeKind,
     info: RepoInfo,
+    open_pr_count: Option<u64>,
     repo: Repository,
     max_prs: usize,
     max_issues: usize,
@@ -443,12 +470,18 @@ async fn enrich_repo_summary(
         })
         .collect();
 
-    let open_pr_count = open_prs.len() as u64;
+    let listed = open_prs.len() as u64;
+    if open_pr_count.is_none() && max_prs > 0 && open_prs.len() >= max_prs {
+        warnings.push(format!(
+            "open_pr_count is a lower bound: only the first {max_prs} pull requests were read"
+        ));
+    }
+    let open_pr_count = open_pr_count.unwrap_or(0).max(listed);
     let open_issue_count = info.open_issues_count.max(open_issues.len() as u64);
     let languages = info.language.iter().cloned().collect();
 
     RepoSummary {
-        forge,
+        forge: repo.forge(),
         info,
         languages,
         head_commit,

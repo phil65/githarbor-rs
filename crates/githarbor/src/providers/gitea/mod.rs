@@ -2479,6 +2479,18 @@ impl GiteaOwner {
         )?;
         Ok(Self { http, owner_ref })
     }
+
+    async fn repositories(&self, limit: Option<usize>) -> Result<Vec<GtRepo>> {
+        let user_path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
+        let query = vec![("limit", "50".to_string())];
+        match self.http.paginate_link(&user_path, &query, limit).await {
+            Err(Error::NotFound(_)) => {
+                let org_path = format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name));
+                self.http.paginate_link(&org_path, &query, limit).await
+            }
+            listed => listed,
+        }
+    }
 }
 
 #[async_trait]
@@ -2513,24 +2525,23 @@ impl ForgeOwner for GiteaOwner {
     }
 
     async fn list_repositories(&self, opts: &ListOwnerReposOpts) -> Result<Vec<RepoInfo>> {
-        let user_path = format!("/users/{}/repos", encode_segment(&self.owner_ref.name));
-        let query = vec![("limit", "50".to_string())];
-        match self
-            .http
-            .paginate_link::<GtRepo>(&user_path, &query, opts.limit)
-            .await
-        {
-            Ok(repos) => Ok(repos.into_iter().map(GtRepo::into_model).collect()),
-            Err(Error::NotFound(_)) => {
-                let org_path = format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name));
-                let repos: Vec<GtRepo> = self
-                    .http
-                    .paginate_link(&org_path, &query, opts.limit)
-                    .await?;
-                Ok(repos.into_iter().map(GtRepo::into_model).collect())
-            }
-            Err(e) => Err(e),
-        }
+        let repos = self.repositories(opts.limit).await?;
+        Ok(repos.into_iter().map(GtRepo::into_model).collect())
+    }
+
+    async fn list_repository_summaries(
+        &self,
+        opts: &crate::model::ListRepoSummariesOpts,
+    ) -> Result<Vec<crate::model::RepoSummary>> {
+        crate::owner::list_repository_summaries_of(self, opts, |limit| async move {
+            let repos = self.repositories(limit).await?;
+            let with_count = |repo: GtRepo| {
+                let open_prs = repo.open_pr_counter;
+                (repo.into_model(), open_prs)
+            };
+            Ok(repos.into_iter().map(with_count).collect())
+        })
+        .await
     }
 
     async fn create_repository(&self, req: &CreateRepoRequest) -> Result<RepoInfo> {

@@ -1492,13 +1492,15 @@ pub struct RepoSummary {
     pub unreleased_commits: Option<u64>,
     /// `true` when `unreleased_commits` is a lower bound (e.g. exceeded a GraphQL history window).
     pub unreleased_capped: bool,
+    /// GitHub, GitLab (GraphQL) and Gitea report the total. Elsewhere this is the length of `open_prs`,
+    /// with a warning when that reached `max_prs_per_repo`.
     pub open_pr_count: u64,
     pub open_prs: Vec<PullRequestBrief>,
     pub open_issue_count: u64,
     pub open_issues: Vec<IssueBrief>,
     /// `true` when a REST-only forge skipped per-repo enrichment because `known_updated_at` matched.
     pub unchanged: bool,
-    /// What could not be read. The matching fields are then empty because of the error, not
-    /// because the repository has none.
+    /// What could not be read, or only in part. The matching fields are then empty because of the
+    /// error, not because the repository has none.
     pub warnings: Vec<String>,
 }

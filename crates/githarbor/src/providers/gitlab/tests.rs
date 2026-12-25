@@ -1238,6 +1238,63 @@ async fn gitlab_owner_list_repository_summaries_graphql() {
 }
 
 #[tokio::test]
+async fn gitlab_summaries_know_forks() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    let project = |name: &str, fork: bool| {
+        serde_json::json!({
+            "fullPath": format!("grp/{name}"), "visibility": "public", "archived": false,
+            "webUrl": "x", "isForked": fork
+        })
+    };
+    let page = |nodes: [serde_json::Value; 2], next: Option<&str>| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": { "group": {
+            "projects": {
+                "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next },
+                "nodes": nodes
+            }
+        } } }))
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("isForked"))
+        .and(body_string_contains(r#""after":"c1""#))
+        .respond_with(page([project("lib", false), project("tool", false)], None))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/graphql"))
+        .and(body_string_contains("isForked"))
+        .respond_with(page(
+            [project("fork", true), project("app", false)],
+            Some("c1"),
+        ))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(format!("{}/api/v4", server.uri()))
+        .with_token("t");
+    let owner = crate::open_owner("https://gitlab.com/grp", opts).unwrap();
+    for (exclude_forks, limit, expected) in [
+        (true, None, vec!["app", "lib", "tool"]),
+        (true, Some(2), vec!["app", "lib"]),
+        (false, Some(2), vec!["fork", "app"]),
+    ] {
+        let opts = crate::ListRepoSummariesOpts {
+            exclude_forks,
+            limit,
+            ..Default::default()
+        };
+        let found = owner.list_repository_summaries(&opts).await.unwrap();
+        let names: Vec<&str> = found.iter().map(|s| s.info.name.as_str()).collect();
+        assert_eq!(names, expected);
+        assert!(found.iter().all(|s| s.info.fork == (s.info.name == "fork")));
+    }
+}
+
+#[tokio::test]
 async fn gitlab_listed_projects_are_opened_and_deleted_by_name() {
     let server = MockServer::start().await;
     let project = |name: &str, slug: &str| {
