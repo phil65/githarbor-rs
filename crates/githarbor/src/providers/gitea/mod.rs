@@ -430,7 +430,25 @@ struct GtReviewComment {
     resolver: Option<serde_json::Value>,
 }
 
+/// Side of a diff.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Old,
+    New,
+}
+
+/// Number of a line, and the file it counts in.
+type DiffLine = (u64, Side);
+
 impl GtReviewComment {
+    /// Of the two fields, the one for the other side is 0.
+    fn line(&self) -> Option<DiffLine> {
+        let given = |line: Option<u64>| line.filter(|&n| n > 0);
+        given(self.position)
+            .map(|line| (line, Side::New))
+            .or_else(|| given(self.original_position).map(|line| (line, Side::Old)))
+    }
+
     fn into_model(self, reply_to: Option<String>) -> Comment {
         Comment {
             id: self.id.to_string(),
@@ -465,6 +483,43 @@ impl GiteaRepository {
         }
         let server: Version = self.http.get_json("/version", &[]).await?;
         Ok(server.version)
+    }
+
+    /// The line comment that was just posted as the `review` at this path. The answer to the POST is
+    /// the review, which has another id than the comment.
+    async fn posted_line_comment(
+        &self,
+        review: &str,
+        comment: &ReviewLineComment,
+    ) -> Result<Comment> {
+        let listed: Result<Vec<GtReviewComment>> =
+            self.http.get_json(&format!("{review}/comments"), &[]).await;
+        let first = comment.range_start().unwrap_or(comment.line);
+        let line = if comment.is_old_side() {
+            (first, Side::Old)
+        } else {
+            (first, Side::New)
+        };
+        let found = listed.map(|listed| {
+            // Pending comments of the same author are published with it, and this one is the newest.
+            let same = |c: &GtReviewComment| {
+                c.path.as_deref() == Some(comment.path.as_str())
+                    && c.line() == Some(line)
+                    && c.body.trim() == comment.body.trim()
+            };
+            listed.into_iter().filter(same).max_by_key(|c| c.id)
+        });
+        let problem = match found {
+            Ok(Some(posted)) => return Ok(posted.into_model(None)),
+            Ok(None) => "the review does not list it".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let mut written = Written::of(std::slice::from_ref(comment));
+        written.unknown = 1;
+        Err(written.fail(Error::Decode {
+            context: "the id of the line comment, which was posted".into(),
+            message: problem,
+        }))
     }
 
     /// An older server answers 404 for a route it does not have, as for an unknown comment.
@@ -1402,10 +1457,6 @@ impl ForgeRepository for GiteaRepository {
         #[derive(Deserialize)]
         struct ReviewResp {
             id: u64,
-            body: Option<String>,
-            user: Option<GtUser>,
-            submitted_at: Option<DateTime<Utc>>,
-            html_url: Option<String>,
         }
         let comment = req.line_comment();
         self.check_ranges(std::slice::from_ref(&comment)).await?;
@@ -1415,19 +1466,9 @@ impl ForgeRepository for GiteaRepository {
             event: "COMMENT",
             comments: [line_comment(&comment)],
         };
-        let resp: ReviewResp = self.http.post_json(&path, &body).await?;
-        Ok(Comment {
-            id: resp.id.to_string(),
-            body: resp
-                .body
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| req.body.clone()),
-            author: resp.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
-            created_at: resp.submitted_at.unwrap_or_else(Utc::now),
-            updated_at: None,
-            reply_to: None,
-            url: resp.html_url,
-        })
+        let review: ReviewResp = self.http.post_json(&path, &body).await?;
+        self.posted_line_comment(&format!("{path}/{}", review.id), &comment)
+            .await
     }
 
     /// The forge does not refuse a review of an older commit (it marks an approval as stale), so

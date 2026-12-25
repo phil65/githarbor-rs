@@ -1,5 +1,5 @@
 use super::*;
-use crate::open_url;
+use crate::{DiffSide, open_url};
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -770,6 +770,91 @@ async fn review_threads_are_answered_and_resolved() {
     assert_eq!(reply.reply_to.as_deref(), Some("99"));
     repo.resolve_pr_review_thread(2, "99", true).await.unwrap();
     repo.resolve_pr_review_thread(2, "99", false).await.unwrap();
+}
+
+/// The answer to the POST is the review 41. What it holds is read afterwards.
+async fn posted_review(
+    comment: CreatePullRequestReviewComment,
+    listed: ResponseTemplate,
+) -> crate::Result<crate::Comment> {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
+    Mock::given(method("POST"))
+        .and(path(reviews))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41, "state": "COMMENT", "body": "", "user": { "login": "phil65" },
+            "submitted_at": "2026-01-01T00:00:00Z", "html_url": "https://codeberg.org/r#41"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{reviews}/41/comments")))
+        .respond_with(listed)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(format!("{}/api/v1", server.uri()))
+        .with_token("gtok")
+        .with_max_retries(0);
+    let repo = crate::open("https://codeberg.org/phil65/repo", opts).unwrap();
+    repo.add_pr_review_comment(&comment).await
+}
+
+fn line_comment(line: u64, side: DiffSide) -> CreatePullRequestReviewComment {
+    CreatePullRequestReviewComment {
+        number: 2,
+        commit_id: "c0ffee".into(),
+        path: "a.rs".into(),
+        body: "why?".into(),
+        line,
+        side,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_line_comment_has_its_own_id_not_the_one_of_the_review() {
+    let entry = |id: u64, path: &str, body: &str, new: u64, old: u64| {
+        serde_json::json!({
+            "id": id, "path": path, "body": body, "position": new, "original_position": old,
+            "pull_request_review_id": 41, "user": { "login": "phil65" }, "resolver": null,
+            "created_at": "2026-01-01T00:00:00Z", "html_url": format!("https://x/#{id}")
+        })
+    };
+    // Pending comments of the author are published with it, the same text on the same line too.
+    let listed = serde_json::json!([
+        entry(907, "a.rs", "why?", 3, 0),
+        entry(905, "a.rs", "why?", 3, 0),
+        entry(908, "a.rs", "why?", 0, 3),
+        entry(909, "a.rs", "other", 3, 0),
+        entry(910, "b.rs", "why?", 3, 0),
+        entry(911, "a.rs", "why?", 4, 0),
+    ]);
+    for (side, id) in [(DiffSide::New, "907"), (DiffSide::Old, "908")] {
+        let listed = ResponseTemplate::new(200).set_body_json(&listed);
+        let comment = posted_review(line_comment(3, side), listed).await.unwrap();
+        assert_eq!((comment.id.as_str(), comment.body.as_str()), (id, "why?"));
+        assert_eq!(comment.url, Some(format!("https://x/#{id}")));
+        assert_eq!(comment.author.username, "phil65");
+    }
+}
+
+#[tokio::test]
+async fn a_line_comment_with_an_unknown_id_is_reported_as_posted() {
+    for listed in [
+        ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+        ResponseTemplate::new(500),
+    ] {
+        let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+        let error = sent.unwrap_err();
+        assert!(
+            matches!(&error, Error::PartialReview { posted, unknown: 1, total: 1, .. }
+                if posted.is_empty()),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("which was posted"), "{error}");
+    }
 }
 
 #[tokio::test]
