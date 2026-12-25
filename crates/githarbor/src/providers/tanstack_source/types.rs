@@ -519,8 +519,22 @@ struct SrcSha {
     sha: String,
 }
 
+/// The repository of a search result.
+#[derive(Deserialize)]
+pub(super) struct SrcFoundIn {
+    full_name: String,
+}
+
+impl SrcFoundIn {
+    pub(super) fn is(&self, site: Site<'_>) -> bool {
+        self.full_name.eq_ignore_ascii_case(&site.full_name())
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct SrcFoundCommit {
+    #[serde(default)]
+    pub(super) repository: Option<SrcFoundIn>,
     sha: String,
     #[serde(default)]
     html_url: Option<String>,
@@ -563,6 +577,8 @@ pub(super) struct SrcTextMatch {
 
 #[derive(Deserialize)]
 pub(super) struct SrcFoundFile {
+    #[serde(default)]
+    pub(super) repository: Option<SrcFoundIn>,
     pub(super) path: String,
     #[serde(default)]
     pub(super) sha: Option<String>,

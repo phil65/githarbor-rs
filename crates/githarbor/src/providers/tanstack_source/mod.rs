@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use crate::error::{Error, Result};
 use crate::head::{confirm_head, confirm_if_expected, explain_refusal};
 use crate::http::{
-    AuthScheme, HttpClient, cli_host, encode_file_path, encode_segment, resolve_token,
+    AuthScheme, HttpClient, cli_host, encode_file_path, encode_segment, resolve_token, search_value,
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
@@ -255,6 +255,16 @@ impl TanStackSourceRepository {
         Ok(Self { http, repo_ref })
     }
 
+    /// The repository on the web server, for requests.
+    fn web_path(&self) -> String {
+        format!(
+            "{}/@{}/{}",
+            self.repo_ref.web_base_url,
+            encode_segment(&self.repo_ref.owner),
+            encode_segment(&self.repo_ref.name)
+        )
+    }
+
     fn site(&self) -> Site<'_> {
         Site {
             web: &self.repo_ref.web_base_url,
@@ -406,7 +416,7 @@ impl TanStackSourceRepository {
     /// without commits, so they come from the advertisement of the Git server, which takes the
     /// same Bearer token.
     async fn git_refs(&self, prefix: &str) -> Result<Vec<GitRef>> {
-        let url = format!("{}.git/info/refs", self.site().repo_url());
+        let url = format!("{}.git/info/refs", self.web_path());
         let raw = self
             .http
             .get_bytes(&url, &[("service", "git-upload-pack".to_string())])
@@ -1141,7 +1151,10 @@ impl ForgeRepository for TanStackSourceRepository {
             q.push(("path", p.trim_matches('/').to_string()));
         }
         let found: Vec<SrcFoundCommit> = self
-            .search("/search/commits", &q, opts.limit, |_| 1)
+            .search("/search/commits", &q, opts.limit, |c: &SrcFoundCommit| {
+                let here = c.repository.as_ref().is_none_or(|r| r.is(self.site()));
+                here.then_some(1)
+            })
             .await?;
         Ok(found
             .into_iter()
@@ -1170,7 +1183,7 @@ impl ForgeRepository for TanStackSourceRepository {
             _ => {
                 let url = format!(
                     "{}/raw/{}/{}",
-                    self.site().repo_url(),
+                    self.web_path(),
                     file.sha,
                     encode_file_path(clean)
                 );
@@ -1240,11 +1253,7 @@ impl ForgeRepository for TanStackSourceRepository {
         if let Some(p) = opts.path.as_deref().map(|p| p.trim_matches('/'))
             && !p.is_empty()
         {
-            if p.contains(char::is_whitespace) {
-                text.push_str(&format!(" path:\"{p}\""));
-            } else {
-                text.push_str(&format!(" path:{p}"));
-            }
+            text.push_str(&format!(" path:{}", search_value(p)));
         }
         if let Some(ext) = opts
             .extension
@@ -1252,7 +1261,7 @@ impl ForgeRepository for TanStackSourceRepository {
             .map(|e| e.trim().trim_start_matches('.'))
             && !ext.is_empty()
         {
-            text.push_str(&format!(" extension:{ext}"));
+            text.push_str(&format!(" extension:{}", search_value(ext)));
         }
         let mut q = vec![("q", format!("{text} {query}"))];
         if let Some(ref r) = opts.git_ref {
@@ -1260,7 +1269,8 @@ impl ForgeRepository for TanStackSourceRepository {
         }
         let files: Vec<SrcFoundFile> = self
             .search("/search/code", &q, opts.limit, |f: &SrcFoundFile| {
-                f.text_matches.len().max(1)
+                let here = f.repository.as_ref().is_none_or(|r| r.is(self.site()));
+                here.then(|| f.text_matches.len().max(1))
             })
             .await?;
         let mut results = Vec::new();
@@ -2239,16 +2249,17 @@ impl TanStackSourceRepository {
         }
     }
 
-    /// Read the pages of a search until `limit` results, as `weight` counts them, or the end.
+    /// Read the pages of a search until `limit` results, as `weight` counts them, or the end. Those
+    /// without a weight are left out: the text of a search can have a `repo:` or `owner:` of its own.
     async fn search<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&'static str, String)],
         limit: Option<usize>,
-        weight: impl Fn(&T) -> usize,
+        weight: impl Fn(&T) -> Option<usize>,
     ) -> Result<Vec<T>> {
         let mut results = Vec::new();
-        let mut collected = 0;
+        let (mut read, mut collected) = (0, 0);
         if limit == Some(0) {
             return Ok(results);
         }
@@ -2258,10 +2269,15 @@ impl TanStackSourceRepository {
             q.push(("page", page.to_string()));
             let found: SrcSearchPage<T> = self.http.get_json(path, &q).await?;
             let is_empty = found.items.is_empty();
-            collected += found.items.iter().map(&weight).sum::<usize>();
-            results.extend(found.items);
+            read += found.items.len();
+            for item in found.items {
+                if let Some(weight) = weight(&item) {
+                    collected += weight;
+                    results.push(item);
+                }
+            }
             // A page may be shorter than asked for, so only the total or an empty page ends it.
-            let is_last = is_empty || found.total_count.is_some_and(|all| results.len() >= all);
+            let is_last = is_empty || found.total_count.is_some_and(|all| read >= all);
             if is_last || limit.is_some_and(|max| collected >= max) {
                 break;
             }

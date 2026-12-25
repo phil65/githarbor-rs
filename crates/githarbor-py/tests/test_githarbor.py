@@ -967,3 +967,18 @@ async def test_commit_files() -> None:
         assert _CommitHandler.writes == {}
     finally:
         server.shutdown()
+
+
+async def test_paths_and_names_stay_in_the_repository() -> None:
+    # Nobody listens there: a request would be another error.
+    for host in ("github", "gitlab"):
+        repo = githarbor_rs.open(f"https://{host}.com/o/r", base_url="http://127.0.0.1:1", token="t")
+        diff = "--- /dev/null\n+++ b/../pulls/17/merge\n@@ -0,0 +1 @@\n+x\n"
+        with pytest.raises(githarbor_rs.ValidationError, match="pulls/17/merge"):
+            await repo.create_pull_request_from_diff(title="t", body="", base_branch="main", diff=diff)
+        with pytest.raises(githarbor_rs.ValidationError, match="another endpoint"):
+            await repo.delete_label("..")
+        with pytest.raises(githarbor_rs.ValidationError, match="out of the repository"):
+            await repo.get_file("../../x")
+        with pytest.raises(githarbor_rs.ValidationError, match="another endpoint"):
+            await repo.request_json("DELETE", "/projects/1/labels/%2e%2E")

@@ -604,6 +604,16 @@ fn apply(original: &str, hunks: &[Hunk], marks: Option<NoFinalNewline>) -> Resul
     Ok(result)
 }
 
+/// A path of a diff as Git stores it. `./` in front is common in diffs that `diff` made.
+fn path_in_repository(path: &str) -> Result<String> {
+    let mut path = path;
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    crate::paths::check_file(path)?;
+    Ok(path.to_string())
+}
+
 enum PlannedChange {
     Upsert {
         path: String,
@@ -626,7 +636,14 @@ pub(crate) async fn create_pr_from_diff(
     repo: &dyn ForgeRepository,
     req: &CreatePullRequestFromDiff,
 ) -> Result<PullRequest> {
-    let patches = parse_files(&req.diff)?;
+    let mut patches = parse_files(&req.diff)?;
+    // Before the first request: whoever wrote the diff must not choose what is requested.
+    for (patch, _) in &mut patches {
+        patch.path = path_in_repository(&patch.path)?;
+        if let FileChangeKind::Renamed { ref mut old_path } = patch.kind {
+            *old_path = path_in_repository(old_path)?;
+        }
+    }
     let base = repo.get_branch(&req.base_branch).await?;
     let head_branch = req
         .head_branch

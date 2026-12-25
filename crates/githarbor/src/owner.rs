@@ -10,6 +10,7 @@ use crate::model::{
     ListRepoSummariesOpts, ListWorkflowRunsOpts, PullRequestBrief, PullRequestStateFilter,
     ReleaseBrief, RepoInfo, RepoSummary, User, WorkflowRun,
 };
+use crate::paths::check_repository;
 use crate::repository::Repository;
 use crate::traits::ForgeOwner;
 
@@ -43,6 +44,7 @@ impl Owner {
 
     /// Open a repository belonging to this owner, reusing the owner's HTTP pool and ETag cache.
     pub fn open_repository(&self, name: &str) -> Result<Repository> {
+        check_repository(name)?;
         self.inner.open_repository(self.inner.name(), name)
     }
 
@@ -70,6 +72,7 @@ impl Owner {
     }
 
     pub async fn delete_repository(&self, name: &str) -> Result<()> {
+        check_repository(name)?;
         self.inner.delete_repository(name).await
     }
 }

@@ -947,3 +947,15 @@ test("commitFiles writes and deletes files in one commit", async () => {
     forge.stop(true);
   }
 });
+
+test("paths and names stay in the repository", async () => {
+  // Nobody listens there: a request would be another error.
+  const repo = open("https://gitlab.com/o/r", { baseUrl: "http://127.0.0.1:1", token: "t" });
+  const diff = "--- /dev/null\n+++ b/../pulls/17/merge\n@@ -0,0 +1 @@\n+x\n";
+  const input = { title: "t", baseBranch: "main", diff };
+  const refused = { code: "InvalidArg", message: expect.stringContaining("..") };
+  await expect(repo.createPullRequestFromDiff(input)).rejects.toMatchObject(refused);
+  await expect(repo.deleteLabel("..")).rejects.toMatchObject(refused);
+  await expect(repo.deleteIssueComment(5, "../..")).rejects.toMatchObject(refused);
+  await expect(repo.getFile("../../x")).rejects.toMatchObject(refused);
+});

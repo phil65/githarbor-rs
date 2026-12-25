@@ -15,7 +15,7 @@ use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_IT
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
     AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_segment,
-    graphql_errors, header_map, resolve_token, retry_at_from_headers,
+    graphql_errors, header_map, resolve_token, retry_at_from_headers, search_value,
 };
 use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
@@ -265,6 +265,14 @@ impl GitHubRepository {
             // Not known whether there is such a comment.
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether a search result is of this repository. The text of a search can have a `repo:` or
+    /// `org:` of its own, from the title of an issue for example, and GitHub then searches there, too.
+    fn is_here(&self, full_name: Option<&str>) -> bool {
+        full_name.is_none_or(|found| {
+            found.eq_ignore_ascii_case(&format!("{}/{}", self.repo_ref.owner, self.repo_ref.name))
+        })
     }
 
     fn repo_path(&self, suffix: &str) -> String {
@@ -742,7 +750,11 @@ impl ForgeRepository for GitHubRepository {
                 "/search/commits",
                 &query,
                 opts.limit,
-                |resp: GhSearchCommitsResp| resp.items,
+                |mut resp: GhSearchCommitsResp| {
+                    let found_in = |c: &GhCommit| Some(c.repository.as_ref()?.full_name.clone());
+                    resp.items.retain(|c| self.is_here(found_in(c).as_deref()));
+                    resp.items
+                },
             )
             .await?;
         Ok(raw.into_iter().map(GhCommit::into_model).collect())
@@ -895,17 +907,13 @@ impl ForgeRepository for GitHubRepository {
         if let Some(ref p) = opts.path {
             let p = p.trim();
             if !p.is_empty() {
-                if p.contains(' ') {
-                    q.push_str(&format!(" path:\"{p}\""));
-                } else {
-                    q.push_str(&format!(" path:{p}"));
-                }
+                q.push_str(&format!(" path:{}", search_value(p)));
             }
         }
         if let Some(ref ext) = opts.extension {
             let ext = ext.trim().trim_start_matches('.');
             if !ext.is_empty() {
-                q.push_str(&format!(" extension:{ext}"));
+                q.push_str(&format!(" extension:{}", search_value(ext)));
             }
         }
         let per_page = opts.limit.unwrap_or(30).clamp(1, 100);
@@ -924,6 +932,7 @@ impl ForgeRepository for GitHubRepository {
         let mut results: Vec<CodeSearchResult> = resp
             .items
             .into_iter()
+            .filter(|item| self.is_here(item.repository.as_ref().map(|r| r.full_name.as_str())))
             .map(|item| {
                 let snippet = item
                     .text_matches
@@ -995,11 +1004,7 @@ impl ForgeRepository for GitHubRepository {
         for label in &opts.labels {
             let l = label.trim();
             if !l.is_empty() {
-                if l.contains(' ') {
-                    q.push_str(&format!(" label:\"{l}\""));
-                } else {
-                    q.push_str(&format!(" label:{l}"));
-                }
+                q.push_str(&format!(" label:{}", search_value(l)));
             }
         }
         let per_page = opts.limit.unwrap_or(100).clamp(1, 100);
@@ -1014,6 +1019,10 @@ impl ForgeRepository for GitHubRepository {
                     resp.items
                         .into_iter()
                         .filter(|i| i.pull_request.is_none())
+                        .filter(|i| {
+                            let url = i.repository_url.as_deref();
+                            self.is_here(url.and_then(|u| Some(u.rsplit_once("/repos/")?.1)))
+                        })
                         .collect()
                 },
             )

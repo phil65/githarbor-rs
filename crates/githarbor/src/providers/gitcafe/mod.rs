@@ -208,7 +208,8 @@ fn make_http(
         token,
         HeaderMap::new(),
         opts,
-    )?;
+    )?
+    .with_slash_at_end();
     Ok((http, authenticated))
 }
 

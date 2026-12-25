@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use reqwest::header::{ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH, RETRY_AFTER};
 
 /// RFC 3986 unreserved characters (`-`, `_`, `.`, `~`) remain unencoded; everything else
@@ -18,7 +18,8 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 /// is percent-encoded (`%2E`).
 const GITLAB_PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'~');
 
-/// Percent-encode a single URL path segment (preserves `-`, `_`, `.`, `~`; encodes `/`).
+/// Percent-encode a single URL path segment. `.` and `..` cannot be escaped: a request to a path with
+/// one of them is refused by [`HttpClient`] (preserves `-`, `_`, `.`, `~`; encodes `/`).
 pub fn encode_segment(s: &str) -> String {
     utf8_percent_encode(s, PATH_SEGMENT).to_string()
 }
@@ -28,7 +29,23 @@ pub fn encode_gitlab_segment(s: &str) -> String {
     utf8_percent_encode(s, GITLAB_PATH_SEGMENT).to_string()
 }
 
-/// Percent-encode a `/` separated file path segment-by-segment.
+/// The value of a qualifier (`label:...`) in GitHub's search syntax, so that it stays one value.
+#[cfg_attr(
+    not(any(feature = "github", feature = "tanstack_source")),
+    allow(dead_code)
+)]
+pub(crate) fn search_value(value: &str) -> String {
+    if value.contains('"') {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else if value.contains(char::is_whitespace) {
+        format!("\"{value}\"")
+    } else {
+        value.to_string()
+    }
+}
+
+/// Percent-encode a `/` separated file path segment-by-segment. [`HttpClient`] refuses `.` and `..`.
 pub fn encode_file_path(path: &str) -> String {
     path.trim_matches('/')
         .split('/')
@@ -41,6 +58,7 @@ use reqwest::{Method, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 /// Lenient deserializer for optional RFC 3339 timestamps.
 ///
@@ -301,12 +319,17 @@ enum CrossOrigin {
 ///
 /// `stop_at_sign_in` is for [`HttpClient::with_sign_in_detection`] only: a redirect to a sign-in
 /// page is then returned as the response instead of being followed.
+///
+/// A redirect to another endpoint than the one below `base_url` that was asked for is returned as the
+/// response, too: [`HttpClient::send`] knows the method of the request and decides.
 fn build_client(
     user_agent: &str,
     timeout: Duration,
+    base_url: &str,
     cross_origin: CrossOrigin,
     stop_at_sign_in: bool,
 ) -> Result<reqwest::Client> {
+    let base_len = Url::parse(base_url).map_or(0, |base| path_names(&base).len());
     // Never leave this to `reqwest`: it strips `Authorization` only for the first request to
     // another origin and sends it again after a second redirect there, and it never strips custom
     // headers like GitLab's `PRIVATE-TOKEN`.
@@ -331,6 +354,12 @@ fn build_client(
             );
             return attempt.error(msg);
         }
+        if cross_origin != CrossOrigin::Follow
+            && let Some(asked) = attempt.previous().first()
+            && is_other_endpoint(asked, attempt.url(), base_len)
+        {
+            return attempt.stop();
+        }
         attempt.follow()
     });
     Ok(reqwest::Client::builder()
@@ -350,6 +379,7 @@ pub struct HttpClient {
     user_agent: String,
     timeout: Duration,
     base_url: String,
+    slash_at_end: bool,
     auth_scheme: AuthScheme,
     token: Option<SecretString>,
     extra_headers: HeaderMap,
@@ -374,7 +404,8 @@ impl HttpClient {
             .unwrap_or(DEFAULT_USER_AGENT)
             .to_string();
         let cross_origin = cross_origin_redirects(auth_scheme, token.is_some());
-        let client = build_client(&user_agent, opts.timeout, cross_origin, false)?;
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let client = build_client(&user_agent, opts.timeout, &base_url, cross_origin, false)?;
 
         Ok(Self {
             client,
@@ -382,7 +413,8 @@ impl HttpClient {
             no_redirect_client: Arc::new(OnceLock::new()),
             user_agent,
             timeout: opts.timeout,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
+            base_url,
+            slash_at_end: false,
             auth_scheme,
             token,
             extra_headers,
@@ -406,10 +438,24 @@ impl HttpClient {
     /// Azure DevOps answers calls without (valid) credentials this way instead of with a `401`.
     pub fn with_sign_in_detection(mut self) -> Result<Self> {
         let cross_origin = cross_origin_redirects(self.auth_scheme, self.token.is_some());
-        self.client = build_client(&self.user_agent, self.timeout, cross_origin, true)?;
+        self.client = build_client(
+            &self.user_agent,
+            self.timeout,
+            &self.base_url,
+            cross_origin,
+            true,
+        )?;
         self.anonymous_client = Arc::new(OnceLock::new());
         self.sign_in_detection = true;
         Ok(self)
+    }
+
+    /// For a forge with routes to write to that end with a slash. Elsewhere it means that the name
+    /// after it is empty, and some servers then take the route without it.
+    #[cfg_attr(not(feature = "gitcafe"), allow(dead_code))]
+    pub(crate) fn with_slash_at_end(mut self) -> Self {
+        self.slash_at_end = true;
+        self
     }
 
     /// The same client (credentials, caches, retries) for another base URL.
@@ -442,6 +488,7 @@ impl HttpClient {
         let built = build_client(
             &self.user_agent,
             self.timeout,
+            &self.base_url,
             CrossOrigin::Follow,
             self.sign_in_detection,
         )?;
@@ -451,7 +498,7 @@ impl HttpClient {
 
     /// Send a request of `self.client`. A redirect of a `GET` to another origin (such as GitHub's
     /// job logs in Azure Blob Storage) is followed without credentials, here and at every further
-    /// redirect. That of another method is an error.
+    /// redirect. That of another method is an error, as is one to another endpoint.
     async fn send(
         &self,
         req: reqwest::RequestBuilder,
@@ -460,30 +507,53 @@ impl HttpClient {
         let (client, req) = req.build_split();
         let req = req?;
         let method = req.method().clone();
+        let reads = method == Method::GET || method == Method::HEAD;
+        let mut next = reads.then(|| req.try_clone()).flatten();
         let start = Instant::now();
-        let resp = client.execute(req).await?;
-        let Some(target) = cross_origin_target(&resp) else {
-            return Ok(resp);
-        };
-        if self.sign_in_detection && is_sign_in_url(&target) {
-            return Ok(resp);
+        let mut resp = client.execute(req).await?;
+        for _ in 0..10 {
+            let Some(target) = redirect_target(&resp) else {
+                return Ok(resp);
+            };
+            if self.sign_in_detection && is_sign_in_url(&target) {
+                return Ok(resp);
+            }
+            let origin = |url: &Url| url.origin().ascii_serialization();
+            let same_origin = origin(resp.url()) == origin(&target);
+            if !reads {
+                return Err(Error::Validation(if same_origin {
+                    let (from, to) = (resp.url().path(), target.path());
+                    format!(
+                        "refusing redirect of a {method} request to another endpoint: {from} -> {to}"
+                    )
+                } else {
+                    let (from, to) = (origin(resp.url()), origin(&target));
+                    format!("refusing cross-origin redirect of a {method} request: {from} -> {to}")
+                }));
+            }
+            let left = self.timeout.saturating_sub(start.elapsed());
+            if same_origin && let Some(mut req) = next.take() {
+                next = req.try_clone();
+                *req.url_mut() = target;
+                *req.timeout_mut() = Some(left);
+                resp = client.execute(req).await?;
+                continue;
+            }
+            let req = self
+                .anonymous_client()?
+                .request(method, target)
+                .timeout(left);
+            // The URL is left out of the error: that of a storage is often signed, thus a secret.
+            return self
+                .apply_headers(req, extra_req_headers, false)
+                .send()
+                .await
+                .map_err(|e| Error::Http(e.without_url()));
         }
-        if method != Method::GET && method != Method::HEAD {
-            return Err(Error::Validation(format!(
-                "refusing cross-origin redirect of a {method} request: {} -> {}",
-                resp.url().origin().ascii_serialization(),
-                target.origin().ascii_serialization()
-            )));
-        }
-        let req = self
-            .anonymous_client()?
-            .request(method, target)
-            .timeout(self.timeout.saturating_sub(start.elapsed()));
-        // The URL is left out of the error: that of a storage is often signed, thus a secret.
-        self.apply_headers(req, extra_req_headers, false)
-            .send()
-            .await
-            .map_err(|e| Error::Http(e.without_url()))
+        Err(Error::Validation(format!(
+            "too many redirects from '{}'",
+            resp.url().path()
+        )))
     }
 
     fn no_redirect_client(&self) -> Result<&reqwest::Client> {
@@ -528,13 +598,64 @@ impl HttpClient {
         *self.last_rate_limit.read().ok()?
     }
 
-    fn build_url(&self, path_or_url: &str) -> String {
-        if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+    /// The URL as it is written. [`Self::request_url`] is the one to send a request to.
+    fn join_url(&self, path_or_url: &str) -> String {
+        if is_absolute(path_or_url) {
             path_or_url.to_string()
         } else {
-            let trimmed = path_or_url.trim_start_matches('/');
-            format!("{}/{trimmed}", self.base_url)
+            let path = path_or_url.strip_prefix('/').unwrap_or(path_or_url);
+            format!("{}/{path}", self.base_url)
         }
+    }
+
+    /// The URL of a request, or an error when it would go to another endpoint than the one that is
+    /// written there.
+    ///
+    /// URL parsers and servers resolve `..`, also as `%2e%2e`, and some servers skip empty names. A
+    /// name from outside that is one of these would move a request, so every request has to pass here.
+    fn request_url(&self, method: &Method, path_or_url: &str) -> Result<String> {
+        let url = self.join_url(path_or_url);
+        let refuse = |why: &str| {
+            let shown = without_credentials(path_or_url);
+            Err(Error::Validation(format!(
+                "refusing a request to '{}': {why}",
+                shown.escape_debug()
+            )))
+        };
+        let path = path_of(&url);
+        let mut names = path.split('/').map(|name| percent_decode_str(name));
+        if names.any(|name| has_relative_name(&name.decode_utf8_lossy())) {
+            return refuse("a name in it is '.' or '..', which leads to another endpoint");
+        }
+        if !is_absolute(path_or_url) {
+            let asked = path_or_url.strip_prefix('/').unwrap_or(path_or_url);
+            let asked = asked.split('?').next().unwrap_or_default();
+            if asked.contains('#') {
+                return refuse("'#' must be percent-encoded");
+            }
+            let reads = *method == Method::GET || *method == Method::HEAD;
+            let (inner, last) = asked.rsplit_once('/').unwrap_or(("-", asked));
+            let last_is_missing =
+                last.is_empty() && !asked.is_empty() && !reads && !self.slash_at_end;
+            if inner.split('/').any(str::is_empty) || last_is_missing {
+                return refuse("a name in it is empty");
+            }
+        }
+        // Whatever else the parser changes, such as `\` and line breaks.
+        let parsed = Url::parse(&url).map_err(|e| {
+            Error::InvalidUrl(format!("invalid URL '{}': {e}", without_credentials(&url)))
+        })?;
+        let same = percent_decode_str(parsed.path()).eq(percent_decode_str(path));
+        if !same && !(path.is_empty() && parsed.path() == "/") {
+            return refuse("it has characters that must be percent-encoded");
+        }
+        Ok(url)
+    }
+
+    /// Whether something can be written at `path`, before another request that belongs to it.
+    #[cfg_attr(not(feature = "gitlab"), allow(dead_code))]
+    pub(crate) fn check_path(&self, path: &str) -> Result<()> {
+        self.request_url(&Method::POST, path).map(|_| ())
     }
 
     fn apply_headers(
@@ -594,7 +715,7 @@ impl HttpClient {
         json_body: Option<&serde_json::Value>,
         extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
-        let url = self.build_url(path_or_url);
+        let url = self.request_url(&method, path_or_url)?;
         let include_auth = same_origin(&self.base_url, &url);
         let idempotent = method == Method::GET || method == Method::HEAD;
         let max_attempts = if idempotent {
@@ -655,7 +776,7 @@ impl HttpClient {
     }
 
     fn cache_key(&self, path: &str, query: &[(&str, String)]) -> String {
-        let mut key = self.build_url(path);
+        let mut key = self.join_url(path);
         if !query.is_empty() {
             key.push('?');
             let encoded = url::form_urlencoded::Serializer::new(String::new())
@@ -825,7 +946,7 @@ impl HttpClient {
         extra_req_headers: Option<&HeaderMap>,
     ) -> Result<Response> {
         let client = self.no_redirect_client()?;
-        let mut current_url = self.build_url(path_or_url);
+        let mut current_url = self.request_url(&Method::GET, path_or_url)?;
         let mut current_query = query;
 
         for _hop in 0..=10 {
@@ -985,7 +1106,7 @@ impl HttpClient {
         extra_req_headers: Option<&HeaderMap>,
         bytes: Vec<u8>,
     ) -> Result<Response> {
-        let url = self.build_url(path_or_url);
+        let url = self.request_url(&method, path_or_url)?;
         let mut req = self.client.request(method, &url);
         req = self.apply_headers(req, extra_req_headers, true);
         req = req.header(reqwest::header::CONTENT_TYPE, content_type);
@@ -1042,7 +1163,7 @@ impl HttpClient {
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form)
             .finish();
-        let url = self.build_url(path);
+        let url = self.request_url(&Method::POST, path)?;
         let mut req = self.client.request(Method::POST, &url);
         req = self.apply_headers(req, None, true);
         req = req.header(
@@ -1188,7 +1309,7 @@ impl HttpClient {
                 "request_json requires a relative API path, got '{path}'"
             )));
         }
-        let resolved = self.build_url(trimmed);
+        let resolved = self.join_url(trimmed);
         if !same_origin(&self.base_url, &resolved) {
             return Err(Error::Validation(format!(
                 "refusing cross-origin request_json target: '{path}'"
@@ -1636,16 +1757,54 @@ fn cross_origin_redirects(auth_scheme: AuthScheme, has_token: bool) -> CrossOrig
     }
 }
 
-/// Where a redirect leads that was not followed because it leaves the origin of the response.
-fn cross_origin_target(resp: &Response) -> Option<url::Url> {
+fn is_absolute(path_or_url: &str) -> bool {
+    path_or_url.starts_with("http://") || path_or_url.starts_with("https://")
+}
+
+/// The path of a URL as it is written, before a parser resolves or encodes anything.
+fn path_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest
+        .find(['/', '\\', '?', '#'])
+        .map_or("", |start| &rest[start..]);
+    path.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// Whether a server that decodes this name could read a `.` or `..` between slashes in it.
+fn has_relative_name(name: &str) -> bool {
+    name.split(['/', '\\'])
+        .any(|part| matches!(part, "." | ".."))
+}
+
+/// The decoded names in the path of a URL, without a slash at the end.
+fn path_names(url: &Url) -> Vec<String> {
+    let path = url.path().trim_matches('/').split('/');
+    path.filter(|name| !name.is_empty())
+        .map(|name| percent_decode_str(name).decode_utf8_lossy().into_owned())
+        .collect()
+}
+
+/// Whether a redirect of a request to `from` leads to something else than the same endpoint. That one
+/// may have moved together with its repository, which GitHub's `/repos/{owner}/{name}` in up to three
+/// names behind the base URL does when it becomes `/repositories/{id}`, or have one other name.
+fn is_other_endpoint(from: &Url, to: &Url, base_len: usize) -> bool {
+    let (from, to) = (path_names(from), path_names(to));
+    let same_end = from.iter().rev().zip(to.iter().rev());
+    let same_end = same_end.take_while(|(a, b)| a == b).count();
+    let renamed =
+        from.len() == to.len() && from.iter().zip(&to).filter(|(a, b)| a != b).count() <= 1;
+    from.len() > base_len + 3 + same_end && !renamed
+}
+
+/// Where a redirect leads that was not followed.
+fn redirect_target(resp: &Response) -> Option<Url> {
     if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         return None;
     }
     // Not `to_str`: some servers don't percent-encode other characters than ASCII.
     let location = resp.headers().get(reqwest::header::LOCATION)?;
     let location = std::str::from_utf8(location.as_bytes()).ok()?;
-    let target = resp.url().join(location).ok()?;
-    (target.origin() != resp.url().origin()).then_some(target)
+    resp.url().join(location).ok()
 }
 
 fn is_sign_in_response(resp: &Response) -> bool {
@@ -2301,6 +2460,145 @@ mod tests {
 
         let all: Vec<Item> = http.paginate_link("/items", &[], Some(3)).await.unwrap();
         assert_eq!(all, vec![Item { id: 1 }, Item { id: 2 }, Item { id: 3 }]);
+    }
+
+    fn client(base_url: &str) -> HttpClient {
+        let opts = ClientOptions::default().with_max_retries(0);
+        let token = Some(SecretString::from("secret"));
+        HttpClient::new(base_url, AuthScheme::Bearer, token, HeaderMap::new(), &opts).unwrap()
+    }
+
+    #[test]
+    fn a_request_goes_where_its_path_says() {
+        let http = client("https://forge.example/api/v1/");
+        let refused = |method: Method, path: &str| {
+            let url = http.request_url(&method, path);
+            assert!(matches!(url, Err(Error::Validation(_))), "{path}: {url:?}");
+        };
+        for path in [
+            "/a/..",
+            "/a/../b",
+            "/../b",
+            "/a/./b",
+            "/a/.",
+            "/a/%2e%2E/b",
+            "/a/.%2e/b",
+            "/a/%2E.",
+            "/a/%2e",
+            "/a/x%2F..%2Fy",
+            "/a/..%2f..%2fb",
+            "/a/..%5C..%5cb",
+            "/a\\..\\b",
+            "/a\\b",
+            "/a/.\t./b",
+            "/a/.\n./b",
+            "/a/b ",
+            "//a",
+            "/a//b",
+            "/a#b",
+            "/a#b?c",
+            "https://forge.example/api/v1/a/../b",
+            "https://forge.example/%2e%2e/b",
+            "https://forge.example\\..\\b",
+        ] {
+            refused(Method::GET, path);
+            refused(Method::DELETE, path);
+        }
+        refused(Method::DELETE, "/labels/");
+        refused(Method::PUT, "/labels/?x=y");
+
+        let sent = |method: Method, path: &str| {
+            let url = http.request_url(&method, path);
+            Url::parse(&url.unwrap()).unwrap().to_string()
+        };
+        for (path, url) in [
+            ("", "/"),
+            ("/a", "/a"),
+            ("a", "/a"),
+            ("/a/..foo/a..b/x../...", "/a/..foo/a..b/x../..."),
+            ("/compare/a...b", "/compare/a...b"),
+            ("/a/%C3%BC", "/a/%C3%BC"),
+            ("/a/\u{fc} b", "/a/%C3%BC%20b"),
+            ("/a/x%5Cy%2Fz%23%3F", "/a/x%5Cy%2Fz%23%3F"),
+            // A file that is called `%2e%2e`
+            ("/a/%252e%252e", "/a/%252e%252e"),
+            ("/a?path=../b//c", "/a?path=../b//c"),
+        ] {
+            let url = format!("https://forge.example/api/v1{url}");
+            assert_eq!(sent(Method::GET, path), url);
+        }
+        assert_eq!(
+            sent(Method::GET, "https://forge.example//x?a=/../b#c"),
+            "https://forge.example//x?a=/../b#c"
+        );
+        assert_eq!(sent(Method::GET, "https://x.example"), "https://x.example/");
+        assert!(sent(Method::GET, "/src/HEAD/").ends_with("/src/HEAD/"));
+        let with_slash = client("https://forge.example").with_slash_at_end();
+        assert!(with_slash.request_url(&Method::POST, "/x/").is_ok());
+        assert!(with_slash.request_url(&Method::DELETE, "/x//").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_of_a_write_stays_at_its_endpoint() {
+        async fn sent(verb: &str, from: &str, to: &str) -> (Result<()>, Vec<String>) {
+            let server = MockServer::start().await;
+            Mock::given(path(format!("/api/v1{from}")))
+                .respond_with(ResponseTemplate::new(308).insert_header("location", to))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            let http = client(&format!("{}/api/v1", server.uri()));
+            let done = match verb {
+                "DELETE" => http.delete(from).await,
+                "FORM" => http.post_form_empty(from, &[("a", "b")]).await,
+                "BYTES" => http.post_bytes_empty(from, "text/plain", vec![1]).await,
+                "GET" => http
+                    .get_json::<serde_json::Value>(from, &[])
+                    .await
+                    .map(|_| ()),
+                _ => http.put_empty(from, &serde_json::json!({})).await,
+            };
+            let requests = server.received_requests().await.unwrap();
+            let paths = requests.iter().map(|r| r.url.path().to_string());
+            (done, paths.collect())
+        }
+        let repo = "/repos/o/r";
+        let from = |end: &str| format!("{repo}{end}");
+        for (from, to) in [
+            (from("/labels/x"), "/api/v1/repos/o/r"),
+            (from("/labels/x"), "/api/v1/repos/o/r/"),
+            (from("/labels/x"), "../../r"),
+            (from("/contents/x"), "/api/v1/repos/o/r/pulls/7/merge"),
+            (from("/contents/a/b"), "/api/v1/repos/o/r/collaborators/b"),
+            (from("/issues/5/comments/x"), "/api/v1/repos/o/r/issues/5"),
+        ] {
+            for verb in ["DELETE", "PUT", "FORM", "BYTES"] {
+                let (done, paths) = sent(verb, &from, to).await;
+                assert!(matches!(done, Err(Error::Validation(_))), "{from} {to}");
+                assert_eq!(paths.len(), 1, "{verb} {from} {to}");
+            }
+            let (done, paths) = sent("GET", &from, to).await;
+            done.unwrap();
+            assert_eq!(paths.len(), 2, "{from} {to}");
+        }
+        // The repository was renamed, or the server wants another slash.
+        for (from, to) in [
+            (from("/labels/x"), "/api/v1/repositories/1/labels/x"),
+            (from("/labels/x"), "/api/v1/repos/o/new/labels/x"),
+            (from("/labels/x"), "/api/v1/repos/o/r/labels/x/"),
+            (repo.to_string(), "/api/v1/repositories/1"),
+            (from("/labels"), "/api/v1/repositories/1/labels"),
+        ] {
+            for verb in ["DELETE", "PUT", "FORM", "BYTES", "GET"] {
+                let (done, paths) = sent(verb, &from, to).await;
+                done.unwrap();
+                assert_eq!(paths.len(), 2, "{verb} {from} {to}");
+            }
+        }
     }
 
     #[tokio::test]
