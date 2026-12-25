@@ -1295,3 +1295,62 @@ fn merged_by_comes_from_merge_user() {
     // An open merge request names who set it to merge automatically.
     assert_eq!(merged_by("opened", new), None);
 }
+
+#[tokio::test]
+async fn gitlab_summaries_paginate_past_300_repositories() {
+    let server = MockServer::start().await;
+    let pages = 16usize;
+    let per_page = 20usize;
+
+    for page in 0..pages {
+        let nodes: Vec<serde_json::Value> = (0..per_page)
+            .map(|j| {
+                let idx = page * per_page + j;
+                serde_json::json!({
+                    "name": format!("Repo {idx}"),
+                    "fullPath": format!("grp/repo-{idx}"),
+                    "visibility": "public",
+                    "archived": false,
+                    "webUrl": format!("https://gitlab.com/grp/repo-{idx}"),
+                    "starCount": 0,
+                    "forksCount": 0,
+                    "openIssuesCount": 0
+                })
+            })
+            .collect();
+        let has_next = page + 1 < pages;
+        Mock::given(method("POST"))
+            .and(path("/api/graphql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "group": {
+                        "projects": {
+                            "pageInfo": {
+                                "hasNextPage": has_next,
+                                "endCursor": if has_next { Some(format!("c{page}")) } else { None }
+                            },
+                            "nodes": nodes
+                        }
+                    },
+                    "namespace": null
+                }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+
+    let owner = crate::open_owner(
+        "https://gitlab.com/grp",
+        ClientOptions::default()
+            .with_base_url(format!("{}/api/v4", server.uri()))
+            .with_token("glpat-test"),
+    )
+    .unwrap();
+    let summaries = owner
+        .list_repository_summaries(&crate::ListRepoSummariesOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), pages * per_page);
+    assert_eq!(summaries[319].info.name, "repo-319");
+}
