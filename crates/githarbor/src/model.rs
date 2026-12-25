@@ -379,6 +379,10 @@ pub struct DiffFile {
 }
 
 /// Result of comparing two branches or commits.
+///
+/// On GitHub, commits are paginated across all pages while the `files` list is capped at 300 by
+/// the GitHub REST API (so `files`, `total_additions`, and `total_deletions` only reflect those
+/// first 300 files for very large comparisons).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompareResult {

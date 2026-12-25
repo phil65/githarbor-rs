@@ -1670,3 +1670,184 @@ async fn github_summaries_paginate_past_300_repositories() {
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
 }
+
+#[tokio::test]
+async fn github_list_tree_walks_subtrees_when_truncated_and_errors_if_still_truncated() {
+    let server = MockServer::start().await;
+
+    // Case A: subfolder under a truncated root tree.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/main"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "README.md", "sha": "s0", "type": "blob", "size": 5 }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/main"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "crates", "sha": "sha_crates", "type": "tree" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/sha_crates"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "sub", "sha": "sha_sub", "type": "tree" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/sha_sub"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "lib.rs", "sha": "s_lib", "type": "blob", "size": 10 }]
+        })))
+        .mount(&server)
+        .await;
+
+    // Case B: root recursive truncated, walks child subtrees to completion.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/main"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "a.txt", "sha": "sa", "type": "blob" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/main"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [
+                { "path": "a.txt", "sha": "sa", "type": "blob", "size": 1 },
+                { "path": "dir", "sha": "sha_dir", "type": "tree" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/sha_dir"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "b.txt", "sha": "sb", "type": "blob", "size": 2 }]
+        })))
+        .mount(&server)
+        .await;
+
+    // Case C: non-recursive tree itself is truncated -> must return an error.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r3/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "a.txt", "sha": "sa", "type": "blob" }]
+        })))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+
+    let r1 = open_url("https://github.com/o/r", opts.clone()).unwrap();
+    let entries = r1
+        .list_tree("crates/sub", Some("main"), true)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["crates/sub/lib.rs"]);
+
+    let r2 = open_url("https://github.com/o/r2", opts.clone()).unwrap();
+    let entries = r2.list_tree("", Some("main"), true).await.unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "dir", "dir/b.txt"]);
+
+    let r3 = open_url("https://github.com/o/r3", opts).unwrap();
+    let err = r3.list_tree("", Some("main"), true).await.unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn github_compare_branches_paginates_all_commits_beyond_250() {
+    let server = MockServer::start().await;
+
+    let make_commits = |start: usize, count: usize| -> Vec<serde_json::Value> {
+        (start..start + count)
+            .map(|i| {
+                serde_json::json!({
+                    "sha": format!("{i:040x}"),
+                    "commit": { "message": format!("commit {i}") }
+                })
+            })
+            .collect()
+    };
+
+    for (page, start, count, has_next) in [
+        (1usize, 0usize, 100usize, true),
+        (2, 100, 100, true),
+        (3, 200, 100, true),
+        (4, 300, 50, false),
+    ] {
+        let mut body = serde_json::json!({
+            "ahead_by": 350,
+            "behind_by": 0,
+            "total_commits": 350,
+            "commits": make_commits(start, count),
+        });
+        if page == 1 {
+            body["files"] = serde_json::json!([{
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 10,
+                "deletions": 2,
+                "patch": "@@ -1 +1 @@\n-a\n+b"
+            }]);
+        }
+        let mut resp = ResponseTemplate::new(200).set_body_json(body);
+        if has_next {
+            resp = resp.insert_header(
+                "link",
+                format!(
+                    "<{}/repos/o/r/compare/v1...main?per_page=100&page={}>; rel=\"next\"",
+                    server.uri(),
+                    page + 1
+                ),
+            );
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/compare/v1...main"))
+            .and(query_param("per_page", "100"))
+            .and(query_param("page", page.to_string()))
+            .respond_with(resp)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let repo = open_url(
+        "https://github.com/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    let cmp = repo.compare_branches("v1", "main").await.unwrap();
+    assert_eq!(cmp.ahead_by, Some(350));
+    assert_eq!(cmp.commits.len(), 350);
+    assert_eq!(cmp.commits[0].sha, format!("{:040x}", 0));
+    assert_eq!(cmp.commits[349].sha, format!("{:040x}", 349));
+    assert_eq!(cmp.files.len(), 1);
+    assert_eq!(cmp.total_additions, 10);
+    assert_eq!(cmp.total_deletions, 2);
+}
