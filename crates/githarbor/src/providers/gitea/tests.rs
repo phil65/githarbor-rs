@@ -1550,3 +1550,112 @@ async fn gitea_a_draft_stays_one_when_its_title_changes() {
         assert_eq!(body, serde_json::json!({ "title": sent }));
     }
 }
+
+#[tokio::test]
+async fn gitea_a_comparison_has_its_files() {
+    let commit = |sha: &str, files: serde_json::Value, additions: u64| {
+        serde_json::json!({
+            "sha": sha, "commit": { "message": sha }, "files": files,
+            "stats": { "additions": additions, "deletions": 1, "total": additions + 1 }
+        })
+    };
+    let file = |name: &str, status: &str| serde_json::json!({ "filename": name, "status": status });
+    // The newest first
+    let commits = serde_json::json!([
+        commit(
+            "c2",
+            serde_json::json!([
+                file("tmp", "removed"),
+                file("new", "modified"),
+                file("back", "added")
+            ]),
+            2
+        ),
+        commit(
+            "c1",
+            serde_json::json!([
+                file("tmp", "added"),
+                file("new", "added"),
+                file("back", "removed")
+            ]),
+            10
+        ),
+    ]);
+    let diff = "diff --git a/src/a.go b/src/a.go\nindex 1..2 100644\n--- a/src/a.go\n+++ b/src/a.go\n\
+                @@ -1,2 +1,3 @@\n a\n--- b\n+++ c\n+diff --git a/x b/x\n\
+                diff --git \"a/\\303\\274.txt\" \"b/\\303\\274.txt\"\nnew file mode 100644\nindex 0..1\n\
+                --- /dev/null\n+++ \"b/\\303\\274.txt\"\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n\
+                diff --git a/old b/old\ndeleted file mode 100644\n--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+                diff --git a/from b/to\nsimilarity index 100%\nrename from from\nrename to to\n\
+                diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n";
+    let compare = async |forge_files: Option<serde_json::Value>, knows_diff: bool| {
+        let server = MockServer::start().await;
+        let mut json = serde_json::json!({ "total_commits": 2, "commits": commits });
+        if let Some(files) = forge_files {
+            json["files"] = files;
+        }
+        if knows_diff {
+            Mock::given(query_param("output", "diff"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(diff))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/repos/o/r/compare/main...x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json))
+            .mount(&server)
+            .await;
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t");
+        let repo = open_url("https://gitea.com/o/r", opts).unwrap();
+        let found = repo.compare_branches("main", "x").await.unwrap();
+        assert_eq!(found.commits.len(), 2);
+        let files: Vec<(String, String, u64, u64, bool)> = found
+            .files
+            .into_iter()
+            .map(|f| {
+                (
+                    f.path,
+                    f.status,
+                    f.additions,
+                    f.deletions,
+                    f.patch.is_some(),
+                )
+            })
+            .collect();
+        (files, found.total_additions, found.total_deletions)
+    };
+    let as_text = |files: Vec<(String, String, u64, u64, bool)>| -> Vec<String> {
+        let line =
+            |(path, status, more, less, patch)| format!("{path} {status} +{more} -{less} {patch}");
+        files.into_iter().map(line).collect()
+    };
+
+    let (files, additions, deletions) = compare(None, true).await;
+    assert_eq!(
+        as_text(files),
+        [
+            "src/a.go modified +2 -1 true",
+            "\u{fc}.txt added +1 -0 true",
+            "old deleted +0 -1 true",
+            "to renamed +0 -0 false",
+            "i.png modified +0 -0 false",
+        ]
+    );
+    assert_eq!((additions, deletions), (3, 2));
+
+    // Gitea before 1.27, Forgejo before 18
+    let (files, additions, deletions) = compare(None, false).await;
+    assert_eq!(
+        as_text(files),
+        ["back modified +0 -0 false", "new added +0 -0 false"]
+    );
+    assert_eq!((additions, deletions), (12, 2));
+
+    // Forgejo 18
+    let named = serde_json::json!([file("new", "added")]);
+    let (files, additions, _) = compare(Some(named), false).await;
+    assert_eq!(as_text(files), ["new added +0 -0 false"]);
+    assert_eq!(additions, 12);
+}

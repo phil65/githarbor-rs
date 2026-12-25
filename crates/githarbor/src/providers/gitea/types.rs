@@ -173,6 +173,7 @@ pub(super) struct GtCommitStats {
 #[derive(Deserialize)]
 pub(super) struct GtCommitFile {
     pub(super) filename: String,
+    pub(super) status: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -277,6 +278,18 @@ pub(super) struct GtCompareFile {
     pub(super) additions: Option<u64>,
     pub(super) deletions: Option<u64>,
     pub(super) patch: Option<String>,
+}
+
+impl GtCompareFile {
+    pub(super) fn into_model(self) -> DiffFile {
+        DiffFile {
+            path: self.filename,
+            status: self.status.unwrap_or_else(|| "modified".to_string()),
+            additions: self.additions.unwrap_or(0),
+            deletions: self.deletions.unwrap_or(0),
+            patch: self.patch,
+        }
+    }
 }
 
 #[derive(Deserialize)]

@@ -373,8 +373,8 @@ pub struct Commit {
 pub struct DiffFile {
     pub path: String,
     pub status: String,
-    /// 0, like `deletions`, when GitLab leaves out the diff of a large file in a comparison. `patch`
-    /// is `None` then.
+    /// 0, like `deletions`, when GitLab leaves out the diff of a large file in a comparison, or for all
+    /// files of a comparison on Forgejo and Gitea before 1.27. `patch` is `None` then.
     pub additions: u64,
     pub deletions: u64,
     /// `None` when the forge has none for the file or leaves it out because of its size.
@@ -386,6 +386,10 @@ pub struct DiffFile {
 /// On GitHub, commits are paginated across all pages while the `files` list is capped at 300 by
 /// the GitHub REST API (so `files`, `total_additions`, and `total_deletions` only reflect those
 /// first 300 files for very large comparisons).
+///
+/// Forgejo and Gitea before 1.27 do not count the lines of a comparison: `total_additions` and
+/// `total_deletions` are the sums of its commits there. Before Forgejo 18, `files` are those of the
+/// commits, too, so one can be there that is the same on both sides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompareResult {

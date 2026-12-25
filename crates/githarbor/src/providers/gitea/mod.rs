@@ -37,6 +37,7 @@ use crate::model::{
 use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
+use compare::{files_of_commits, files_of_diff};
 use types::*;
 
 /// Tasks of a poll for events that are looked through for restarted runs.
@@ -918,37 +919,43 @@ impl ForgeRepository for GiteaRepository {
             encode_segment(head)
         ));
         let raw: GtCompare = self.http.get_json(&path, &[]).await?;
-        let commits: Vec<Commit> = raw
-            .commits
-            .unwrap_or_default()
-            .into_iter()
-            .map(GtCommit::into_model)
-            .collect();
-        let mut total_additions = 0u64;
-        let mut total_deletions = 0u64;
-        let files = raw
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| {
-                total_additions += f.additions.unwrap_or(0);
-                total_deletions += f.deletions.unwrap_or(0);
-                DiffFile {
-                    path: f.filename,
-                    status: f.status.unwrap_or_else(|| "modified".to_string()),
-                    additions: f.additions.unwrap_or(0),
-                    deletions: f.deletions.unwrap_or(0),
-                    patch: f.patch,
+        let commits = raw.commits.unwrap_or_default();
+        // Forgejo names the files since version 18, without the number of lines.
+        let counted = |f: &GtCompareFile| f.additions.is_some() || f.deletions.is_some();
+        let listed = raw.files.map(|files| {
+            let counted = files.is_empty() || files.iter().any(counted);
+            let files: Vec<DiffFile> = files.into_iter().map(GtCompareFile::into_model).collect();
+            (files, counted)
+        });
+        let (files, counted) = match listed {
+            Some(listed) => listed,
+            None if commits.is_empty() => (Vec::new(), true),
+            None => {
+                // Since Gitea 1.27. Others ignore it and send the same JSON again.
+                let query = [("output", "diff".to_string())];
+                let diff = self.http.get_bytes(&path, &query).await?;
+                let diff = String::from_utf8_lossy(&diff);
+                if diff.starts_with('{') {
+                    (files_of_commits(&commits), false)
+                } else {
+                    (files_of_diff(&diff), true)
                 }
-            })
-            .collect();
-
+            }
+        };
+        let (total_additions, total_deletions) = if counted {
+            let additions = files.iter().map(|f| f.additions).sum();
+            (additions, files.iter().map(|f| f.deletions).sum())
+        } else {
+            let stats = || commits.iter().flat_map(|c| &c.stats);
+            let additions = stats().map(|s| s.additions).sum();
+            (additions, stats().map(|s| s.deletions).sum())
+        };
         Ok(CompareResult {
             base: base.to_string(),
             head: head.to_string(),
             ahead_by: raw.total_commits.or(Some(commits.len() as u64)),
             behind_by: None,
-            commits,
+            commits: commits.into_iter().map(GtCommit::into_model).collect(),
             files,
             total_additions,
             total_deletions,
@@ -1465,16 +1472,7 @@ impl ForgeRepository for GiteaRepository {
         let path = self.repo_path(&format!("/pulls/{number}/files"));
         let query = vec![("limit", "50".to_string())];
         let raw: Vec<GtCompareFile> = self.http.paginate_link(&path, &query, None).await?;
-        Ok(raw
-            .into_iter()
-            .map(|f| DiffFile {
-                path: f.filename,
-                status: f.status.unwrap_or_else(|| "modified".to_string()),
-                additions: f.additions.unwrap_or(0),
-                deletions: f.deletions.unwrap_or(0),
-                patch: f.patch,
-            })
-            .collect())
+        Ok(raw.into_iter().map(GtCompareFile::into_model).collect())
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
@@ -2660,6 +2658,7 @@ impl ForgeOwner for GiteaOwner {
     }
 }
 
+mod compare;
 #[cfg(test)]
 mod tests;
 mod types;
