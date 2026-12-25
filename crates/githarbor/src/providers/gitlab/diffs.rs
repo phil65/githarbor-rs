@@ -9,9 +9,12 @@ use crate::error::Result;
 /// The default size from which GitLab leaves out the diff of a file.
 const MAX_PATCH_BYTES: usize = 200 * 1024;
 
+/// How much of the raw diff is read. That of one merge request can have hundreds of megabytes.
+pub(super) const MAX_RAW_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) struct FileDiff {
     pub(super) file: GlDiff,
-    /// `None` when GitLab left them out and they could not be read otherwise.
+    /// `None` when GitLab left them out and they could not be read otherwise, or not in full.
     pub(super) hunks: Option<String>,
 }
 
@@ -31,20 +34,29 @@ impl GitLabRepository {
             // Without limits, but not known to older versions.
             let path = self.project_path(&format!("/merge_requests/{number}/raw_diffs"));
             self.http
-                .get_text_with_accept(&path, None)
+                .get_text_up_to(&path, MAX_RAW_BYTES)
                 .await
                 .inspect_err(|error| tracing::warn!(number, %error, "diffs left out"))
                 .ok()
         } else {
             None
         };
-        let all = raw.as_deref().map(hunks_by_path);
+        let whole = raw.as_ref().is_some_and(|(_, whole)| *whole);
+        let all = raw.as_ref().map(|(text, whole)| {
+            let end = if *whole {
+                text.len()
+            } else {
+                // The last file may be cut.
+                text.rfind("\ndiff --git ").map_or(0, |at| at + 1)
+            };
+            hunks_by_path(&text[..end])
+        });
         let complete = |file: GlDiff| {
             let hunks = if file.is_left_out() {
                 let found = all.as_ref().and_then(|all| all.get(&file.new_path));
                 found.map(ToString::to_string).or_else(|| {
                     // Nothing in the raw diff either: an empty file or a new mode.
-                    let nothing = all.is_some() && file.collapsed.or(file.too_large).is_none();
+                    let nothing = whole && file.collapsed.or(file.too_large).is_none();
                     nothing.then(String::new)
                 })
             } else {

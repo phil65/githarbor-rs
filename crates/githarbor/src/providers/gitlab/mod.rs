@@ -2449,10 +2449,11 @@ fn aggregate_status(states: &[CommitStatusState]) -> CommitStatusState {
 fn count_diff_lines(patch: &str) -> (u64, u64) {
     let mut adds = 0u64;
     let mut dels = 0u64;
-    for line in patch.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
+    // Older servers write the `---` and `+++` lines, too. In a hunk these are lines of the file.
+    for line in patch.lines().skip_while(|l| !l.starts_with("@@")) {
+        if line.starts_with('+') {
             adds += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             dels += 1;
         }
     }

@@ -1129,6 +1129,35 @@ async fn gitlab_left_out_diffs_are_read_from_the_raw_diff() {
     }
 }
 
+#[test]
+fn lines_that_look_like_a_file_header_are_counted() {
+    let hunk = "@@ -1,2 +1,2 @@\n--- old\n-x\n+++ new\n+++i;\n";
+    assert_eq!(count_diff_lines(hunk), (2, 2));
+    let with_header = format!("--- a/f\n+++ b/f\n{hunk}");
+    assert_eq!(count_diff_lines(&with_header), (2, 2));
+}
+
+#[tokio::test]
+async fn gitlab_raw_diffs_are_read_up_to_a_limit() {
+    let server = MockServer::start().await;
+    let head = |name: &str| format!("diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n");
+    let mut text = head("big.rs") + "@@ -1 +1 @@\n-c\n+d\n" + &head("huge.json");
+    text.push_str("@@ -0,0 +1,2 @@\n+a\n+");
+    text.push_str(&"b".repeat(super::diffs::MAX_RAW_BYTES));
+    Mock::given(method("GET"))
+        .and(path("/projects/g%2Fr/merge_requests/7/raw_diffs"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(text))
+        .mount(&server)
+        .await;
+    let repo = repo_with_left_out_diffs(&server, true, false).await;
+    let files = repo.list_pr_files(7).await.unwrap();
+    let patches: Vec<_> = files.iter().map(|f| f.patch.as_deref()).collect();
+    let small = Some("@@ -1 +1 @@\n-a\n+b\n");
+    assert_eq!(patches, [small, Some("@@ -1 +1 @@\n-c\n+d\n"), None]);
+    let diff = repo.get_pr_diff(7).await.unwrap();
+    assert_eq!(diff.matches("# diff left out by GitLab").count(), 1);
+}
+
 #[tokio::test]
 async fn gitlab_diffs_that_cannot_be_read_are_marked() {
     for says_so in [true, false] {
