@@ -2182,6 +2182,7 @@ impl GitLabOwner {
                 description
                 visibility
                 archived
+                isForked
                 webUrl
                 httpUrlToRepo
                 starCount
@@ -2261,11 +2262,13 @@ impl GitLabOwner {
         let mut matched_root = false;
 
         loop {
+            // The first page can be all forks: don't go on in tiny pages.
+            let first = if cursor.is_none() { page_size } else { 20 };
             let payload = serde_json::json!({
                 "query": query,
                 "variables": {
                     "fullPath": self.owner_ref.name,
-                    "first": page_size,
+                    "first": first,
                     "after": cursor,
                 }
             });
@@ -2308,6 +2311,9 @@ impl GitLabOwner {
                         attribute_graphql_errors(errors, root, index, &mut summary.warnings);
                     }
                     if !opts.include_archived && summary.info.archived {
+                        continue;
+                    }
+                    if opts.exclude_forks && summary.info.fork {
                         continue;
                     }
                     summaries.push(summary);
@@ -2555,7 +2561,10 @@ fn parse_gitlab_gql_project_summary(
             .get("archived")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        fork: false,
+        fork: node
+            .get("isForked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         stars: node.get("starCount").and_then(|v| v.as_u64()).unwrap_or(0),
         forks: node.get("forksCount").and_then(|v| v.as_u64()).unwrap_or(0),
         open_issues_count: open_issue_count,
