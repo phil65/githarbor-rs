@@ -42,6 +42,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages of up to 5000 listed commits for every word of the query. It is an error when these do not have
   as many matches as `limit` asks for and there are more commits.
 - GitHub, Gitea, Forgejo: `get_branch` needs a second request, for the default branch.
+- GitHub: `create_branch` needs a second request unless `base_commit` is a full SHA.
+- Gitea, Forgejo: `add_pr_review_comment` reads the review once more for the id. If that fails, the error is
+  `PartialReview`, although the comment was posted. `list_pr_review_threads` has one thread per review and
+  line, so there can be more.
+- GitLab: `list_repository_summaries` leaves out forks unless `exclude_forks` is false, which is not the
+  default.
+- GitLab: `list_pr_files` gives no `patch` for left-out files over 200 KB, only counts. `get_pr_diff` contains
+  them, as long as the raw diff has less than 32 MB, and can be much larger than before.
 
 ## [0.15.0] - 2026-12-24
 
