@@ -1,5 +1,5 @@
 use super::*;
-use crate::open_url;
+use crate::{DiffSide, open_url};
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -772,6 +772,103 @@ async fn review_threads_are_answered_and_resolved() {
     repo.resolve_pr_review_thread(2, "99", false).await.unwrap();
 }
 
+/// The answer to the POST is the review 41. What it holds is read afterwards.
+async fn posted_review(
+    comment: CreatePullRequestReviewComment,
+    listed: ResponseTemplate,
+) -> crate::Result<crate::Comment> {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
+    Mock::given(method("POST"))
+        .and(path(reviews))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41, "state": "COMMENT", "body": "", "user": { "login": "phil65" },
+            "submitted_at": "2026-01-01T00:00:00Z", "html_url": "https://codeberg.org/r#41"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{reviews}/41/comments")))
+        .respond_with(listed)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(format!("{}/api/v1", server.uri()))
+        .with_token("gtok")
+        .with_max_retries(0);
+    let repo = crate::open("https://codeberg.org/phil65/repo", opts).unwrap();
+    repo.add_pr_review_comment(&comment).await
+}
+
+fn line_comment(line: u64, side: DiffSide) -> CreatePullRequestReviewComment {
+    CreatePullRequestReviewComment {
+        number: 2,
+        commit_id: "c0ffee".into(),
+        path: "a.rs".into(),
+        body: "why?".into(),
+        line,
+        side,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_line_comment_has_its_own_id_not_the_one_of_the_review() {
+    let entry = |id: u64, path: &str, body: &str, new: u64, old: u64| {
+        serde_json::json!({
+            "id": id, "path": path, "body": body, "position": new, "original_position": old,
+            "pull_request_review_id": 41, "user": { "login": "phil65" }, "resolver": null,
+            "created_at": "2026-01-01T00:00:00Z", "html_url": format!("https://x/#{id}")
+        })
+    };
+    // Pending comments of the author are published with it, the same text on the same line too.
+    let listed = serde_json::json!([
+        entry(907, "a.rs", "why?", 3, 0),
+        entry(905, "a.rs", "why?", 3, 0),
+        entry(908, "a.rs", "why?", 0, 3),
+        entry(909, "a.rs", "other", 3, 0),
+        entry(910, "b.rs", "why?", 3, 0),
+        entry(911, "a.rs", "why?", 4, 0),
+    ]);
+    for (side, id) in [(DiffSide::New, "907"), (DiffSide::Old, "908")] {
+        let listed = ResponseTemplate::new(200).set_body_json(&listed);
+        let comment = posted_review(line_comment(3, side), listed).await.unwrap();
+        assert_eq!((comment.id.as_str(), comment.body.as_str()), (id, "why?"));
+        assert_eq!(comment.url, Some(format!("https://x/#{id}")));
+        assert_eq!(comment.author.username, "phil65");
+    }
+}
+
+#[tokio::test]
+async fn the_only_line_comment_of_the_review_is_the_posted_one() {
+    let stored = serde_json::json!({
+        "id": 907, "path": "a.rs", "body": "why?\n\nadded by a filter", "position": 3,
+        "original_position": 0, "user": { "login": "phil65" }, "resolver": null,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let listed = ResponseTemplate::new(200).set_body_json(serde_json::json!([stored]));
+    let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+    assert_eq!(sent.unwrap().id, "907");
+}
+
+#[tokio::test]
+async fn a_line_comment_with_an_unknown_id_is_reported_as_posted() {
+    for listed in [
+        ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+        ResponseTemplate::new(500),
+    ] {
+        let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+        let error = sent.unwrap_err();
+        assert!(
+            matches!(&error, Error::PartialReview { posted, unknown: 1, total: 1, .. }
+                if posted.is_empty()),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("which was posted"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn servers_without_the_thread_routes_are_told_from_unknown_threads() {
     // version, whether it can resolve, whether it can reply
@@ -1182,4 +1279,123 @@ async fn gitea_summaries_say_what_could_not_be_read() {
         warnings[0].starts_with("pull requests unavailable: rate limit exceeded"),
         "{warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn a_resolved_thread_does_not_hide_another_one_with_its_line_number() {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
+    // The answer carries the id of the review that it answers, and no resolver.
+    let entry = |id: u64, new: u64, old: u64, resolved: bool| {
+        serde_json::json!({
+            "id": id, "path": "a.rs", "body": "x", "position": new, "original_position": old,
+            "resolver": resolved.then(|| serde_json::json!({ "login": "me" })),
+            "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let listed = [
+        (
+            10,
+            serde_json::json!([
+                entry(100, 5, 0, true),
+                entry(101, 5, 0, false),
+                entry(102, 0, 5, false),
+            ]),
+        ),
+        (11, serde_json::json!([entry(110, 5, 0, false)])),
+    ];
+    Mock::given(method("GET"))
+        .and(path(reviews))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([{ "id": 10 }, { "id": 11 }])),
+        )
+        .mount(&server)
+        .await;
+    for (review, comments) in listed {
+        Mock::given(method("GET"))
+            .and(path(format!("{reviews}/{review}/comments")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+            .mount(&server)
+            .await;
+    }
+    let threads = thread_repo(&server)
+        .list_pr_review_threads(2)
+        .await
+        .unwrap();
+    let mut found: Vec<(&str, Option<u64>, usize, bool)> = threads
+        .iter()
+        .map(|t| (t.id.as_str(), t.line, t.comments.len(), t.is_resolved))
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            ("100", Some(5), 2, true),
+            ("102", Some(5), 1, false),
+            ("110", Some(5), 1, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn issues_without_the_label_are_no_matches() {
+    let server = MockServer::start().await;
+    let issue = |number: u64, labels: &[&str]| {
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|name| serde_json::json!({ "id": 1, "name": name }))
+            .collect();
+        serde_json::json!({ "number": number, "title": "T", "state": "open", "labels": labels })
+    };
+    // The server knows none of the labels, so it lists all issues.
+    let issues = "/api/v1/repos/phil65/repo/issues";
+    let next = format!("<{}{issues}?page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(issues))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            issue(3, &["Org/Bug", "ui"]),
+            issue(4, &["org/bug"])
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(issues))
+        .and(query_param("type", "issues"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next.as_str())
+                .set_body_json(serde_json::json!([issue(1, &[]), issue(2, &["ui"])])),
+        )
+        .mount(&server)
+        .await;
+    let repo = thread_repo(&server);
+    for (labels, limit, expected) in [
+        (vec![], None, vec![1, 2, 3, 4]),
+        (vec!["typo"], None, vec![]),
+        (vec!["org/bug"], None, vec![3, 4]),
+        (vec!["org/bug"], Some(1), vec![3]),
+        (vec!["org/bug", "ui"], None, vec![3]),
+        (vec!["org/bug, ui"], None, vec![3]),
+        (vec![""], None, vec![1, 2, 3, 4]),
+    ] {
+        let labels: Vec<String> = labels.into_iter().map(String::from).collect();
+        let opts = ListIssuesOpts {
+            labels: labels.clone(),
+            limit,
+            ..Default::default()
+        };
+        let search = SearchIssuesOpts {
+            labels: labels.clone(),
+            limit,
+            ..Default::default()
+        };
+        let listed = repo.list_issues(&opts).await.unwrap();
+        let found = repo.search_issues("T", &search).await.unwrap();
+        for issues in [listed, found] {
+            let numbers: Vec<u64> = issues.iter().map(|i| i.number).collect();
+            assert_eq!(numbers, expected, "{labels:?}");
+        }
+    }
 }

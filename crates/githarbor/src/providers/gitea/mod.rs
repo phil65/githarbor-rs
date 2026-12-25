@@ -368,6 +368,21 @@ impl GiteaRepository {
     }
 }
 
+/// Whether an issue has all of these labels. The server leaves out those that the repository does not
+/// have, a misspelled one or one of the organization, and then lists issues without them.
+fn has_labels(issue: &GtIssue, wanted: &[String]) -> bool {
+    let has = |name: &str| {
+        // Some databases compare names without case.
+        let name = name.trim().to_lowercase();
+        let mut labels = issue.labels.iter().flatten();
+        name.is_empty() || labels.any(|label| label.name.trim().to_lowercase() == name)
+    };
+    // The server takes one list separated by commas.
+    wanted
+        .iter()
+        .all(|name| has(name) || name.split(',').all(has))
+}
+
 /// A comment of a review. Its two line fields are named like GitHub's diff positions, but hold line
 /// numbers.
 fn line_comment(comment: &ReviewLineComment) -> serde_json::Value {
@@ -437,7 +452,25 @@ struct GtReviewComment {
     resolver: Option<serde_json::Value>,
 }
 
+/// Side of a diff.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Side {
+    Old,
+    New,
+}
+
+/// Number of a line, and the file it counts in.
+type DiffLine = (u64, Side);
+
 impl GtReviewComment {
+    /// Of the two fields, the one for the other side is 0.
+    fn line(&self) -> Option<DiffLine> {
+        let given = |line: Option<u64>| line.filter(|&n| n > 0);
+        given(self.position)
+            .map(|line| (line, Side::New))
+            .or_else(|| given(self.original_position).map(|line| (line, Side::Old)))
+    }
+
     fn into_model(self, reply_to: Option<String>) -> Comment {
         Comment {
             id: self.id.to_string(),
@@ -472,6 +505,47 @@ impl GiteaRepository {
         }
         let server: Version = self.http.get_json("/version", &[]).await?;
         Ok(server.version)
+    }
+
+    /// The line comment that was just posted as the `review` at this path. The answer to the POST is
+    /// the review, which has another id than the comment.
+    async fn posted_line_comment(
+        &self,
+        review: &str,
+        comment: &ReviewLineComment,
+    ) -> Result<Comment> {
+        let listed: Result<Vec<GtReviewComment>> =
+            self.http.get_json(&format!("{review}/comments"), &[]).await;
+        let first = comment.range_start().unwrap_or(comment.line);
+        let line = if comment.is_old_side() {
+            (first, Side::Old)
+        } else {
+            (first, Side::New)
+        };
+        let found = listed.map(|listed| {
+            // Pending comments of the same author are published with it, and this one is the newest.
+            let same = |c: &GtReviewComment| {
+                c.path.as_deref() == Some(comment.path.as_str())
+                    && c.line() == Some(line)
+                    && c.body.trim() == comment.body.trim()
+            };
+            // The only one is it, also when the server stored its text or path in another form.
+            if listed.len() == 1 {
+                return listed.into_iter().next();
+            }
+            listed.into_iter().filter(same).max_by_key(|c| c.id)
+        });
+        let problem = match found {
+            Ok(Some(posted)) => return Ok(posted.into_model(None)),
+            Ok(None) => "the review does not list it".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let mut written = Written::of(std::slice::from_ref(comment));
+        written.unknown = 1;
+        Err(written.fail(Error::Decode {
+            context: "the id of the line comment, which was posted".into(),
+            message: problem,
+        }))
     }
 
     /// An older server answers 404 for a route it does not have, as for an unknown comment.
@@ -1148,7 +1222,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &query, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &query, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -1170,7 +1246,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &params, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &params, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -1410,10 +1488,6 @@ impl ForgeRepository for GiteaRepository {
         #[derive(Deserialize)]
         struct ReviewResp {
             id: u64,
-            body: Option<String>,
-            user: Option<GtUser>,
-            submitted_at: Option<DateTime<Utc>>,
-            html_url: Option<String>,
         }
         let comment = req.line_comment();
         self.check_ranges(std::slice::from_ref(&comment)).await?;
@@ -1423,19 +1497,9 @@ impl ForgeRepository for GiteaRepository {
             event: "COMMENT",
             comments: [line_comment(&comment)],
         };
-        let resp: ReviewResp = self.http.post_json(&path, &body).await?;
-        Ok(Comment {
-            id: resp.id.to_string(),
-            body: resp
-                .body
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| req.body.clone()),
-            author: resp.user.map(GtUser::into_model).unwrap_or_else(ghost_user),
-            created_at: resp.submitted_at.unwrap_or_else(Utc::now),
-            updated_at: None,
-            reply_to: None,
-            url: resp.html_url,
-        })
+        let review: ReviewResp = self.http.post_json(&path, &body).await?;
+        self.posted_line_comment(&format!("{path}/{}", review.id), &comment)
+            .await
     }
 
     /// The forge does not refuse a review of an older commit (it marks an approval as stale), so
@@ -2225,7 +2289,10 @@ impl ForgeRepository for GiteaRepository {
             .http
             .paginate_link(&reviews_path, &[("limit", "50".to_string())], None)
             .await?;
-        let mut grouped: BTreeMap<(Option<String>, Option<u64>), ReviewThread> = BTreeMap::new();
+        // As the forge groups them: answers belong to the review of what they answer. Its next review
+        // of the same line starts another thread.
+        let mut grouped: BTreeMap<(Option<String>, Option<DiffLine>, u64), ReviewThread> =
+            BTreeMap::new();
         for rev in reviews {
             let comments_path =
                 self.repo_path(&format!("/pulls/{number}/reviews/{}/comments", rev.id));
@@ -2235,13 +2302,8 @@ impl ForgeRepository for GiteaRepository {
                 Err(e) => return Err(e),
             };
             for item in items {
-                // Gitea serializes `position: 0` for comments on deleted/old lines; ignore 0 so we
-                // fall back to `original_position`.
-                let line = item
-                    .position
-                    .filter(|&n| n > 0)
-                    .or_else(|| item.original_position.filter(|&n| n > 0));
-                let key = (item.path.clone(), line);
+                let line = item.line();
+                let key = (item.path.clone(), line, rev.id);
                 let is_resolved = item.resolver.is_some();
                 let id = item.id.to_string();
                 let path = item.path.clone();
@@ -2249,13 +2311,14 @@ impl ForgeRepository for GiteaRepository {
                 grouped
                     .entry(key)
                     .and_modify(|t| {
+                        // Only the comment that was resolved says so, not its answers.
                         t.is_resolved = t.is_resolved || is_resolved;
                         t.comments.push(comment.clone());
                     })
                     .or_insert_with(|| ReviewThread {
                         id,
                         path,
-                        line,
+                        line: line.map(|(number, _)| number),
                         is_resolved,
                         is_outdated: false,
                         comments: vec![comment],
