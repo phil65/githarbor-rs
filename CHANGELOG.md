@@ -7,7 +7,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- TanStack Source: `Issue.milestone`. (#40)
+- `CommitStatus` of GitCafe lists workflow runs without a job, for example one that waits for an approval.
+  They count as pending, or as failed if they could not start; the commit was green before. (#39)
+
 ### Fixed
+- `create_repository` created the repository in the caller's own account when the owner was another user, or
+  a group or organization that could not be found. It is an error now. (#5)
+- `create_pr_from_diff` and `create_pr_from_local_diff` left out pure renames and empty files without a
+  message. They are part of the pull request now; binary files, copies, symbolic links, submodules and
+  changes of the mode alone are an error. (#7)
+- `local_diff` has the mode of new and deleted files, without which `git apply` refused the diff. Binary
+  files, empty files and symbolic links are in it, too. (#38)
+- GitHub, GitLab: `list_repository_summaries` stopped at 300 repositories. (#9)
+- GitHub: a recursive `list_tree` returned the part of a large tree that GitHub sends as if it was all. It
+  now reads the rest, with up to 100 requests, or fails. (#10)
+- GitHub: `compare_branches` returns all commits, not only the first 250. GitHub still gives at most 300
+  files. (#11)
+- GitCafe: `get_pr_diff` has a line for files whose changes GitCafe leaves out. They looked unchanged. (#39)
 - Gitea, Forgejo: `add_pr_review_comment` returned the id of the review around the new comment instead of
   its own, so that a later edit, reaction or reply failed or hit another comment. (#18)
 - Gitea, Forgejo: `list_pr_review_threads` merged threads on the same line number, of both sides of the
@@ -36,6 +54,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   none, gives `None` as their `patch`. (#29)
 
 ### Changed
+- `create_repository` needs another request, for the name of the user, unless the owner is an organization.
 - Rust: lines of `parse_unified_diff` keep the `\r` of a CRLF line ending. `apply_hunks` still applies them
   to files with either ending.
 - `search_commits` for a `path`, and on GitHub for a `branch` other than the default one, searches the
