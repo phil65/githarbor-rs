@@ -54,6 +54,19 @@ where
     })
 }
 
+/// Decode the title of an item's milestone, an object or `null`.
+fn milestone_title<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw
+        .as_ref()
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
 fn non_empty(s: Option<String>) -> Option<String> {
     s.filter(|v| !v.is_empty())
 }
@@ -669,6 +682,8 @@ pub(super) struct SrcIssue {
     pub(super) labels: Vec<String>,
     #[serde(default = "Vec::new", deserialize_with = "nullable")]
     assignees: Vec<SrcPerson>,
+    #[serde(default, deserialize_with = "milestone_title")]
+    milestone: Option<String>,
     /// Only in list rows.
     #[serde(default, deserialize_with = "nullable")]
     pub(super) comments: u64,
@@ -719,7 +734,7 @@ impl SrcIssue {
                 .map(|a| site.user(&a.into_login()))
                 .collect(),
             labels: self.labels.into_iter().map(label).collect(),
-            milestone: None,
+            milestone: non_empty(self.milestone),
             comments_count: self.comments,
             created_at: self.created_at,
             updated_at: self.updated_at,

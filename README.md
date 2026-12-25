@@ -508,8 +508,9 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
 - The id of a CI job is `<run id>/<job key>`.
 - `stars` and `open_issues_count` are always 0, `forks` is 0 in lists: the API does not tell.
 
-Languages, contributors, milestones, branch comparison and changing the base of a pull request are
-not available in the API and return `NotSupported`.
+Languages, contributors, branch comparison and changing the base of a pull request are not available
+in the API and return `NotSupported`. So do listing and creating milestones, which githarbor does not
+support here yet; an issue names its milestone.
 
 <!-- --8<-- [end:tanstack-source] -->
 

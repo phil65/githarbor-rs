@@ -1183,13 +1183,14 @@ async fn lists_issues_over_all_pages() {
     last["assignees"] = Value::Null;
     last["state"] = json!("closed");
     last["closedAt"] = json!(1797077352902_i64);
+    last["milestone"] = Value::Null;
+    let mut first = issue_row(5);
+    first["milestone"] = json!({ "number": 2, "title": "v2.0" });
     Mock::given(method("GET"))
         .and(path(route.clone()))
         .and(query_param("state", "all"))
         .and(query_param_is_missing("cursor"))
-        .respond_with(ok(
-            json!({ "items": [issue_row(5), issue_row(4)], "next": "4" }),
-        ))
+        .respond_with(ok(json!({ "items": [first, issue_row(4)], "next": "4" })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1214,6 +1215,9 @@ async fn lists_issues_over_all_pages() {
         issues[0].url,
         Some(format!("{}/@TanStack/ai/issues/5", server.uri()))
     );
+    assert_eq!(issues[0].milestone.as_deref(), Some("v2.0"));
+    assert_eq!(issues[1].milestone, None);
+    assert_eq!(issues[2].milestone, None);
     assert_eq!(issues[2].author, None);
     assert_eq!(issues[2].state, IssueState::Closed);
     assert_eq!(repo.list_issues(&all(Some(2))).await.unwrap().len(), 2);
