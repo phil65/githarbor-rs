@@ -1670,3 +1670,72 @@ async fn github_summaries_paginate_past_300_repositories() {
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
 }
+
+#[tokio::test]
+async fn github_create_repository_rejects_other_user_and_allows_self_case_insensitively() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "bob",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/Alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "alice/tool",
+            "owner": {"login": "alice"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://github.com/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Another user must be rejected without calling POST /user/repos.
+    let other = crate::open_owner("https://github.com/bob", opts.clone()).unwrap();
+    let err = other.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Validation(_) | Error::NotFound(_)),
+        "{err:?}"
+    );
+
+    // The authenticated user (case-insensitive) succeeds via POST /user/repos.
+    let myself = crate::open_owner("https://github.com/Alice", opts).unwrap();
+    let created = myself.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "alice/tool");
+}

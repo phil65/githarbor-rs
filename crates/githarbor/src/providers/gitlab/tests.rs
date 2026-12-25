@@ -689,6 +689,15 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 1,
+            "username": "alice"
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/projects"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -1353,4 +1362,106 @@ async fn gitlab_summaries_paginate_past_300_repositories() {
         .unwrap();
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
+}
+
+#[tokio::test]
+async fn gitlab_create_repository_rejects_missing_group_or_other_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme-crop"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/Alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 42,
+            "full_path": "acme",
+            "name": "Acme"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 7,
+            "username": "alice"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "alice/tool",
+            "namespace": {"full_path": "alice"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public",
+            "namespace_id": 42
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "acme/tool",
+            "namespace": {"full_path": "acme"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/acme/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Missing group must be rejected without calling POST /projects.
+    let typo = crate::open_owner("https://gitlab.com/acme-crop", opts.clone()).unwrap();
+    let err = typo.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Validation(_)),
+        "{err:?}"
+    );
+
+    // Authenticated user (case-insensitive) succeeds.
+    let myself = crate::open_owner("https://gitlab.com/Alice", opts.clone()).unwrap();
+    myself.create_repository(&req).await.unwrap();
+
+    // Existing group succeeds with its namespace_id.
+    let group = crate::open_owner("https://gitlab.com/acme", opts).unwrap();
+    group.create_repository(&req).await.unwrap();
 }

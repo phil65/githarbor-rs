@@ -499,6 +499,14 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "forgejo"
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/user/repos"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -1040,4 +1048,93 @@ async fn gitea_summaries_say_what_could_not_be_read() {
         warnings[0].starts_with("pull requests unavailable: rate limit exceeded"),
         "{warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn gitea_create_repository_rejects_missing_org_or_other_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/acme-crop"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/Alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/myorg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "myorg",
+            "full_name": "My Org"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "alice/tool",
+            "owner": {"login": "alice"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://codeberg.org/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/orgs/myorg/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "myorg/tool",
+            "owner": {"login": "myorg"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://codeberg.org/myorg/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("gt_tok");
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Missing org must be rejected without calling POST /user/repos.
+    let typo = crate::open_owner("https://codeberg.org/acme-crop", opts.clone()).unwrap();
+    let err = typo.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Validation(_)),
+        "{err:?}"
+    );
+
+    // Authenticated user (case-insensitive) succeeds via POST /user/repos.
+    let myself = crate::open_owner("https://codeberg.org/Alice", opts.clone()).unwrap();
+    let created = myself.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "alice/tool");
+
+    // Existing org succeeds via POST /orgs/myorg/repos.
+    let org = crate::open_owner("https://codeberg.org/myorg", opts).unwrap();
+    let created = org.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "myorg/tool");
 }

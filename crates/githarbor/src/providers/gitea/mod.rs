@@ -2537,7 +2537,16 @@ impl ForgeOwner for GiteaOwner {
         let org_check = format!("/orgs/{}", encode_segment(&self.owner_ref.name));
         let endpoint = match self.http.get_json::<GtOrg>(&org_check, &[]).await {
             Ok(_) => format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name)),
-            Err(Error::NotFound(_)) => "/user/repos".to_string(),
+            Err(Error::NotFound(_)) => {
+                let me: GtUser = self.http.get_json("/user", &[]).await?;
+                if !me.login.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "Gitea organization '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.login
+                    )));
+                }
+                "/user/repos".to_string()
+            }
             Err(e) => return Err(e),
         };
         let raw: GtRepo = self.http.post_json(&endpoint, &body).await?;

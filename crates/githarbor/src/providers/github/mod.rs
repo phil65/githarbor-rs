@@ -2961,6 +2961,13 @@ impl ForgeOwner for GitHubOwner {
         let endpoint = if user.kind.as_deref() == Some("Organization") {
             format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name))
         } else {
+            let me: GhUser = self.http.get_json("/user", &[]).await?;
+            if !me.login.eq_ignore_ascii_case(&self.owner_ref.name) {
+                return Err(Error::Validation(format!(
+                    "cannot create repository under user '{}': authenticated as '{}'",
+                    self.owner_ref.name, me.login
+                )));
+            }
             "/user/repos".to_string()
         };
         let raw: GhRepo = self.http.post_json(&endpoint, &body).await?;

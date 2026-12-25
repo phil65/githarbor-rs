@@ -2417,8 +2417,20 @@ impl ForgeOwner for GitLabOwner {
         }
         let group_path = format!("/groups/{}", encode_gitlab_segment(&self.owner_ref.name));
         let namespace_id = match self.http.get_json::<GlGroup>(&group_path, &[]).await {
-            Ok(group) => group.id,
-            Err(Error::NotFound(_)) => None,
+            Ok(group) => Some(group.id.ok_or_else(|| Error::Decode {
+                context: format!("GitLab group '{}'", self.owner_ref.name),
+                message: "missing group id".to_string(),
+            })?),
+            Err(Error::NotFound(_)) => {
+                let me: GlUser = self.http.get_json("/user", &[]).await?;
+                if !me.username.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "GitLab group '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.username
+                    )));
+                }
+                None
+            }
             Err(e) => return Err(e),
         };
         let body = Body {
