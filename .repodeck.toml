@@ -30,7 +30,7 @@ type = "http-schema"
 url = "https://git.cafe/api/openapi/json"
 format = "openapi"
 normalize_json = false
-pin_sha256 = "1ac75243020aedbf8d927497fa5fa0f3101433da949558f6b0f100a8563dd41d"
+pin_sha256 = "817f497252c65a14c998f12055d80bde40f0a89799022c2bdf603dfc8bb0aff6"
 code = ["crates/githarbor/src/providers/gitcafe/"]
 
 [[watch]]
