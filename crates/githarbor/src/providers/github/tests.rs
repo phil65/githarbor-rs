@@ -2335,3 +2335,25 @@ async fn github_a_commit_has_all_pages_of_its_files() {
     assert_eq!(commit.files_changed[609], "3/9");
     assert_eq!(commit.stats.unwrap().additions, 610);
 }
+
+#[tokio::test]
+async fn github_a_submodule_is_no_empty_file() {
+    let server = MockServer::start().await;
+    Mock::given(path("/repos/o/r/contents/lib"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": "submodule", "submodule_git_url": "https://github.com/o/lib.git",
+            "size": 0, "name": "lib", "path": "lib", "sha": "abc", "download_url": null
+        })))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let error = repo.get_file("lib", None).await.unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("https://github.com/o/lib.git"),
+        "{error}"
+    );
+}

@@ -1022,6 +1022,15 @@ impl ForgeRepository for GitHubRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: GhContentFile = self.http.get_json(&api_path, &query).await?;
+        if raw.kind.as_deref() == Some("submodule") || raw.submodule_git_url.is_some() {
+            return Err(Error::Validation(format!(
+                "'{path}' is a submodule, not a file: commit {} of {}",
+                raw.sha,
+                raw.submodule_git_url
+                    .as_deref()
+                    .unwrap_or("another repository")
+            )));
+        }
         let has_inline_base64 = raw.encoding.as_deref() != Some("none")
             && raw
                 .content

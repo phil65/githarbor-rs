@@ -428,6 +428,9 @@ pub(super) struct GhCompareFile {
 
 #[derive(Deserialize)]
 pub(super) struct GhContentFile {
+    #[serde(rename = "type")]
+    pub(super) kind: Option<String>,
+    pub(super) submodule_git_url: Option<String>,
     pub(super) path: String,
     pub(super) sha: String,
     pub(super) size: Option<u64>,
