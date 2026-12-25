@@ -232,6 +232,37 @@ impl GitHubRepository {
         })
     }
 
+    /// Send a request about a comment. On pull requests, the comments on lines of the diff have a list
+    /// and ids of their own, which is tried when the other one does not have the comment.
+    async fn on_comment<T, F>(
+        &self,
+        number: u64,
+        comment_id: &str,
+        is_pr: bool,
+        send: impl Fn(String) -> F + Send,
+    ) -> Result<T>
+    where
+        T: Send,
+        F: Future<Output = Result<T>> + Send,
+    {
+        #[derive(Deserialize)]
+        struct ReviewComment {
+            pull_request_url: String,
+        }
+        let id = encode_segment(comment_id);
+        let sent = send(self.repo_path(&format!("/issues/comments/{id}"))).await;
+        if !is_pr || !matches!(sent, Err(Error::NotFound(_))) {
+            return sent;
+        }
+        let path = self.repo_path(&format!("/pulls/comments/{id}"));
+        match self.http.get_json::<ReviewComment>(&path, &[]).await {
+            Ok(found) if found.pull_request_url.ends_with(&format!("/{number}")) => {
+                send(path).await
+            }
+            _ => sent,
+        }
+    }
+
     fn repo_path(&self, suffix: &str) -> String {
         format!(
             "/repos/{}/{}{suffix}",
@@ -1994,18 +2025,27 @@ impl ForgeRepository for GitHubRepository {
         comment_id: &str,
         body: &str,
     ) -> Result<Comment> {
-        self.update_issue_comment(number, comment_id, body).await
+        let body = &serde_json::json!({ "body": body });
+        let raw: GhComment = self
+            .on_comment(number, comment_id, true, |path| async move {
+                self.http.patch_json(&path, body).await
+            })
+            .await?;
+        Ok(raw.into_model())
     }
 
     async fn delete_pr_comment(&self, number: u64, comment_id: &str) -> Result<()> {
-        self.delete_issue_comment(number, comment_id).await
+        self.on_comment(number, comment_id, true, |path| async move {
+            self.http.delete(&path).await
+        })
+        .await
     }
 
     async fn list_comment_reactions(
         &self,
-        _number: u64,
+        number: u64,
         comment_id: &str,
-        _is_pr: bool,
+        is_pr: bool,
     ) -> Result<Vec<Reaction>> {
         #[derive(Deserialize)]
         struct GhReaction {
@@ -2014,12 +2054,13 @@ impl ForgeRepository for GitHubRepository {
             user: Option<GhUser>,
             created_at: Option<DateTime<Utc>>,
         }
-        let path = self.repo_path(&format!(
-            "/issues/comments/{}/reactions",
-            encode_segment(comment_id)
-        ));
-        let query = vec![("per_page", "100".to_string())];
-        let raw: Vec<GhReaction> = self.http.paginate_link(&path, &query, None).await?;
+        let query = &[("per_page", "100".to_string())];
+        let raw: Vec<GhReaction> = self
+            .on_comment(number, comment_id, is_pr, |comment| async move {
+                let path = format!("{comment}/reactions");
+                self.http.paginate_link(&path, query, None).await
+            })
+            .await?;
         Ok(raw
             .into_iter()
             .map(|r| Reaction {
@@ -2033,10 +2074,10 @@ impl ForgeRepository for GitHubRepository {
 
     async fn add_comment_reaction(
         &self,
-        _number: u64,
+        number: u64,
         comment_id: &str,
         content: &str,
-        _is_pr: bool,
+        is_pr: bool,
     ) -> Result<Reaction> {
         #[derive(Serialize)]
         struct Body {
@@ -2049,18 +2090,14 @@ impl ForgeRepository for GitHubRepository {
             user: Option<GhUser>,
             created_at: Option<DateTime<Utc>>,
         }
-        let path = self.repo_path(&format!(
-            "/issues/comments/{}/reactions",
-            encode_segment(comment_id)
-        ));
+        let body = &Body {
+            content: normalize_reaction_content(content),
+        };
         let raw: GhReaction = self
-            .http
-            .post_json(
-                &path,
-                &Body {
-                    content: normalize_reaction_content(content),
-                },
-            )
+            .on_comment(number, comment_id, is_pr, |comment| async move {
+                let path = format!("{comment}/reactions");
+                self.http.post_json(&path, body).await
+            })
             .await?;
         Ok(Reaction {
             id: Some(raw.id.to_string()),
@@ -2107,12 +2144,12 @@ impl ForgeRepository for GitHubRepository {
                 Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
             })?
         };
-        let path = self.repo_path(&format!(
-            "/issues/comments/{}/reactions/{}",
-            encode_segment(comment_id),
-            encode_segment(&reaction_id)
-        ));
-        self.http.delete(&path).await
+        let reaction_id = &encode_segment(&reaction_id);
+        self.on_comment(number, comment_id, is_pr, |comment| async move {
+            let path = format!("{comment}/reactions/{reaction_id}");
+            self.http.delete(&path).await
+        })
+        .await
     }
 
     async fn list_pr_review_threads(&self, number: u64) -> Result<Vec<ReviewThread>> {
