@@ -359,6 +359,7 @@ impl Workspace {
         }
 
         let mut out = String::new();
+        let mut line_endings = None;
         for path in paths {
             let old_bytes = match head_tree {
                 Some(ref tree) => read_blob_at_path(tree, &path)?,
@@ -366,7 +367,13 @@ impl Workspace {
             };
             let full_path = self.root.join(&path);
             let new_bytes = if full_path.is_file() {
-                Some(std::fs::read(&full_path)?)
+                let bytes = std::fs::read(&full_path)?;
+                if bytes.contains(&b'\r') {
+                    let line_endings = line_endings.get_or_insert_with(|| LineEndings::of(&repo));
+                    Some(line_endings.of_commit(&path, bytes))
+                } else {
+                    Some(bytes)
+                }
             } else {
                 None
             };
@@ -467,6 +474,83 @@ impl Workspace {
                 draft: req.draft,
             })
             .await
+    }
+}
+
+/// Git's rules for the line endings of files in the working tree (`core.autocrlf`, `.gitattributes`).
+struct LineEndings<'repo> {
+    repo: &'repo gix::Repository,
+    /// `None` when the rules cannot be read.
+    rules: Option<LineEndingRules>,
+}
+
+struct LineEndingRules {
+    pipeline: gix::filter::plumbing::Pipeline,
+    attributes: gix::worktree::Stack,
+    index: gix::worktree::IndexPersistedOrInMemory,
+}
+
+impl<'repo> LineEndings<'repo> {
+    fn of(repo: &'repo gix::Repository) -> Self {
+        let rules = || -> gix::Result<LineEndingRules> {
+            let mut options = gix::filter::Pipeline::options(repo)?;
+            // Only what Git does itself. A driver is another program, and may store the content
+            // elsewhere (LFS).
+            options.drivers.clear();
+            options.crlf_roundtrip_check =
+                gix::filter::plumbing::pipeline::CrlfRoundTripCheck::Skip;
+            let (pipeline, index) = repo.filter_pipeline(None)?;
+            let (_, attributes) = pipeline.into_parts();
+            let context = Default::default();
+            Ok(LineEndingRules {
+                pipeline: gix::filter::plumbing::Pipeline::new(
+                    context,
+                    repo.object_hash(),
+                    options,
+                ),
+                attributes,
+                index,
+            })
+        };
+        Self {
+            repo,
+            rules: rules().ok(),
+        }
+    }
+
+    /// The content that Git would commit for the file with these `bytes`.
+    fn of_commit(&mut self, path: &str, bytes: Vec<u8>) -> Vec<u8> {
+        use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+        use gix::objs::Find as _;
+
+        let (repo, Some(rules)) = (self.repo, &mut self.rules) else {
+            return bytes;
+        };
+        let Ok(attributes) = rules
+            .attributes
+            .at_path(Path::new(path), None, &repo.objects)
+        else {
+            return bytes;
+        };
+        let index = &rules.index;
+        let converted = rules.pipeline.convert_to_git(
+            bytes.as_slice(),
+            Path::new(path),
+            &mut |_, found| {
+                attributes.matching_attributes(found);
+            },
+            &mut |blob| {
+                let Some(entry) = index.entry_by_path(path.into()) else {
+                    return Ok(None);
+                };
+                let found = repo.objects.try_find(&entry.id, blob)?;
+                Ok(found.map(|_| ()))
+            },
+        );
+        match converted {
+            Ok(ToGitOutcome::Buffer(converted)) => converted.to_vec(),
+            _ => bytes,
+        }
     }
 }
 
@@ -625,6 +709,7 @@ fn append_file_diff(
     if new_text.is_empty() {
         hunks = hunks.replacen(" +1,0 @@", " +0,0 @@", 1);
     }
+    let hunks = mark_missing_newlines(&hunks, old_text, new_text);
 
     let old_header = if old_bytes.is_some() {
         format!("a/{path}")
@@ -645,6 +730,43 @@ fn append_file_diff(
         out.push('\n');
     }
     Ok(())
+}
+
+/// Mark the last lines of both texts, where they have no newline and are in the `hunks`, like Git.
+fn mark_missing_newlines(hunks: &str, old: &str, new: &str) -> String {
+    const MARK: &str = "\\ No newline at end of file\n";
+    // Number of the last line, when it has no newline.
+    let unfinished = |text: &str| {
+        let lines = text.split_inclusive('\n').count();
+        (!text.is_empty() && !text.ends_with('\n')).then_some(lines)
+    };
+    let (old_last, new_last) = (unfinished(old), unfinished(new));
+    if old_last.is_none() && new_last.is_none() {
+        return hunks.to_string();
+    }
+    let start = |range: &str| range[1..].split(',').next().and_then(|n| n.parse().ok());
+    let mut marked = String::with_capacity(hunks.len() + 2 * MARK.len());
+    // Number of the next line of each side.
+    let (mut old_line, mut new_line) = (0, 0);
+    for line in hunks.split_inclusive('\n') {
+        marked.push_str(line);
+        if line.starts_with("@@ ") {
+            let mut ranges = line
+                .split(' ')
+                .skip(1)
+                .map(|range| start(range).unwrap_or(0));
+            old_line = ranges.next().unwrap_or(0);
+            new_line = ranges.next().unwrap_or(0);
+            continue;
+        }
+        let (in_old, in_new) = (!line.starts_with('+'), !line.starts_with('-'));
+        if (in_old && old_last == Some(old_line)) || (in_new && new_last == Some(new_line)) {
+            marked.push_str(MARK);
+        }
+        old_line += usize::from(in_old);
+        new_line += usize::from(in_new);
+    }
+    marked
 }
 
 #[cfg(test)]
@@ -999,5 +1121,91 @@ mod tests {
         assert!(diff.contains("+++ /dev/null"));
         assert!(diff.contains("diff --git a/changed/new.txt b/changed/new.txt"));
         assert!(diff.contains("--- /dev/null"));
+    }
+
+    /// Commit `before`, write `after` and return the diff, after checking that Git makes the same
+    /// files of it.
+    #[cfg(all(feature = "github", feature = "diff"))]
+    fn diff_that_git_applies(config: &[&str], files: &[(&str, &str, &str, &str)]) -> String {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        for setting in config {
+            let (key, value) = setting.split_once('=').unwrap();
+            git(dir.path(), &["config", key, value]);
+        }
+        for (name, before, ..) in files {
+            std::fs::write(dir.path().join(name), before).unwrap();
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "before"]);
+        for (name, _, after, _) in files {
+            std::fs::write(dir.path().join(name), after).unwrap();
+        }
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(None, false).unwrap();
+        if !diff.is_empty() {
+            git(dir.path(), &["reset", "--hard"]);
+            let patch = dir.path().join(".git/x.patch");
+            std::fs::write(&patch, &diff).unwrap();
+            git(dir.path(), &["apply", "--cached", patch.to_str().unwrap()]);
+        }
+        for (name, _, _, committed) in files {
+            let staged = Command::new("git")
+                .current_dir(dir.path())
+                .args(["show", &format!(":{name}")])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(staged.stdout).unwrap(), *committed);
+        }
+        diff
+    }
+
+    #[cfg(all(feature = "github", feature = "diff"))]
+    #[test]
+    fn local_diff_marks_missing_final_newlines() {
+        let long = "1\n2\n3\n4\n5\n6\n7\n8";
+        let diff = diff_that_git_applies(
+            &[],
+            &[
+                ("added", "a\nb", "a\nb\n", "a\nb\n"),
+                ("removed", "a\nb\n", "a\nb", "a\nb"),
+                ("context", "a\nb", "x\nb", "x\nb"),
+                (
+                    "far",
+                    long,
+                    &long.replace('1', "x"),
+                    &long.replace('1', "x"),
+                ),
+                ("both", "a", "b", "b"),
+                ("crlf", "a\r\nb\n", "a\r\nx\r\n", "a\r\nx\r\n"),
+            ],
+        );
+        assert_eq!(diff.matches("\\ No newline at end of file\n").count(), 5);
+    }
+
+    #[cfg(all(feature = "github", feature = "diff"))]
+    #[test]
+    fn local_diff_has_the_line_endings_that_git_commits() {
+        // The working tree has CRLF, the commits have LF.
+        let diff = diff_that_git_applies(
+            &["core.autocrlf=true", "core.safecrlf=false"],
+            &[
+                ("same", "a\nb\n", "a\r\nb\r\n", "a\nb\n"),
+                ("edited", "a\nb\n", "a\r\nx\r\n", "a\nx\n"),
+            ],
+        );
+        assert!(!diff.contains('\r'), "{diff}");
+        assert!(!diff.contains("same"), "{diff}");
+
+        let attributes = "*.txt text eol=lf\n*.bat -text\n";
+        let diff = diff_that_git_applies(
+            &[],
+            &[
+                (".gitattributes", attributes, attributes, attributes),
+                ("a.txt", "a\n", "a\r\nb\r\n", "a\nb\n"),
+                ("a.bat", "a\r\n", "a\r\nb\r\n", "a\r\nb\r\n"),
+            ],
+        );
+        assert_eq!(diff.matches('\r').count(), 2, "{diff}");
     }
 }
