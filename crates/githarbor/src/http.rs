@@ -778,6 +778,28 @@ impl HttpClient {
     }
 
     pub async fn get_text_with_accept(&self, path: &str, accept: Option<&str>) -> Result<String> {
+        Ok(self.text_response(path, accept).await?.text().await?)
+    }
+
+    /// The start of a text of up to `max` bytes, and whether that is all of it.
+    #[cfg_attr(not(feature = "gitlab"), allow(dead_code))]
+    pub(crate) async fn get_text_up_to(&self, path: &str, max: usize) -> Result<(String, bool)> {
+        let mut resp = self.text_response(path, None).await?;
+        let mut read = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            let room = max - read.len();
+            if chunk.len() > room {
+                read.extend_from_slice(&chunk[..room]);
+                return Ok((String::from_utf8_lossy(&read).into_owned(), false));
+            }
+            read.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8(read)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Ok((text, true))
+    }
+
+    async fn text_response(&self, path: &str, accept: Option<&str>) -> Result<Response> {
         let mut hdrs = HeaderMap::new();
         if let Some(a) = accept
             && let Ok(hv) = HeaderValue::from_str(a)
@@ -786,15 +808,11 @@ impl HttpClient {
         }
         let hdrs_opt = (!hdrs.is_empty()).then_some(&hdrs);
         if self.token.is_some() && self.auth_scheme == AuthScheme::PrivateToken {
-            let resp = self
+            return self
                 .send_get_following_redirects_safely(path, &[], hdrs_opt)
-                .await?;
-            return Ok(resp.text().await?);
+                .await;
         }
-        let resp = self
-            .send_raw(Method::GET, path, &[], None, hdrs_opt)
-            .await?;
-        Ok(resp.text().await?)
+        self.send_raw(Method::GET, path, &[], None, hdrs_opt).await
     }
 
     /// Manually follow up to 10 redirects for `GET`, dropping auth headers whenever a hop leaves

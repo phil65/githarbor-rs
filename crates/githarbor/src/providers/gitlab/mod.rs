@@ -32,6 +32,7 @@ use crate::model::{
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
+use diffs::FileDiff;
 use types::*;
 
 /// How GitLab refuses to merge or approve another head than `sha`.
@@ -491,21 +492,13 @@ impl ForgeRepository for GitLabRepository {
                 let (adds, dels) = count_diff_lines(d.diff.as_deref().unwrap_or(""));
                 total_additions += adds;
                 total_deletions += dels;
-                let status = if d.new_file.unwrap_or(false) {
-                    "added"
-                } else if d.deleted_file.unwrap_or(false) {
-                    "removed"
-                } else if d.renamed_file.unwrap_or(false) {
-                    "renamed"
-                } else {
-                    "modified"
-                };
                 DiffFile {
-                    path: d.new_path,
-                    status: status.to_string(),
+                    status: d.status().to_string(),
                     additions: adds,
                     deletions: dels,
-                    patch: d.diff,
+                    // There is no other source, unlike for merge requests.
+                    patch: if d.is_left_out() { None } else { d.diff },
+                    path: d.new_path,
                 }
             })
             .collect();
@@ -957,37 +950,25 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_pr_files(&self, number: u64) -> Result<Vec<DiffFile>> {
-        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
-        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
-        Ok(raw
+        let diffs = self.merge_request_diffs(number).await?;
+        Ok(diffs
             .into_iter()
             .map(|d| {
-                let (adds, dels) = count_diff_lines(d.diff.as_deref().unwrap_or(""));
-                let status = if d.new_file.unwrap_or(false) {
-                    "added"
-                } else if d.deleted_file.unwrap_or(false) {
-                    "removed"
-                } else if d.renamed_file.unwrap_or(false) {
-                    "renamed"
-                } else {
-                    "modified"
-                };
+                let (adds, dels) = count_diff_lines(d.hunks.as_deref().unwrap_or(""));
                 DiffFile {
-                    path: d.new_path,
-                    status: status.to_string(),
+                    path: d.file.new_path.clone(),
+                    status: d.file.status().to_string(),
                     additions: adds,
                     deletions: dels,
-                    patch: d.diff,
+                    patch: d.into_patch(),
                 }
             })
             .collect())
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
-        let path = self.project_path(&format!("/merge_requests/{number}/diffs"));
-        let raw: Vec<GlDiff> = self.http.paginate_next_page(&path, &[], None).await?;
         let mut out = String::new();
-        for d in raw {
+        for FileDiff { file: d, hunks } in self.merge_request_diffs(number).await? {
             let old_header = if d.new_file.unwrap_or(false) {
                 "/dev/null".to_string()
             } else {
@@ -999,11 +980,13 @@ impl ForgeRepository for GitLabRepository {
                 format!("b/{}", d.new_path)
             };
             out.push_str(&format!("--- {old_header}\n+++ {new_header}\n"));
-            if let Some(patch) = d.diff {
+            if let Some(patch) = hunks {
                 out.push_str(&patch);
                 if !patch.ends_with('\n') {
                     out.push('\n');
                 }
+            } else if d.is_left_out() {
+                out.push_str("# diff left out by GitLab because of its size\n");
             }
         }
         Ok(out)
@@ -2511,16 +2494,18 @@ fn aggregate_status(states: &[CommitStatusState]) -> CommitStatusState {
 fn count_diff_lines(patch: &str) -> (u64, u64) {
     let mut adds = 0u64;
     let mut dels = 0u64;
-    for line in patch.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
+    // Older servers write the `---` and `+++` lines, too. In a hunk these are lines of the file.
+    for line in patch.lines().skip_while(|l| !l.starts_with("@@")) {
+        if line.starts_with('+') {
             adds += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             dels += 1;
         }
     }
     (adds, dels)
 }
 
+mod diffs;
 mod review;
 #[cfg(test)]
 mod tests;
