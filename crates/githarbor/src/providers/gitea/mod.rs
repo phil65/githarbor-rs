@@ -326,6 +326,13 @@ impl GiteaRepository {
         )
     }
 
+    /// A branch without `default`, which takes another request.
+    async fn read_branch(&self, name: &str) -> Result<Branch> {
+        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
+        let raw: GtBranch = self.http.get_json(&path, &[]).await?;
+        Ok(raw.into_model(false))
+    }
+
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
@@ -786,9 +793,10 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
-        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
-        let raw: GtBranch = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model(false))
+        let (branch, default) = tokio::join!(self.read_branch(name), self.resolve_default_branch());
+        let mut branch = branch?;
+        branch.default = default.is_ok_and(|default| default == branch.name);
+        Ok(branch)
     }
 
     async fn list_branches(&self) -> Result<Vec<Branch>> {
@@ -2319,7 +2327,10 @@ impl ForgeRepository for GiteaRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             sha: Option<String>,
         }
-        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        let head = confirm_branch(
+            &req.expected_head_sha,
+            &self.read_branch(&req.branch).await?,
+        )?;
         // Gitea and Forgejo do not compare the head of the branch, only the blob of each file.
         let files = map_concurrent(req.changes.clone(), |change| {
             let http = self.http.clone();
@@ -2373,7 +2384,7 @@ impl ForgeRepository for GiteaRepository {
                 }),
             )
             .await;
-        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        let current = async { self.read_branch(&req.branch).await.map(|b| Some(b.sha)) };
         explain_refusal(committed, Some(&head), None, current)
             .await
             .map(|resp| resp.commit.into_model())

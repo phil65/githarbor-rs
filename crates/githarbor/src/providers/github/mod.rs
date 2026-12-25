@@ -280,6 +280,13 @@ impl GitHubRepository {
         Ok(self.get_commit(git_ref).await?.sha)
     }
 
+    /// A branch without `default`, which takes another request.
+    async fn read_branch(&self, name: &str) -> Result<Branch> {
+        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
+        let raw: GhBranchDetail = self.http.get_json(&path, &[]).await?;
+        Ok(raw.into_model(false))
+    }
+
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
     }
@@ -502,9 +509,10 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn get_branch(&self, name: &str) -> Result<Branch> {
-        let path = self.repo_path(&format!("/branches/{}", encode_segment(name)));
-        let raw: GhBranchDetail = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model(false))
+        let (branch, default) = tokio::join!(self.read_branch(name), self.resolve_default_branch());
+        let mut branch = branch?;
+        branch.default = default.is_ok_and(|default| default == branch.name);
+        Ok(branch)
     }
 
     async fn list_branches(&self) -> Result<Vec<Branch>> {
@@ -2461,7 +2469,10 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn commit_files(&self, req: &CommitFiles) -> Result<Commit> {
-        let head = confirm_branch(&req.expected_head_sha, &self.get_branch(&req.branch).await?)?;
+        let head = confirm_branch(
+            &req.expected_head_sha,
+            &self.read_branch(&req.branch).await?,
+        )?;
         let parent: GhGitCommit = self
             .http
             .get_json(&self.repo_path(&format!("/git/commits/{head}")), &[])
@@ -2557,7 +2568,7 @@ impl ForgeRepository for GitHubRepository {
                 &serde_json::json!({ "sha": commit.sha, "force": false }),
             )
             .await;
-        let current = async { self.get_branch(&req.branch).await.map(|b| Some(b.sha)) };
+        let current = async { self.read_branch(&req.branch).await.map(|b| Some(b.sha)) };
         match moved {
             Ok(_) => {}
             // No answer: the branch says whether it worked.
