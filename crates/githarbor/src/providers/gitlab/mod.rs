@@ -5,6 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
@@ -1312,6 +1313,25 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        // A "workflow" of `list_workflows` is a pipeline here, and that is its only run.
+        if let Some(id) = opts
+            .workflow_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            let path = self.project_path(&format!("/pipelines/{}", encode_id(id.trim())));
+            let run: GlPipeline = self.http.get_json(&path, &[]).await?;
+            let wanted = opts.limit != Some(0)
+                && opts
+                    .status
+                    .as_ref()
+                    .is_none_or(|status| run.status == *status)
+                && (opts.branch.is_none() || run.git_ref == opts.branch);
+            return Ok(wanted
+                .then(|| run.into_workflow_run())
+                .into_iter()
+                .collect());
+        }
         let mut query = Vec::new();
         if let Some(ref branch) = opts.branch {
             query.push(("ref", branch.clone()));
@@ -1519,8 +1539,36 @@ impl ForgeRepository for GitLabRepository {
             .await
     }
 
+    /// GitLab only repeats failed and cancelled jobs, and says yes without any, too.
     async fn rerun_workflow_run(&self, run_id: &str, _failed_only: bool) -> Result<()> {
-        let path = self.project_path(&format!("/pipelines/{}/retry", encode_id(run_id)));
+        let pipeline = self.project_path(&format!("/pipelines/{}", encode_id(run_id)));
+        let run: GlPipeline = self.http.get_json(&pipeline, &[]).await?;
+        if !matches!(run.status.as_str(), "failed" | "canceled") {
+            // Some of a successful pipeline may fail.
+            let mut found = false;
+            for kind in ["jobs", "bridges"] {
+                let query = [
+                    ("scope[]", "failed".to_string()),
+                    ("scope[]", "canceled".to_string()),
+                    ("per_page", "1".to_string()),
+                ];
+                let path = format!("{pipeline}/{kind}");
+                found |= match self.http.get_json::<Vec<IgnoredAny>>(&path, &query).await {
+                    Ok(jobs) => !jobs.is_empty(),
+                    // `bridges` has another name since GitLab 19.2.
+                    Err(Error::NotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+            }
+            if !found {
+                return Err(Error::Validation(format!(
+                    "pipeline {run_id} ({}) has no failed or cancelled jobs, and GitLab repeats no \
+                     others; start a new pipeline with dispatch_workflow",
+                    run.status
+                )));
+            }
+        }
+        let path = format!("{pipeline}/retry");
         self.http.post_empty(&path, None).await
     }
 

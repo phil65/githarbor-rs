@@ -243,6 +243,15 @@ async fn gitlab_ci_loop_and_labels_milestones() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "id": 501, "status": "failed" })),
+        )
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/retry"))
         .respond_with(ResponseTemplate::new(201))
@@ -1852,4 +1861,69 @@ async fn gitlab_comments_come_oldest_first_and_threads_without_system_notes() {
     assert_eq!(threads[0].comments.len(), 1);
     assert_eq!(threads[0].comments[0].id, "1");
     assert!(!threads[0].is_resolved);
+}
+
+#[tokio::test]
+async fn gitlab_runs_of_a_workflow_and_reruns_without_failed_jobs() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let pipeline = |id: u64, status: &str| serde_json::json!({ "id": id, "status": status, "ref": "main", "sha": "abc" });
+    let failed_job = serde_json::json!([{ "id": 9, "status": "failed", "allow_failure": true }]);
+    for (route, body) in [
+        (
+            "",
+            serde_json::json!([pipeline(1, "success"), pipeline(2, "failed")]),
+        ),
+        ("/1", pipeline(1, "success")),
+        ("/1/jobs", serde_json::json!([])),
+        ("/2", pipeline(2, "failed")),
+        ("/3", pipeline(3, "success")),
+        ("/3/jobs", failed_job),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/o%2Fr/pipelines{route}")))
+            .respond_with(ok(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .respond_with(ok(pipeline(2, "pending")))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let runs = async |status: Option<&str>, branch: Option<&str>| -> Vec<String> {
+        let opts = ListWorkflowRunsOpts {
+            workflow_id: Some("2".into()),
+            status: status.map(Into::into),
+            branch: branch.map(Into::into),
+            ..Default::default()
+        };
+        let runs = repo.list_workflow_runs(&opts).await.unwrap();
+        runs.into_iter().map(|run| run.id).collect()
+    };
+    assert_eq!(runs(None, None).await, ["2"]);
+    assert_eq!(runs(Some("failed"), Some("main")).await, ["2"]);
+    assert!(runs(Some("success"), None).await.is_empty());
+    assert!(runs(None, Some("dev")).await.is_empty());
+
+    let nothing = repo.rerun_workflow_run("1", false).await;
+    assert!(matches!(nothing, Err(Error::Validation(_))), "{nothing:?}");
+    repo.rerun_workflow_run("2", false).await.unwrap();
+    repo.rerun_workflow_run("3", true).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let writes: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "/projects/o%2Fr/pipelines/2/retry",
+            "/projects/o%2Fr/pipelines/3/retry"
+        ]
+    );
 }

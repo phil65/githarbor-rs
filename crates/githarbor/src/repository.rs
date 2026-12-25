@@ -456,6 +456,9 @@ impl Repository {
         self.inner.dispatch_workflow(req).await
     }
 
+    /// Run the jobs of a finished run again, or with `failed_only` those that failed. GitLab repeats
+    /// only failed and cancelled jobs in both cases, and without any the answer is an
+    /// [`Error::Validation`].
     pub async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {
         self.inner.rerun_workflow_run(run_id, failed_only).await
     }
