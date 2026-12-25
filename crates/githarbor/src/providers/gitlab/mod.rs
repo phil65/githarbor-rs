@@ -84,11 +84,12 @@ impl GitLabRepository {
         format!("/projects/{}{suffix}", self.project_id)
     }
 
-    /// The comments among the notes of an issue or merge request.
+    /// The comments among the notes of an issue or merge request, the oldest first.
     async fn list_comments(&self, notes: &str) -> Result<Vec<Comment>> {
+        let query = [("sort", "asc".to_string())];
         let raw: Vec<GlNote> = self
             .http
-            .paginate_next_page_filtered(&self.project_path(notes), &[], None, |n: &GlNote| {
+            .paginate_next_page_filtered(&self.project_path(notes), &query, None, |n: &GlNote| {
                 !n.system
             })
             .await?;
@@ -1914,6 +1915,9 @@ impl ForgeRepository for GitLabRepository {
         struct GlDiscussionNote {
             id: u64,
             body: String,
+            /// Written by GitLab, such as "changed this line in version 2 of the diff".
+            #[serde(default)]
+            system: bool,
             author: GlUser,
             created_at: DateTime<Utc>,
             updated_at: Option<DateTime<Utc>>,
@@ -1934,7 +1938,11 @@ impl ForgeRepository for GitLabRepository {
         let path = self.project_path(&format!("/merge_requests/{number}/discussions"));
         let raw: Vec<GlDiscussion> = self.http.paginate_next_page(&path, &[], None).await?;
         let mut threads = Vec::new();
-        for disc in raw {
+        for mut disc in raw {
+            disc.notes.retain(|n| !n.system);
+            if disc.notes.is_empty() {
+                continue;
+            }
             let has_resolvable = disc.notes.iter().any(|n| n.resolvable);
             let has_position = disc.notes.iter().any(|n| n.position.is_some());
             if disc.individual_note && !has_resolvable && !has_position {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -1802,4 +1802,54 @@ async fn gitlab_only_the_own_reaction_is_removed() {
             "/projects/o%2Fr/merge_requests/7/notes/6/award_emoji/102"
         ]
     );
+}
+
+#[tokio::test]
+async fn gitlab_comments_come_oldest_first_and_threads_without_system_notes() {
+    let server = MockServer::start().await;
+    let note = |id: u64, system: bool| {
+        serde_json::json!({
+            "id": id, "body": format!("n{id}"), "system": system, "resolvable": !system,
+            "author": { "username": "bob" }, "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    for list in ["issues/5/notes", "merge_requests/5/notes"] {
+        let at = format!("/projects/o%2Fr/{list}");
+        let mut notes = [note(3, false), note(2, true), note(1, false)];
+        Mock::given(path(at.clone()))
+            .respond_with(ok(serde_json::json!(notes)))
+            .mount(&server)
+            .await;
+        notes.reverse();
+        Mock::given(path(at))
+            .and(query_param("sort", "asc"))
+            .respond_with(ok(serde_json::json!(notes)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/projects/o%2Fr/merge_requests/5/discussions"))
+        .respond_with(ok(serde_json::json!([
+            { "id": "d1", "notes": [note(1, false), note(2, true)] },
+            { "id": "d2", "notes": [note(4, true)] }
+        ])))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    for comments in [
+        repo.list_issue_comments(5).await.unwrap(),
+        repo.list_pr_comments(5).await.unwrap(),
+    ] {
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1", "3"]);
+    }
+    let threads = repo.list_pr_review_threads(5).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].comments.len(), 1);
+    assert_eq!(threads[0].comments[0].id, "1");
+    assert!(!threads[0].is_resolved);
 }
