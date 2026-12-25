@@ -53,30 +53,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `list_pr_files` and `get_pr_diff` now read them from the raw diff. `compare_branches`, for which there is
   none, gives `None` as their `patch`. (#29)
 - GitLab, Gitea, Forgejo: a new title made a draft ready for review, as the state is a prefix of the title
-  there. `update_pull_request` keeps the prefix, unless only that is gone from the title. (finding 1)
-- GitHub, GitLab: removing a reaction by its name could delete that of somebody else. (finding 2)
+  there. `update_pull_request` keeps the prefix, unless only that is gone from the title. (#50)
+- GitHub, GitLab: removing a reaction by its name could delete that of somebody else. (#51)
 - Gitea, Forgejo: `compare_branches` said that no file changed. Gitea before 1.27 and Forgejo do not count
-  the lines of the files; the totals are the sums of the commits there. (finding 3)
+  the lines of the files; the totals are the sums of the commits there. (#52)
 - GitHub: `list_tree` without `recursive` stopped at 1,000 entries of a directory and called submodules
-  files, and `get_commit` stopped at 300 files. (finding 4)
+  files, and `get_commit` stopped at 300 files. (#53)
 - GitLab: `list_issue_comments` and `list_pr_comments` have the oldest comment first, like the other forges.
   `list_pr_review_threads` had system notes such as "changed this line in version 2 of the diff" as comments.
-  (finding 5)
+  (#54)
 - Gitea, Forgejo: `create_issue` and `update_issue` refused labels of the organization. There, on Gitly and
-  on GitCafe, `update_issue` with an unknown label had already made the other changes. (finding 6)
+  on GitCafe, `update_issue` with an unknown label had already made the other changes. (#55)
 - GitLab: `list_workflow_runs` ignored `workflow_id`, and `rerun_workflow_run` reported success for a
-  pipeline without failed or cancelled jobs, for which GitLab does nothing. (finding 7)
+  pipeline without failed or cancelled jobs, for which GitLab does nothing. (#56)
 - Refusals such as "not mergeable" (405), a diff that is too large (406) and disabled issues (410) were a
-  `Decode` error. They are `Validation` now, and 410 is `NotFound`. (finding 8)
-- CLI: no panic when the reader of the output is gone, as in `githarbor issues | head`. (finding 9)
-- Gitea, Forgejo: `list_commits` with `since` read the whole history. (finding 10)
-- GitLab: job logs and artifacts are read again after a 429 or 5xx, as on the other forges. (finding 11)
-- GitLab: links of `search_code` to names with `#`, `?`, `%` or spaces led elsewhere. (finding 12)
+  `Decode` error. They are `Validation` now, and 410 is `NotFound`. (#57)
+- CLI: no panic when the reader of the output is gone, as in `githarbor issues | head`. (#58)
+- Gitea, Forgejo: `list_commits` with `since` read the whole history. (#59)
+- GitLab: job logs and artifacts are read again after a 429 or 5xx, as on the other forges. (#60)
+- GitLab: links of `search_code` to names with `#`, `?`, `%` or spaces led elsewhere. (#61)
 - GitLab: `get_commit_status` of a commit without checks had the name that was asked for as `sha`.
-  (finding 13)
-- GitHub: `get_file` returned an empty file for a submodule. It is an error now. (finding 14)
+  (#62)
+- GitHub: `get_file` returned an empty file for a submodule. It is an error now. (#63)
 - TypeScript: `searchCommits` ignored `author`, for which the searches have no filter. It is not in the type
-  any more, and an error. (finding 15)
+  any more, and an error. (#64)
 
 ### Changed
 - `create_repository` needs another request, for the name of the user, unless the owner is an organization.
