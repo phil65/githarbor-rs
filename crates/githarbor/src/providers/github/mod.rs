@@ -40,6 +40,9 @@ const MAX_INLINE: usize = 5 * 1024 * 1024;
 /// How GitHub refuses to move a branch to a commit that is not on top of it.
 const NOT_FAST_FORWARD: &str = "not a fast forward";
 
+/// Entries that `/contents` gives for a directory. It does not say that there are more.
+const MAX_CONTENTS: usize = 1000;
+
 fn github_headers() -> reqwest::header::HeaderMap {
     header_map(&[
         ("accept", "application/vnd.github+json"),
@@ -206,6 +209,43 @@ impl GitHubRepository {
             tree = entry.sha.clone();
         }
         Ok(None)
+    }
+
+    /// What is in a directory with more entries than `/contents` gives, read directory by directory
+    /// from the root.
+    async fn list_large_directory(
+        &self,
+        git_ref: Option<&str>,
+        directory: &str,
+    ) -> Result<Vec<FileEntry>> {
+        let mut tree = match git_ref {
+            Some(git_ref) => git_ref.to_string(),
+            None => self.resolve_default_branch().await?,
+        };
+        let mut names = directory.split('/').filter(|name| !name.is_empty());
+        loop {
+            let path = self.repo_path(&format!("/git/trees/{}", encode_segment(&tree)));
+            let listed: GhGitTreeResp = self.http.get_json(&path, &[]).await?;
+            if listed.truncated {
+                return Err(Error::Validation(format!(
+                    "'/{directory}' has too many files for GitHub to list"
+                )));
+            }
+            let Some(name) = names.next() else {
+                let entries = listed.tree.into_iter().map(|entry| {
+                    let path = match directory {
+                        "" => entry.path.clone(),
+                        _ => format!("{directory}/{}", entry.path),
+                    };
+                    gh_tree_entry_to_model(path, entry)
+                });
+                return Ok(entries.collect());
+            };
+            let found = listed.tree.into_iter().find(|entry| entry.path == name);
+            tree = found
+                .ok_or_else(|| Error::NotFound(format!("directory '{directory}'")))?
+                .sha;
+        }
     }
 
     /// Walk subtrees when GitHub's recursive tree response was truncated.
@@ -897,8 +937,19 @@ impl ForgeRepository for GitHubRepository {
 
     async fn get_commit(&self, sha: &str) -> Result<Commit> {
         let path = self.repo_path(&format!("/commits/{}", encode_segment(sha)));
-        let raw: GhCommit = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        // The same commit on every page, with 300 of its files.
+        let mut commit = None;
+        let files = self
+            .http
+            .paginate_link_envelope(&path, &[], None, |mut page: GhCommit| {
+                let files = page.files.take().unwrap_or_default();
+                commit.get_or_insert(page);
+                files
+            })
+            .await?;
+        let mut commit = commit.ok_or_else(|| Error::NotFound(format!("commit '{sha}'")))?;
+        commit.files = Some(files);
+        Ok(commit.into_model())
     }
 
     async fn list_commits(&self, opts: &ListCommitsOpts) -> Result<Vec<Commit>> {
@@ -1061,13 +1112,16 @@ impl ForgeRepository for GitHubRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: Vec<GhContentEntry> = self.http.get_json(&api_path, &query).await?;
+        if raw.len() >= MAX_CONTENTS {
+            return self.list_large_directory(git_ref, prefix).await;
+        }
         Ok(raw
             .into_iter()
             .map(|e| {
                 let kind = match e.kind.as_str() {
+                    _ if e.is_submodule() => FileKind::Submodule,
                     "dir" => FileKind::Dir,
                     "symlink" => FileKind::Symlink,
-                    "submodule" => FileKind::Submodule,
                     _ => FileKind::File,
                 };
                 FileEntry {

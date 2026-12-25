@@ -2240,3 +2240,98 @@ async fn github_only_the_own_reaction_is_removed() {
         ]
     );
 }
+
+#[tokio::test]
+async fn github_lists_directories_over_the_limit_and_submodules() {
+    let server = MockServer::start().await;
+    let entry = |name: &str, kind: &str, size: u64, git: Option<&str>, download: Option<&str>| {
+        serde_json::json!({
+            "name": name, "path": format!("small/{name}"), "sha": "a", "type": kind,
+            "size": size, "git_url": git, "download_url": download
+        })
+    };
+    let blob = Some("https://api.github.com/repos/o/r/git/blobs/a");
+    let module = Some("https://api.github.com/repos/o/lib/git/trees/b");
+    let tree = Some("https://api.github.com/repos/o/r/git/trees/c");
+    let small = [
+        entry("lib", "file", 0, module, None),
+        entry("elsewhere", "file", 0, None, None),
+        entry("empty", "file", 0, blob, Some("https://raw/empty")),
+        entry("sub", "dir", 0, tree, None),
+        entry("link", "symlink", 3, blob, Some("https://raw/link")),
+    ];
+    let large = vec![entry("x.sql", "file", 1, blob, Some("https://raw/x")); 1000];
+    let mut entries: Vec<_> = (0..1500)
+        .map(|n| serde_json::json!({ "path": format!("{n:04}.sql"), "sha": "a", "type": "blob" }))
+        .collect();
+    entries.push(serde_json::json!({ "path": "lib", "sha": "b", "type": "commit" }));
+    let directory = |name: &str, sha: &str| serde_json::json!({ "tree": [{ "path": name, "sha": sha, "type": "tree" }] });
+    for (route, body) in [
+        ("contents/small", serde_json::json!(small)),
+        ("contents/db/all", serde_json::json!(large)),
+        ("git/trees/v1", directory("db", "t1")),
+        ("git/trees/t1", directory("all", "t2")),
+        ("git/trees/t2", serde_json::json!({ "tree": entries })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let small = repo.list_tree("small", None, false).await.unwrap();
+    let kinds: Vec<FileKind> = small.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            FileKind::Submodule,
+            FileKind::Submodule,
+            FileKind::File,
+            FileKind::Dir,
+            FileKind::Symlink
+        ]
+    );
+    let all = repo.list_tree("db/all", Some("v1"), false).await.unwrap();
+    assert_eq!(all.len(), 1501);
+    assert_eq!(all[1499].path, "db/all/1499.sql");
+    assert_eq!(all[1500].kind, FileKind::Submodule);
+}
+
+#[tokio::test]
+async fn github_a_commit_has_all_pages_of_its_files() {
+    let server = MockServer::start().await;
+    for (page, count) in [(1, 300), (2, 300), (3, 10)] {
+        let files: Vec<_> = (0..count)
+            .map(|n| serde_json::json!({ "filename": format!("{page}/{n}") }))
+            .collect();
+        let mut answer = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "abc", "commit": { "message": "m" }, "files": files,
+            "stats": { "additions": 610, "deletions": 0, "total": 610 }
+        }));
+        let url = format!("{}/repos/o/r/commits/abc", server.uri());
+        if page < 3 {
+            let link = format!("<{url}?page={}>; rel=\"next\"", page + 1);
+            answer = answer.insert_header("link", link);
+        }
+        let mock = Mock::given(method("GET")).and(path("/repos/o/r/commits/abc"));
+        let mock = match page {
+            1 => mock.respond_with(answer).with_priority(6),
+            _ => mock
+                .and(query_param("page", page.to_string()))
+                .respond_with(answer),
+        };
+        mock.mount(&server).await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let commit = repo.get_commit("abc").await.unwrap();
+    assert_eq!(commit.files_changed.len(), 610);
+    assert_eq!(commit.files_changed[609], "3/9");
+    assert_eq!(commit.stats.unwrap().additions, 610);
+}

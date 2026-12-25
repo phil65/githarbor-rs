@@ -364,6 +364,7 @@ pub struct Commit {
     pub url: Option<String>,
     pub verified: bool,
     pub stats: Option<CommitStats>,
+    /// Only `get_commit` has them on most forges. GitHub gives up to 3,000.
     pub files_changed: Vec<String>,
 }
 
