@@ -305,6 +305,21 @@ impl ForgeRepository for GitlyRepository {
         if req.assignees.as_ref().is_some_and(|a| !a.is_empty()) {
             return Err(not_supported("issue assignees"));
         }
+        // Before the first change: a label that is not there must not leave half of them.
+        let mut repo_labels = Vec::new();
+        if let Some(ref desired_labels) = req.labels {
+            repo_labels = self.list_raw_labels().await?;
+            for wanted in desired_labels {
+                if !repo_labels
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(wanted))
+                {
+                    return Err(Error::Validation(format!(
+                        "Gitly repository label not found: '{wanted}'"
+                    )));
+                }
+            }
+        }
         let mut latest_raw: Option<GitlyIssue> = None;
 
         if req.title.is_some() || req.body.is_some() {
@@ -338,17 +353,6 @@ impl ForgeRepository for GitlyRepository {
         }
 
         if let Some(ref desired_labels) = req.labels {
-            let repo_labels = self.list_raw_labels().await?;
-            for wanted in desired_labels {
-                if !repo_labels
-                    .iter()
-                    .any(|l| l.name.eq_ignore_ascii_case(wanted))
-                {
-                    return Err(Error::Validation(format!(
-                        "Gitly repository label not found: '{wanted}'"
-                    )));
-                }
-            }
             let current = match latest_raw {
                 Some(ref raw) => (raw.id, raw.labels.clone()),
                 None => {

@@ -339,34 +339,36 @@ impl GiteaRepository {
         Ok(self.get_info().await?.default_branch)
     }
 
+    /// Ids of labels of the repository or else of its organization, which issues can have, too.
     async fn resolve_label_ids(&self, names: &[String]) -> Result<Vec<u64>> {
+        let names = names.iter().map(|name| name.trim());
+        let names: Vec<&str> = names.filter(|name| !name.is_empty()).collect();
+        let find = |labels: &[GtLabel], name: &str| {
+            let label = labels.iter().find(|l| l.name.eq_ignore_ascii_case(name));
+            label.and_then(|l| l.id)
+        };
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let repo_labels: Vec<GtLabel> = self
+        let query = [("limit", "50".to_string())];
+        let mut labels: Vec<GtLabel> = self
             .http
-            .paginate_link(
-                &self.repo_path("/labels"),
-                &[("limit", "50".to_string())],
-                None,
-            )
+            .paginate_link(&self.repo_path("/labels"), &query, None)
             .await?;
-        let mut ids = Vec::with_capacity(names.len());
-        for wanted in names {
-            let trimmed = wanted.trim();
-            if trimmed.is_empty() {
-                continue;
+        if names.iter().any(|name| find(&labels, name).is_none()) {
+            let path = format!("/orgs/{}/labels", encode_segment(&self.repo_ref.owner));
+            match self.http.paginate_link(&path, &query, None).await {
+                Ok(more) => labels.extend::<Vec<GtLabel>>(more),
+                // The owner is a user.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            let id = repo_labels
-                .iter()
-                .find(|l| l.name.eq_ignore_ascii_case(trimmed))
-                .and_then(|l| l.id)
-                .ok_or_else(|| {
-                    Error::Validation(format!("Gitea repository label not found: '{trimmed}'"))
-                })?;
-            ids.push(id);
         }
-        Ok(ids)
+        let ids = names.iter().map(|name| {
+            find(&labels, name)
+                .ok_or_else(|| Error::Validation(format!("Gitea label not found: '{name}'")))
+        });
+        ids.collect()
     }
 }
 
@@ -1314,14 +1316,18 @@ impl ForgeRepository for GiteaRepository {
             }),
             assignees: req.assignees.as_ref(),
         };
+        // Before the first change: a label that is not there must not leave half of them.
+        let label_ids = match req.labels {
+            Some(ref labels) => Some(self.resolve_label_ids(labels).await?),
+            None => None,
+        };
         let path = self.repo_path(&format!("/issues/{number}"));
         let mut issue = self
             .http
             .patch_json::<_, GtIssue>(&path, &body)
             .await?
             .into_model();
-        if let Some(ref labels) = req.labels {
-            let label_ids = self.resolve_label_ids(labels).await?;
+        if let Some(label_ids) = label_ids {
             #[derive(Serialize)]
             struct LabelsBody {
                 labels: Vec<u64>,

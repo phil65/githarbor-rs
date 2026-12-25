@@ -1659,3 +1659,84 @@ async fn gitea_a_comparison_has_its_files() {
     assert_eq!(as_text(files), ["new added +0 -0 false"]);
     assert_eq!(additions, 12);
 }
+
+#[tokio::test]
+async fn gitea_labels_of_an_issue_are_known_before_it_changes() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let label = |id: u64, name: &str| serde_json::json!({ "id": id, "name": name, "color": "f" });
+    let issue = serde_json::json!({ "number": 5, "title": "t", "state": "closed" });
+    for (verb, route, answer) in [
+        (
+            "GET",
+            "/repos/o/r/labels",
+            serde_json::json!([label(1, "bug")]),
+        ),
+        (
+            "GET",
+            "/orgs/o/labels",
+            serde_json::json!([label(7, "org/priority")]),
+        ),
+        ("GET", "/repos/me/r/labels", serde_json::json!([])),
+        ("PATCH", "/repos/o/r/issues/5", issue.clone()),
+        ("POST", "/repos/o/r/issues", issue),
+        (
+            "PUT",
+            "/repos/o/r/issues/5/labels",
+            serde_json::json!([label(1, "bug"), label(7, "org/priority")]),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ok(answer))
+            .mount(&server)
+            .await;
+    }
+    let repo = |url: &str| {
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t");
+        open_url(url, opts).unwrap()
+    };
+    let update = |labels: &[&str]| UpdateIssue {
+        state: Some(IssueState::Closed),
+        labels: Some(labels.iter().map(|l| l.to_string()).collect()),
+        ..Default::default()
+    };
+    let org = repo("https://gitea.com/o/r");
+    let missing = org.update_issue(5, &update(&["bug", "typo"])).await;
+    assert!(
+        matches!(&missing, Err(Error::Validation(m)) if m.contains("'typo'")),
+        "{missing:?}"
+    );
+    // The owner is a user, who has no labels.
+    let missing = repo("https://gitea.com/me/r")
+        .update_issue(5, &update(&["bug"]))
+        .await;
+    assert!(matches!(missing, Err(Error::Validation(_))), "{missing:?}");
+    let writes = async || -> Vec<(String, serde_json::Value)> {
+        let requests = server.received_requests().await.unwrap();
+        let writes = requests.iter().filter(|r| r.method.as_str() != "GET");
+        writes
+            .map(|r| (r.method.to_string(), r.body_json().unwrap()))
+            .collect()
+    };
+    assert!(writes().await.is_empty());
+
+    let changed = org
+        .update_issue(5, &update(&["Org/Priority", "bug"]))
+        .await
+        .unwrap();
+    assert_eq!(changed.labels.len(), 2);
+    let new = CreateIssue {
+        title: "t".into(),
+        body: String::new(),
+        labels: vec!["org/priority".into()],
+        assignees: Vec::new(),
+    };
+    org.create_issue(&new).await.unwrap();
+    let writes = writes().await;
+    assert_eq!(writes[1].0, "PUT");
+    assert_eq!(writes[1].1, serde_json::json!({ "labels": [7, 1] }));
+    assert_eq!(writes[2].1["labels"], serde_json::json!([7]));
+}
