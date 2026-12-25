@@ -1670,3 +1670,73 @@ async fn github_summaries_paginate_past_300_repositories() {
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
 }
+
+/// 600 is a comment of the conversation, 700 one on a line of the diff of pull request 7.
+#[tokio::test]
+async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
+    let server = MockServer::start().await;
+    let repo_path = "/repos/o/r";
+    let comment = |id: u64, body: &str| {
+        serde_json::json!({
+            "id": id, "body": body, "user": { "login": "me" },
+            "created_at": "2026-01-01T00:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/o/r/pulls/7"
+        })
+    };
+    let reaction = serde_json::json!({ "id": 9, "content": "+1", "user": { "login": "me" } });
+    for (list, id) in [("issues", 600), ("pulls", 700)] {
+        let at = format!("{repo_path}/{list}/comments/{id}");
+        let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+        for (verb, path_of, answer) in [
+            ("GET", at.clone(), ok(comment(id, "old"))),
+            ("PATCH", at.clone(), ok(comment(id, "new"))),
+            ("DELETE", at.clone(), ResponseTemplate::new(204)),
+            ("POST", format!("{at}/reactions"), ok(reaction.clone())),
+            (
+                "GET",
+                format!("{at}/reactions"),
+                ok(serde_json::json!([reaction])),
+            ),
+            (
+                "DELETE",
+                format!("{at}/reactions/9"),
+                ResponseTemplate::new(204),
+            ),
+        ] {
+            Mock::given(method(verb))
+                .and(path(path_of))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    for id in ["600", "700"] {
+        let edited = repo.update_pr_comment(7, id, "new").await.unwrap();
+        assert_eq!((edited.id.as_str(), edited.body.as_str()), (id, "new"));
+        let added = repo.add_comment_reaction(7, id, "+1", true).await.unwrap();
+        assert_eq!(added.id.as_deref(), Some("9"));
+        let listed = repo.list_comment_reactions(7, id, true).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        repo.remove_comment_reaction(7, id, "+1", true)
+            .await
+            .unwrap();
+        repo.delete_pr_comment(7, id).await.unwrap();
+    }
+
+    // Not when it is of another pull request, of none, or not asked for one.
+    let refused = [
+        repo.delete_pr_comment(17, "700").await,
+        repo.delete_pr_comment(7, "800").await,
+        repo.delete_issue_comment(7, "700").await,
+        repo.add_comment_reaction(7, "700", "+1", false)
+            .await
+            .map(|_| ()),
+    ];
+    for result in refused {
+        assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+    }
+}
