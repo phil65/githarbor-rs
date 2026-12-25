@@ -179,13 +179,20 @@ impl JsRepository {
         Ok(items.into_iter().map(Into::into).collect())
     }
 
-    #[napi]
+    #[napi(ts_args_type = "query: string, options?: JsSearchCommitsOptions | undefined | null")]
     pub async fn search_commits(
         &self,
         query: String,
         options: Option<JsListCommitsOptions>,
     ) -> napi::Result<Vec<JsCommit>> {
         let o = options.unwrap_or_default();
+        // The type has no `author`, but JavaScript would not hear that it is ignored.
+        if o.author.is_some() {
+            return Err(NapiError::new(
+                Status::InvalidArg,
+                "searchCommits has no filter for the author; listCommits has one",
+            ));
+        }
         let items = self
             .inner
             .search_commits(

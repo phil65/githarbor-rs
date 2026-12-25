@@ -39,7 +39,7 @@ export declare class Repository {
   listTags(): Promise<Array<JsTag>>
   getCommit(sha: string): Promise<JsCommit>
   listCommits(options?: JsListCommitsOptions | undefined | null): Promise<Array<JsCommit>>
-  searchCommits(query: string, options?: JsListCommitsOptions | undefined | null): Promise<Array<JsCommit>>
+  searchCommits(query: string, options?: JsSearchCommitsOptions | undefined | null): Promise<Array<JsCommit>>
   getFile(path: string, gitRef?: string | undefined | null): Promise<JsFileContent>
   listTree(path?: string | undefined | null, gitRef?: string | undefined | null, recursive?: boolean | undefined | null): Promise<Array<JsFileEntry>>
   download(path: string, destination: string, options?: JsDownloadOptions | undefined | null): Promise<Array<string>>
@@ -716,6 +716,13 @@ export interface JsSearchCodeOptions {
   gitRef?: string
   path?: string
   extension?: string
+  limit?: number
+}
+
+/** The searches of the forges have no filter for the author. */
+export interface JsSearchCommitsOptions {
+  branch?: string
+  path?: string
   limit?: number
 }
 

@@ -950,3 +950,11 @@ test("commitFiles writes and deletes files in one commit", async () => {
     forge.stop(true);
   }
 });
+
+test("searchCommits says that it cannot filter by author", async () => {
+  const repo = open("https://github.com/phil65/notes", { baseUrl: "http://127.0.0.1:1" });
+  await expect(
+    // @ts-expect-error: for callers without types
+    repo.searchCommits("fix", { author: "alice" }),
+  ).rejects.toMatchObject({ code: "InvalidArg", message: expect.stringContaining("listCommits") });
+});
