@@ -360,20 +360,15 @@ impl Workspace {
 
         let mut out = String::new();
         for path in paths {
-            let old_bytes = match head_tree {
-                Some(ref tree) => read_blob_at_path(tree, &path)?,
+            let old_file = match head_tree {
+                Some(ref tree) => read_file_at_path(tree, &path)?,
                 None => None,
             };
-            let full_path = self.root.join(&path);
-            let new_bytes = if full_path.is_file() {
-                Some(std::fs::read(&full_path)?)
-            } else {
-                None
-            };
-            if old_bytes.as_deref() == new_bytes.as_deref() {
+            let new_file = read_worktree_file(&self.root.join(&path))?;
+            if old_file == new_file {
                 continue;
             }
-            append_file_diff(&mut out, &path, old_bytes.as_deref(), new_bytes.as_deref())?;
+            append_file_diff(&mut out, &path, old_file.as_ref(), new_file.as_ref())?;
         }
         Ok(out)
     }
@@ -470,20 +465,95 @@ impl Workspace {
     }
 }
 
-fn read_blob_at_path(tree: &gix::Tree<'_>, path: &str) -> Result<Option<Vec<u8>>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileMode {
+    Regular,
+    Executable,
+    Symlink,
+}
+
+impl FileMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+        }
+    }
+
+    fn from_entry_kind(kind: gix::objs::tree::EntryKind) -> Option<Self> {
+        use gix::objs::tree::EntryKind;
+        match kind {
+            EntryKind::Blob => Some(Self::Regular),
+            EntryKind::BlobExecutable => Some(Self::Executable),
+            EntryKind::Link => Some(Self::Symlink),
+            EntryKind::Tree | EntryKind::Commit => None,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileBlob {
+    mode: FileMode,
+    bytes: Vec<u8>,
+}
+
+fn read_file_at_path(tree: &gix::Tree<'_>, path: &str) -> Result<Option<FileBlob>> {
     let Some(entry) = tree
         .lookup_entry_by_path(path)
         .map_err(|e| Error::LocalGit(format!("tree lookup failed for '{path}': {e}")))?
     else {
         return Ok(None);
     };
-    if !entry.mode().is_blob() {
+    let Some(mode) = FileMode::from_entry_kind(entry.mode().kind()) else {
         return Ok(None);
-    }
+    };
     let obj = entry
         .object()
         .map_err(|e| Error::LocalGit(format!("failed to read blob for '{path}': {e}")))?;
-    Ok(Some(obj.data.to_vec()))
+    Ok(Some(FileBlob {
+        mode,
+        bytes: obj.data.to_vec(),
+    }))
+}
+
+fn read_worktree_file(path: &Path) -> Result<Option<FileBlob>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(path)?;
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = target.to_string_lossy().into_owned().into_bytes();
+        return Ok(Some(FileBlob {
+            mode: FileMode::Symlink,
+            bytes,
+        }));
+    }
+    if ft.is_file() {
+        let bytes = std::fs::read(path)?;
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                FileMode::Executable
+            } else {
+                FileMode::Regular
+            }
+        };
+        #[cfg(not(unix))]
+        let mode = FileMode::Regular;
+        return Ok(Some(FileBlob { mode, bytes }));
+    }
+    Ok(None)
 }
 
 fn read_blob_by_oid(repo: &gix::Repository, oid: gix::ObjectId, path: &str) -> Result<Vec<u8>> {
@@ -549,46 +619,112 @@ fn diff_trees_by_oid(
 
         let old_subtree = old_e.and_then(|(k, id)| (k == EntryKind::Tree).then_some(id));
         let new_subtree = new_e.and_then(|(k, id)| (k == EntryKind::Tree).then_some(id));
-        let old_blob = old_e.and_then(|(k, id)| {
-            matches!(k, EntryKind::Blob | EntryKind::BlobExecutable).then_some(id)
-        });
-        let new_blob = new_e.and_then(|(k, id)| {
-            matches!(k, EntryKind::Blob | EntryKind::BlobExecutable).then_some(id)
-        });
+        let old_file = old_e.and_then(|(k, id)| FileMode::from_entry_kind(k).map(|m| (m, id)));
+        let new_file = new_e.and_then(|(k, id)| FileMode::from_entry_kind(k).map(|m| (m, id)));
 
         if old_subtree.is_some() || new_subtree.is_some() {
-            if let Some(oid) = old_blob {
+            if let Some((mode, oid)) = old_file {
                 let bytes = read_blob_by_oid(repo, oid, &full_path)?;
-                append_file_diff(out, &full_path, Some(&bytes), None)?;
+                append_file_diff(out, &full_path, Some(&FileBlob { mode, bytes }), None)?;
             }
-            if let Some(oid) = new_blob {
+            if let Some((mode, oid)) = new_file {
                 let bytes = read_blob_by_oid(repo, oid, &full_path)?;
-                append_file_diff(out, &full_path, None, Some(&bytes))?;
+                append_file_diff(out, &full_path, None, Some(&FileBlob { mode, bytes }))?;
             }
             diff_trees_by_oid(repo, &full_path, old_subtree, new_subtree, out)?;
-        } else if old_blob != new_blob {
-            let old_bytes = match old_blob {
-                Some(oid) => Some(read_blob_by_oid(repo, oid, &full_path)?),
+        } else if old_file != new_file {
+            let old_blob = match old_file {
+                Some((mode, oid)) => Some(FileBlob {
+                    mode,
+                    bytes: read_blob_by_oid(repo, oid, &full_path)?,
+                }),
                 None => None,
             };
-            let new_bytes = match new_blob {
-                Some(oid) => Some(read_blob_by_oid(repo, oid, &full_path)?),
+            let new_blob = match new_file {
+                Some((mode, oid)) => Some(FileBlob {
+                    mode,
+                    bytes: read_blob_by_oid(repo, oid, &full_path)?,
+                }),
                 None => None,
             };
-            append_file_diff(out, &full_path, old_bytes.as_deref(), new_bytes.as_deref())?;
+            append_file_diff(out, &full_path, old_blob.as_ref(), new_blob.as_ref())?;
         }
     }
     Ok(())
 }
 
+fn write_diff_header(
+    out: &mut String,
+    path: &str,
+    old_file: Option<&FileBlob>,
+    new_file: Option<&FileBlob>,
+) {
+    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    match (old_file, new_file) {
+        (None, Some(new)) => out.push_str(&format!("new file mode {}\n", new.mode.as_str())),
+        (Some(old), None) => out.push_str(&format!("deleted file mode {}\n", old.mode.as_str())),
+        (Some(old), Some(new)) if old.mode != new.mode => {
+            out.push_str(&format!("old mode {}\n", old.mode.as_str()));
+            out.push_str(&format!("new mode {}\n", new.mode.as_str()));
+        }
+        _ => {}
+    }
+}
+
 fn append_file_diff(
     out: &mut String,
     path: &str,
-    old_bytes: Option<&[u8]>,
-    new_bytes: Option<&[u8]>,
+    old_file: Option<&FileBlob>,
+    new_file: Option<&FileBlob>,
 ) -> Result<()> {
-    // Skip binary files cleanly
+    if old_file == new_file {
+        return Ok(());
+    }
+
+    // Typechange between symlink and regular/executable file: Git emits delete + create.
+    if let (Some(old), Some(new)) = (old_file, new_file)
+        && (old.mode == FileMode::Symlink) != (new.mode == FileMode::Symlink)
+    {
+        append_file_diff(out, path, Some(old), None)?;
+        append_file_diff(out, path, None, Some(new))?;
+        return Ok(());
+    }
+
+    let old_bytes = old_file.map(|f| f.bytes.as_slice());
+    let new_bytes = new_file.map(|f| f.bytes.as_slice());
+    let old_header = if old_file.is_some() {
+        format!("a/{path}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_header = if new_file.is_some() {
+        format!("b/{path}")
+    } else {
+        "/dev/null".to_string()
+    };
+
+    // Binary files: emit a Git binary summary line rather than silently dropping them.
     if old_bytes.is_some_and(|b| b.contains(&0)) || new_bytes.is_some_and(|b| b.contains(&0)) {
+        write_diff_header(out, path, old_file, new_file);
+        out.push_str(&format!(
+            "Binary files {old_header} and {new_header} differ\n"
+        ));
+        return Ok(());
+    }
+
+    // Mode-only change without content changes.
+    if let (Some(old), Some(new)) = (old_file, new_file)
+        && old.bytes == new.bytes
+    {
+        write_diff_header(out, path, old_file, new_file);
+        return Ok(());
+    }
+
+    // Empty added or deleted files have no `---`/`+++` or hunks, only the mode header.
+    if (old_file.is_none() && new_bytes == Some(b"".as_slice()))
+        || (new_file.is_none() && old_bytes == Some(b"".as_slice()))
+    {
+        write_diff_header(out, path, old_file, new_file);
         return Ok(());
     }
 
@@ -602,6 +738,34 @@ fn append_file_diff(
             .map_err(|e| Error::Diff(format!("non-UTF-8 file '{path}': {e}")))?,
         None => "",
     };
+
+    // Symlink targets have no trailing newline in Git; emit exact `\ No newline at end of file`.
+    let is_symlink = old_file.is_some_and(|f| f.mode == FileMode::Symlink)
+        || new_file.is_some_and(|f| f.mode == FileMode::Symlink);
+    if is_symlink {
+        write_diff_header(out, path, old_file, new_file);
+        out.push_str(&format!("--- {old_header}\n"));
+        out.push_str(&format!("+++ {new_header}\n"));
+        match (old_file, new_file) {
+            (None, Some(_)) => {
+                out.push_str(&format!(
+                    "@@ -0,0 +1 @@\n+{new_text}\n\\ No newline at end of file\n"
+                ));
+            }
+            (Some(_), None) => {
+                out.push_str(&format!(
+                    "@@ -1 +0,0 @@\n-{old_text}\n\\ No newline at end of file\n"
+                ));
+            }
+            (Some(_), Some(_)) => {
+                out.push_str(&format!(
+                    "@@ -1 +1 @@\n-{old_text}\n\\ No newline at end of file\n+{new_text}\n\\ No newline at end of file\n"
+                ));
+            }
+            (None, None) => {}
+        }
+        return Ok(());
+    }
 
     let input = InternedInput::new(old_text, new_text);
     let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
@@ -626,18 +790,7 @@ fn append_file_diff(
         hunks = hunks.replacen(" +1,0 @@", " +0,0 @@", 1);
     }
 
-    let old_header = if old_bytes.is_some() {
-        format!("a/{path}")
-    } else {
-        "/dev/null".to_string()
-    };
-    let new_header = if new_bytes.is_some() {
-        format!("b/{path}")
-    } else {
-        "/dev/null".to_string()
-    };
-
-    out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+    write_diff_header(out, path, old_file, new_file);
     out.push_str(&format!("--- {old_header}\n"));
     out.push_str(&format!("+++ {new_header}\n"));
     out.push_str(&hunks);
@@ -999,5 +1152,150 @@ mod tests {
         assert!(diff.contains("+++ /dev/null"));
         assert!(diff.contains("diff --git a/changed/new.txt b/changed/new.txt"));
         assert!(diff.contains("--- /dev/null"));
+    }
+
+    #[cfg(feature = "github")]
+    #[test]
+    fn local_diff_writes_file_modes_empty_files_symlinks_and_passes_git_apply() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        std::fs::write(dir.path().join("del.txt"), "bye\n").unwrap();
+        std::fs::write(dir.path().join("del_empty.txt"), "").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("hello.txt", dir.path().join("old_link")).unwrap();
+        }
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "setup"]);
+
+        // Make working tree changes: add regular file, add executable file, add empty file,
+        // delete non-empty and empty files, update symlink target, add new symlink.
+        std::fs::write(dir.path().join("new.txt"), "x\n").unwrap();
+        std::fs::write(dir.path().join("new_empty.txt"), "").unwrap();
+        std::fs::remove_file(dir.path().join("del.txt")).unwrap();
+        std::fs::remove_file(dir.path().join("del_empty.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.path().join("run.sh");
+            std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            std::fs::remove_file(dir.path().join("old_link")).unwrap();
+            std::os::unix::fs::symlink("new.txt", dir.path().join("old_link")).unwrap();
+            std::os::unix::fs::symlink("hello.txt", dir.path().join("new_link")).unwrap();
+        }
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(None, true).unwrap();
+
+        assert!(
+            diff.contains("diff --git a/new.txt b/new.txt\nnew file mode 100644\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("diff --git a/del.txt b/del.txt\ndeleted file mode 100644\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("diff --git a/new_empty.txt b/new_empty.txt\nnew file mode 100644\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("diff --git a/del_empty.txt b/del_empty.txt\ndeleted file mode 100644\n"),
+            "{diff}"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                diff.contains("diff --git a/run.sh b/run.sh\nnew file mode 100755\n"),
+                "{diff}"
+            );
+            assert!(
+                diff.contains("diff --git a/new_link b/new_link\nnew file mode 120000\n"),
+                "{diff}"
+            );
+            // Symlink diff must contain target path, not target file contents ("line1").
+            assert!(diff.contains("-hello.txt\n"), "{diff}");
+            assert!(diff.contains("+new.txt\n"), "{diff}");
+            assert!(!diff.contains("+line1\n"), "{diff}");
+        }
+
+        // Apply the generated diff onto a clean checkout of HEAD using real `git apply`.
+        let apply_dir = tempdir().unwrap();
+        git(
+            apply_dir.path(),
+            &["clone", dir.path().to_str().unwrap(), "."],
+        );
+        let mut child = Command::new("git")
+            .current_dir(apply_dir.path())
+            .args(["apply", "--check"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(diff.as_bytes())
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "git apply --check failed: {}\n--- diff ---\n{diff}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(all(feature = "github", feature = "diff"))]
+    #[tokio::test]
+    async fn create_pr_from_local_diff_rejects_binary_file() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        std::fs::write(dir.path().join("hello.txt"), "line1\nline2-edited\nline3\n").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"\x00\x01\x02\xff").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "r",
+                "full_name": "o/r",
+                "owner": {"login": "o"},
+                "default_branch": "main",
+                "html_url": "https://github.com/o/r"
+            })))
+            .mount(&server)
+            .await;
+
+        let ws = open_workspace(
+            dir.path(),
+            None,
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let err = ws
+            .create_pr_from_local_diff(&CreatePrFromLocalDiff {
+                title: "With binary".into(),
+                body: String::new(),
+                base_branch: Some("main".into()),
+                head_branch: Some("feat/bin".into()),
+                draft: false,
+                include_untracked: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Diff(ref m) if m.contains("bin.dat")),
+            "{err:?}"
+        );
     }
 }
