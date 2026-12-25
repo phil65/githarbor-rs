@@ -961,7 +961,7 @@ diff --git a/old.txt b/old.txt
             .and(path("/repos/o/r/branches/main"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": "main",
-                "commit": {"sha": "base123", "commit": {"message": "init"}}
+                "commit": {"sha": BASE, "commit": {"message": "init"}}
             })))
             .mount(&server)
             .await;
@@ -991,7 +991,7 @@ diff --git a/old.txt b/old.txt
         Mock::given(method("POST"))
             .and(path("/repos/o/r/git/refs"))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "object": {"sha": "base123"}
+                "object": {"sha": BASE}
             })))
             .expect(1)
             .mount(&server)
