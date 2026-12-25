@@ -717,6 +717,10 @@ pub struct ListCommitsOpts {
 }
 
 /// Options for searching commits.
+///
+/// Where the forge's own search lacks a filter (GitHub: `path`, and any `branch` but the default one;
+/// GitLab: `path`), the messages of the listed commits are searched for every word of the query. That
+/// is an error when 5000 commits do not have as many matches as `limit` asks for.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchCommitsOpts {
