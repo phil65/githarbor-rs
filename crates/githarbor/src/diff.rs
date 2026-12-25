@@ -39,12 +39,8 @@ pub struct FilePatch {
     pub hunks: Vec<Hunk>,
 }
 
-fn strip_diff_prefix(raw: &str) -> String {
-    let mut trimmed = raw.split('\t').next().unwrap_or(raw).trim();
-    if trimmed == "/dev/null" {
-        return "/dev/null".to_string();
-    }
-    let unquoted;
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let mut raw_bytes = Vec::with_capacity(inner.len());
@@ -95,14 +91,76 @@ fn strip_diff_prefix(raw: &str) -> String {
                 idx += 1;
             }
         }
-        unquoted = String::from_utf8_lossy(&raw_bytes).into_owned();
-        trimmed = &unquoted;
+        return String::from_utf8_lossy(&raw_bytes).into_owned();
     }
-    trimmed
+    trimmed.to_string()
+}
+
+fn strip_diff_prefix(raw: &str) -> String {
+    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    if before_tab == "/dev/null" {
+        return "/dev/null".to_string();
+    }
+    let unquoted = unquote_git_path(before_tab);
+    unquoted
         .strip_prefix("a/")
-        .or_else(|| trimmed.strip_prefix("b/"))
-        .unwrap_or(trimmed)
+        .or_else(|| unquoted.strip_prefix("b/"))
+        .unwrap_or(&unquoted)
         .to_string()
+}
+
+fn take_quoted_token(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((&s[..=i], s[i + 1..].trim_start()));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_diff_git_header(rest: &str) -> (String, String) {
+    let rest = rest.trim();
+    if let Some((first, rem)) = take_quoted_token(rest) {
+        let second = take_quoted_token(rem).map_or(rem, |(tok, _)| tok);
+        return (strip_diff_prefix(first), strip_diff_prefix(second));
+    }
+    if rest.ends_with('"')
+        && let Some(pos) = rest.find(" \"")
+    {
+        return (
+            strip_diff_prefix(&rest[..pos]),
+            strip_diff_prefix(&rest[pos + 1..]),
+        );
+    }
+    // Common case where old and new paths are identical: `a/<p> b/<p>`.
+    if rest.starts_with("a/") && rest.len() >= 5 && (rest.len() - 5).is_multiple_of(2) {
+        let p_len = (rest.len() - 5) / 2;
+        if rest.is_char_boundary(2 + p_len)
+            && rest.is_char_boundary(5 + p_len)
+            && &rest[2 + p_len..5 + p_len] == " b/"
+            && rest[2..2 + p_len] == rest[5 + p_len..]
+        {
+            let p = rest[2..2 + p_len].to_string();
+            return (p.clone(), p);
+        }
+    }
+    if let Some((left, right)) = rest.strip_prefix("a/").and_then(|s| s.split_once(" b/")) {
+        return (left.to_string(), right.to_string());
+    }
+    let mut parts = rest.split_whitespace();
+    let old = parts.next().map(strip_diff_prefix).unwrap_or_default();
+    let new = parts.next().map(strip_diff_prefix).unwrap_or_default();
+    (old, new)
 }
 
 fn parse_range(part: &str) -> Result<(usize, usize)> {
@@ -140,6 +198,85 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize)> {
     Ok((old_start, old_count, new_start, new_count))
 }
 
+fn parse_hunks(lines: &[&str], i: &mut usize) -> Result<Vec<Hunk>> {
+    let mut hunks = Vec::new();
+    while *i < lines.len() && lines[*i].starts_with("@@ ") {
+        let (old_start, old_count, new_start, new_count) = parse_hunk_header(lines[*i])?;
+        *i += 1;
+        let mut hunk_lines = Vec::new();
+        let mut old_rem = old_count;
+        let mut new_rem = new_count;
+        while *i < lines.len() {
+            let l = lines[*i];
+            if l.starts_with('\\') {
+                // "\ No newline at end of file"
+                *i += 1;
+                continue;
+            }
+            if old_rem == 0 && new_rem == 0 {
+                break;
+            }
+            if let Some(rest) = l.strip_prefix(' ') {
+                hunk_lines.push(HunkLine::Context(rest.to_string()));
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+            } else if let Some(rest) = l.strip_prefix('-') {
+                if old_rem == 0 {
+                    break;
+                }
+                hunk_lines.push(HunkLine::Remove(rest.to_string()));
+                old_rem = old_rem.saturating_sub(1);
+            } else if let Some(rest) = l.strip_prefix('+') {
+                if new_rem == 0 {
+                    break;
+                }
+                hunk_lines.push(HunkLine::Add(rest.to_string()));
+                new_rem = new_rem.saturating_sub(1);
+            } else if l.is_empty() && old_rem > 0 && new_rem > 0 {
+                hunk_lines.push(HunkLine::Context(String::new()));
+                old_rem = old_rem.saturating_sub(1);
+                new_rem = new_rem.saturating_sub(1);
+            } else {
+                break;
+            }
+            *i += 1;
+        }
+        hunks.push(Hunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            lines: hunk_lines,
+        });
+    }
+    Ok(hunks)
+}
+
+fn parse_unified_headers_and_hunks(lines: &[&str], i: &mut usize) -> Result<FilePatch> {
+    let old_path = strip_diff_prefix(&lines[*i][4..]);
+    *i += 1;
+    if *i >= lines.len() || !lines[*i].starts_with("+++ ") {
+        return Err(Error::Diff(format!(
+            "expected '+++ ' header after '--- {old_path}'"
+        )));
+    }
+    let new_path = strip_diff_prefix(&lines[*i][4..]);
+    *i += 1;
+
+    let (kind, path) = if old_path == "/dev/null" {
+        (FileChangeKind::Added, new_path)
+    } else if new_path == "/dev/null" {
+        (FileChangeKind::Deleted, old_path)
+    } else if old_path != new_path {
+        (FileChangeKind::Renamed { old_path }, new_path)
+    } else {
+        (FileChangeKind::Modified, new_path)
+    };
+
+    let hunks = parse_hunks(lines, i)?;
+    Ok(FilePatch { path, kind, hunks })
+}
+
 /// Parse a unified diff string into per-file patches.
 pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
     let lines: Vec<&str> = diff.lines().collect();
@@ -148,82 +285,107 @@ pub fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>> {
 
     while i < lines.len() {
         let line = lines[i];
-        if !line.starts_with("--- ") {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let (git_old, git_new) = parse_diff_git_header(rest);
             i += 1;
-            continue;
-        }
-        let old_path = strip_diff_prefix(&line[4..]);
-        i += 1;
-        if i >= lines.len() || !lines[i].starts_with("+++ ") {
-            return Err(Error::Diff(format!(
-                "expected '+++ ' header after '--- {old_path}'"
-            )));
-        }
-        let new_path = strip_diff_prefix(&lines[i][4..]);
-        i += 1;
 
-        let (kind, path) = if old_path == "/dev/null" {
-            (FileChangeKind::Added, new_path)
-        } else if new_path == "/dev/null" {
-            (FileChangeKind::Deleted, old_path)
-        } else if old_path != new_path {
-            (FileChangeKind::Renamed { old_path }, new_path)
-        } else {
-            (FileChangeKind::Modified, new_path)
-        };
+            let mut new_file_mode = false;
+            let mut deleted_file_mode = false;
+            let mut mode_change = false;
+            let mut rename_from: Option<String> = None;
+            let mut rename_to: Option<String> = None;
+            let mut copy_from: Option<String> = None;
+            let mut copy_to: Option<String> = None;
+            let mut is_binary = false;
 
-        let mut hunks = Vec::new();
-        while i < lines.len() && lines[i].starts_with("@@ ") {
-            let (old_start, old_count, new_start, new_count) = parse_hunk_header(lines[i])?;
-            i += 1;
-            let mut hunk_lines = Vec::new();
-            let mut old_rem = old_count;
-            let mut new_rem = new_count;
-            while i < lines.len() {
-                let l = lines[i];
-                if l.starts_with('\\') {
-                    // "\ No newline at end of file"
-                    i += 1;
-                    continue;
-                }
-                if old_rem == 0 && new_rem == 0 {
-                    break;
-                }
-                if let Some(rest) = l.strip_prefix(' ') {
-                    hunk_lines.push(HunkLine::Context(rest.to_string()));
-                    old_rem = old_rem.saturating_sub(1);
-                    new_rem = new_rem.saturating_sub(1);
-                } else if let Some(rest) = l.strip_prefix('-') {
-                    if old_rem == 0 {
-                        break;
-                    }
-                    hunk_lines.push(HunkLine::Remove(rest.to_string()));
-                    old_rem = old_rem.saturating_sub(1);
-                } else if let Some(rest) = l.strip_prefix('+') {
-                    if new_rem == 0 {
-                        break;
-                    }
-                    hunk_lines.push(HunkLine::Add(rest.to_string()));
-                    new_rem = new_rem.saturating_sub(1);
-                } else if l.is_empty() && old_rem > 0 && new_rem > 0 {
-                    hunk_lines.push(HunkLine::Context(String::new()));
-                    old_rem = old_rem.saturating_sub(1);
-                    new_rem = new_rem.saturating_sub(1);
-                } else {
+            while i < lines.len()
+                && !lines[i].starts_with("diff --git ")
+                && !lines[i].starts_with("--- ")
+            {
+                let h = lines[i];
+                if h.starts_with("new file mode ") {
+                    new_file_mode = true;
+                } else if h.starts_with("deleted file mode ") {
+                    deleted_file_mode = true;
+                } else if h.starts_with("old mode ") || h.starts_with("new mode ") {
+                    mode_change = true;
+                } else if let Some(p) = h.strip_prefix("rename from ") {
+                    rename_from = Some(unquote_git_path(p));
+                } else if let Some(p) = h.strip_prefix("rename to ") {
+                    rename_to = Some(unquote_git_path(p));
+                } else if let Some(p) = h.strip_prefix("copy from ") {
+                    copy_from = Some(unquote_git_path(p));
+                } else if let Some(p) = h.strip_prefix("copy to ") {
+                    copy_to = Some(unquote_git_path(p));
+                } else if h.starts_with("Binary files ") || h == "GIT binary patch" {
+                    is_binary = true;
                     break;
                 }
                 i += 1;
             }
-            hunks.push(Hunk {
-                old_start,
-                old_count,
-                new_start,
-                new_count,
-                lines: hunk_lines,
-            });
+
+            if is_binary {
+                let target = rename_to
+                    .as_deref()
+                    .or(copy_to.as_deref())
+                    .unwrap_or(&git_new);
+                return Err(Error::Diff(format!(
+                    "binary file change is not supported: '{target}'"
+                )));
+            }
+            if copy_from.is_some() || copy_to.is_some() {
+                let from = copy_from.as_deref().unwrap_or(&git_old);
+                let to = copy_to.as_deref().unwrap_or(&git_new);
+                return Err(Error::Diff(format!(
+                    "file copy is not supported: '{from}' -> '{to}'"
+                )));
+            }
+
+            if i < lines.len() && lines[i].starts_with("--- ") {
+                let mut patch = parse_unified_headers_and_hunks(&lines, &mut i)?;
+                if let (Some(old_path), Some(new_path)) = (rename_from, rename_to) {
+                    patch.kind = FileChangeKind::Renamed { old_path };
+                    patch.path = new_path;
+                }
+                patches.push(patch);
+            } else if let (Some(old_path), Some(new_path)) = (rename_from, rename_to) {
+                patches.push(FilePatch {
+                    path: new_path,
+                    kind: FileChangeKind::Renamed { old_path },
+                    hunks: Vec::new(),
+                });
+            } else if new_file_mode {
+                patches.push(FilePatch {
+                    path: git_new,
+                    kind: FileChangeKind::Added,
+                    hunks: Vec::new(),
+                });
+            } else if deleted_file_mode {
+                patches.push(FilePatch {
+                    path: git_old,
+                    kind: FileChangeKind::Deleted,
+                    hunks: Vec::new(),
+                });
+            } else if mode_change {
+                return Err(Error::Diff(format!(
+                    "file mode change is not supported: '{git_new}'"
+                )));
+            }
+            continue;
         }
 
-        patches.push(FilePatch { path, kind, hunks });
+        if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            return Err(Error::Diff(format!(
+                "binary file change is not supported: {line}"
+            )));
+        }
+
+        if line.starts_with("--- ") {
+            patches.push(parse_unified_headers_and_hunks(&lines, &mut i)?);
+            continue;
+        }
+
+        i += 1;
     }
 
     if patches.is_empty() {
@@ -680,5 +842,240 @@ diff --git a/old.txt b/old.txt
             }
         );
         assert_eq!(patches[0].path, "menu/café.txt");
+    }
+
+    #[test]
+    fn parses_pure_renames_and_empty_files_and_rejects_binary_copy_and_mode_only() {
+        // Pure rename + empty new file + empty deleted file alongside a modified file.
+        let diff = concat!(
+            "diff --git a/del_empty b/del_empty\n",
+            "deleted file mode 100644\n",
+            "index e69de29..0000000\n",
+            "diff --git a/__init__.py b/__init__.py\n",
+            "new file mode 100644\n",
+            "index 0000000..e69de29\n",
+            "diff --git a/mv.txt b/moved.txt\n",
+            "similarity index 100%\n",
+            "rename from mv.txt\n",
+            "rename to moved.txt\n",
+            "diff --git a/keep.txt b/keep.txt\n",
+            "--- a/keep.txt\n",
+            "+++ b/keep.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let patches = parse_unified_diff(diff).unwrap();
+        assert_eq!(patches.len(), 4);
+        assert_eq!(patches[0].path, "del_empty");
+        assert_eq!(patches[0].kind, FileChangeKind::Deleted);
+        assert!(patches[0].hunks.is_empty());
+
+        assert_eq!(patches[1].path, "__init__.py");
+        assert_eq!(patches[1].kind, FileChangeKind::Added);
+        assert!(patches[1].hunks.is_empty());
+
+        assert_eq!(patches[2].path, "moved.txt");
+        assert_eq!(
+            patches[2].kind,
+            FileChangeKind::Renamed {
+                old_path: "mv.txt".to_string()
+            }
+        );
+        assert!(patches[2].hunks.is_empty());
+
+        assert_eq!(patches[3].path, "keep.txt");
+        assert_eq!(patches[3].kind, FileChangeKind::Modified);
+
+        // Binary diff (summary line) must fail naming the file, even alongside text edits.
+        let bin_diff = concat!(
+            "diff --git a/keep.txt b/keep.txt\n",
+            "--- a/keep.txt\n",
+            "+++ b/keep.txt\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "diff --git a/bin.dat b/bin.dat\n",
+            "Binary files a/bin.dat and b/bin.dat differ\n",
+        );
+        let err = parse_unified_diff(bin_diff).unwrap_err();
+        assert!(
+            matches!(err, Error::Diff(ref m) if m.contains("bin.dat")),
+            "{err:?}"
+        );
+
+        // GIT binary patch must also fail naming the file.
+        let git_bin_diff = concat!(
+            "diff --git a/img.png b/img.png\n",
+            "new file mode 100644\n",
+            "index 0000000..1234567\n",
+            "GIT binary patch\n",
+            "literal 4\n",
+            "LcmZQzU|<0R00031\n",
+        );
+        let err = parse_unified_diff(git_bin_diff).unwrap_err();
+        assert!(
+            matches!(err, Error::Diff(ref m) if m.contains("img.png")),
+            "{err:?}"
+        );
+
+        // Copy must fail naming the file.
+        let copy_diff = concat!(
+            "diff --git a/src.txt b/dst.txt\n",
+            "similarity index 100%\n",
+            "copy from src.txt\n",
+            "copy to dst.txt\n",
+        );
+        let err = parse_unified_diff(copy_diff).unwrap_err();
+        assert!(
+            matches!(err, Error::Diff(ref m) if m.contains("dst.txt")),
+            "{err:?}"
+        );
+
+        // Mode-only change must fail naming the file.
+        let mode_diff = concat!(
+            "diff --git a/run.sh b/run.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+        );
+        let err = parse_unified_diff(mode_diff).unwrap_err();
+        assert!(
+            matches!(err, Error::Diff(ref m) if m.contains("run.sh")),
+            "{err:?}"
+        );
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn end_to_end_pr_from_diff_applies_pure_rename_and_empty_files() {
+        use crate::{ClientOptions, open_url};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/branches/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "main",
+                "commit": {"sha": "base123", "commit": {"message": "init"}}
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/mv.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": "mv.txt",
+                "sha": "mv_sha",
+                "size": 5,
+                "content": "aGVsbG8="
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/contents/del_empty"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "path": "del_empty",
+                "sha": "del_sha",
+                "size": 0,
+                "content": ""
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/git/refs"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": {"sha": "base123"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/contents/moved.txt"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "commit": {"sha": "c1"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/o/r/contents/mv.txt"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commit": {"sha": "c2"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .and(path("/repos/o/r/contents/__init__.py"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "commit": {"sha": "c3"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/repos/o/r/contents/del_empty"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "commit": {"sha": "c4"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/pulls"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "number": 99,
+                "title": "Rename and empty files",
+                "body": "",
+                "state": "open",
+                "head": {"ref": "feat/rename"},
+                "base": {"ref": "main"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let repo = open_url(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("tok"),
+        )
+        .unwrap();
+
+        let diff = concat!(
+            "diff --git a/mv.txt b/moved.txt\n",
+            "similarity index 100%\n",
+            "rename from mv.txt\n",
+            "rename to moved.txt\n",
+            "diff --git a/__init__.py b/__init__.py\n",
+            "new file mode 100644\n",
+            "index 0000000..e69de29\n",
+            "diff --git a/del_empty b/del_empty\n",
+            "deleted file mode 100644\n",
+            "index e69de29..0000000\n",
+        );
+
+        let pr = repo
+            .create_pull_request_from_diff(&CreatePullRequestFromDiff {
+                title: "Rename and empty files".into(),
+                body: String::new(),
+                base_branch: "main".into(),
+                diff: diff.into(),
+                head_branch: Some("feat/rename".into()),
+                draft: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pr.number, 99);
     }
 }
