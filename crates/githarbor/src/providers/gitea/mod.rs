@@ -522,6 +522,10 @@ impl GiteaRepository {
                     && c.line() == Some(line)
                     && c.body.trim() == comment.body.trim()
             };
+            // The only one is it, also when the server stored its text or path in another form.
+            if listed.len() == 1 {
+                return listed.into_iter().next();
+            }
             listed.into_iter().filter(same).max_by_key(|c| c.id)
         });
         let problem = match found {

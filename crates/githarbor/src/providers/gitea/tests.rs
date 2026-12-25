@@ -841,6 +841,18 @@ async fn a_line_comment_has_its_own_id_not_the_one_of_the_review() {
 }
 
 #[tokio::test]
+async fn the_only_line_comment_of_the_review_is_the_posted_one() {
+    let stored = serde_json::json!({
+        "id": 907, "path": "a.rs", "body": "why?\n\nadded by a filter", "position": 3,
+        "original_position": 0, "user": { "login": "phil65" }, "resolver": null,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let listed = ResponseTemplate::new(200).set_body_json(serde_json::json!([stored]));
+    let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+    assert_eq!(sent.unwrap().id, "907");
+}
+
+#[tokio::test]
 async fn a_line_comment_with_an_unknown_id_is_reported_as_posted() {
     for listed in [
         ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
