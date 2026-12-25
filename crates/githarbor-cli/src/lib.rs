@@ -1,3 +1,5 @@
+#[macro_use]
+mod output;
 mod commands;
 pub mod mcp;
 #[cfg(test)]
@@ -12,6 +14,8 @@ use githarbor::{
     ClientOptions, ForgeKind, IssueStateFilter, MergeMethod, PullRequestStateFilter, Repository,
     ReviewEvent, open_auto,
 };
+
+pub use output::report;
 
 #[derive(Parser)]
 #[command(
@@ -768,7 +772,9 @@ pub(crate) fn print_json<T: serde::Serialize>(val: &T) -> Result<(), Box<dyn std
 #[inline(never)]
 fn print_completions(shell: Shell) {
     let mut cmd = Cli::command();
-    clap_complete::generate(shell, &mut cmd, "githarbor", &mut std::io::stdout());
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "githarbor", &mut script);
+    print!("{}", String::from_utf8_lossy(&script));
 }
 
 /// `3` when a pull request's head was not the expected one, so that a script can tell that it only
