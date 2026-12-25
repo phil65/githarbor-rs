@@ -456,6 +456,22 @@ impl rmcp::model::IntoContents for ToolError {
     }
 }
 
+/// A list as JSON, and in a second text block what is missing from it.
+#[derive(Debug)]
+pub struct ListResult {
+    pub json: String,
+    pub notice: Option<String>,
+}
+
+impl rmcp::model::IntoContents for ListResult {
+    fn into_contents(self) -> Vec<rmcp::model::ContentBlock> {
+        std::iter::once(self.json)
+            .chain(self.notice)
+            .map(rmcp::model::ContentBlock::text)
+            .collect()
+    }
+}
+
 pub(crate) fn to_tool_json<T: Serialize>(value: &T) -> Result<String, ToolError> {
     serde_json::to_string_pretty(value)
         .map_err(|e| ToolError::new(format!("serialization error: {e}")))
@@ -787,7 +803,8 @@ impl GitHarborMcp {
         Ok(text.to_string())
     }
 
-    /// List files and directories in a repository tree.
+    /// List files and directories in a repository tree (at most `limit`, default 500; a second text
+    /// says when there are more).
     #[tool(annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -797,7 +814,7 @@ impl GitHarborMcp {
     pub async fn list_tree(
         &self,
         Parameters(p): Parameters<ListTreeParam>,
-    ) -> Result<String, ToolError> {
+    ) -> Result<ListResult, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
         let mut entries = repo
             .list_tree(
@@ -808,10 +825,17 @@ impl GitHarborMcp {
             .await
             .map_err(map_err)?;
         let limit = p.limit.unwrap_or(DEFAULT_MAX_TREE_ENTRIES);
-        if entries.len() > limit {
-            entries.truncate(limit);
-        }
-        to_tool_json(&entries)
+        let total = entries.len();
+        entries.truncate(limit);
+        let notice = (total > limit).then(|| {
+            format!(
+                "[truncated: showed {limit} of {total} entries; pass a larger limit or a path to view more]"
+            )
+        });
+        Ok(ListResult {
+            json: to_tool_json(&entries)?,
+            notice,
+        })
     }
 
     /// Get repository language statistics.
