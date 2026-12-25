@@ -1183,3 +1183,65 @@ async fn a_resolved_thread_does_not_hide_another_one_with_its_line_number() {
         ]
     );
 }
+
+#[tokio::test]
+async fn issues_without_the_label_are_no_matches() {
+    let server = MockServer::start().await;
+    let issue = |number: u64, labels: &[&str]| {
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|name| serde_json::json!({ "id": 1, "name": name }))
+            .collect();
+        serde_json::json!({ "number": number, "title": "T", "state": "open", "labels": labels })
+    };
+    // The server knows none of the labels, so it lists all issues.
+    let issues = "/api/v1/repos/phil65/repo/issues";
+    let next = format!("<{}{issues}?page=2>; rel=\"next\"", server.uri());
+    Mock::given(method("GET"))
+        .and(path(issues))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            issue(3, &["Org/Bug", "ui"]),
+            issue(4, &["org/bug"])
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(issues))
+        .and(query_param("type", "issues"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", next.as_str())
+                .set_body_json(serde_json::json!([issue(1, &[]), issue(2, &["ui"])])),
+        )
+        .mount(&server)
+        .await;
+    let repo = thread_repo(&server);
+    for (labels, limit, expected) in [
+        (vec![], None, vec![1, 2, 3, 4]),
+        (vec!["typo"], None, vec![]),
+        (vec!["org/bug"], None, vec![3, 4]),
+        (vec!["org/bug"], Some(1), vec![3]),
+        (vec!["org/bug", "ui"], None, vec![3]),
+        (vec!["org/bug, ui"], None, vec![3]),
+        (vec![""], None, vec![1, 2, 3, 4]),
+    ] {
+        let labels: Vec<String> = labels.into_iter().map(String::from).collect();
+        let opts = ListIssuesOpts {
+            labels: labels.clone(),
+            limit,
+            ..Default::default()
+        };
+        let search = SearchIssuesOpts {
+            labels: labels.clone(),
+            limit,
+            ..Default::default()
+        };
+        let listed = repo.list_issues(&opts).await.unwrap();
+        let found = repo.search_issues("T", &search).await.unwrap();
+        for issues in [listed, found] {
+            let numbers: Vec<u64> = issues.iter().map(|i| i.number).collect();
+            assert_eq!(numbers, expected, "{labels:?}");
+        }
+    }
+}

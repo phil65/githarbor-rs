@@ -361,6 +361,21 @@ impl GiteaRepository {
     }
 }
 
+/// Whether an issue has all of these labels. The server leaves out those that the repository does not
+/// have, a misspelled one or one of the organization, and then lists issues without them.
+fn has_labels(issue: &GtIssue, wanted: &[String]) -> bool {
+    let has = |name: &str| {
+        // Some databases compare names without case.
+        let name = name.trim().to_lowercase();
+        let mut labels = issue.labels.iter().flatten();
+        name.is_empty() || labels.any(|label| label.name.trim().to_lowercase() == name)
+    };
+    // The server takes one list separated by commas.
+    wanted
+        .iter()
+        .all(|name| has(name) || name.split(',').all(has))
+}
+
 /// A comment of a review. Its two line fields are named like GitHub's diff positions, but hold line
 /// numbers.
 fn line_comment(comment: &ReviewLineComment) -> serde_json::Value {
@@ -1195,7 +1210,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &query, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &query, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
@@ -1217,7 +1234,9 @@ impl ForgeRepository for GiteaRepository {
         }
         let raw: Vec<GtIssue> = self
             .http
-            .paginate_link(&self.repo_path("/issues"), &params, opts.limit)
+            .paginate_link_filtered(&self.repo_path("/issues"), &params, opts.limit, |issue| {
+                has_labels(issue, &opts.labels)
+            })
             .await?;
         Ok(raw.into_iter().map(GtIssue::into_model).collect())
     }
