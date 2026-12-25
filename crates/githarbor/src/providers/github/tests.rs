@@ -774,7 +774,10 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
     .await
     .unwrap();
 
-    let br = repo.create_branch("feat/new", &"d".repeat(40)).await.unwrap();
+    let br = repo
+        .create_branch("feat/new", &"d".repeat(40))
+        .await
+        .unwrap();
     assert_eq!(br.name, "feat/new");
     assert_eq!(br.sha, "deadbeef");
 
@@ -1777,4 +1780,36 @@ async fn a_branch_is_created_from_a_name_as_well_as_a_sha() {
     // Nothing is written for an unknown name.
     let unknown = repo.create_branch("feat/x", "nope").await;
     assert!(matches!(unknown, Err(Error::NotFound(_))), "{unknown:?}");
+}
+
+#[tokio::test]
+async fn get_branch_tells_the_default_branch() {
+    let server = MockServer::start().await;
+    let info = serde_json::json!({
+        "id": 1, "name": "r", "full_name": "o/r", "owner": { "login": "o" },
+        "default_branch": "main", "html_url": "https://forge/o/r"
+    });
+    let mut answers = vec![("/repos/o/r".to_string(), info)];
+    for name in ["main", "dev"] {
+        let commit = serde_json::json!({ "sha": "c1", "id": "c1", "commit": { "message": "m" } });
+        answers.push((
+            format!("/repos/o/r/branches/{name}"),
+            serde_json::json!({ "name": name, "commit": commit }),
+        ));
+    }
+    for (at, answer) in answers {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    assert!(repo.get_branch("main").await.unwrap().default);
+    assert!(!repo.get_branch("dev").await.unwrap().default);
+    let missing = repo.get_branch("nope").await;
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
 }
