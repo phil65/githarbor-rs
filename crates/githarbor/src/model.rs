@@ -1139,6 +1139,9 @@ pub struct UpdateIssue {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpdatePullRequest {
+    /// On GitLab, Gitea and Forgejo a prefix of the title (`Draft:`, `WIP:`) makes a draft. It is kept
+    /// when the new title has none, unless the title stays the same otherwise: then the pull request
+    /// is ready.
     pub title: Option<String>,
     pub body: Option<String>,
     pub state: Option<IssueState>,

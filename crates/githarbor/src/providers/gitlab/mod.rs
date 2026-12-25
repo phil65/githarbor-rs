@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::commit_files::confirm_branch;
 use crate::commit_search;
 use crate::concurrent::map_concurrent;
+use crate::draft;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
@@ -249,6 +250,9 @@ impl GitLabRepository {
         self.http.delete(&path).await
     }
 }
+
+/// What makes a merge request a draft at the start of its title, in any case.
+const DRAFT_PREFIXES: &[&str] = &["Draft:", "[Draft]", "(Draft)"];
 
 /// The note that a review leaves. A user who cannot request changes (it takes a license) still says
 /// so in the text.
@@ -901,8 +905,8 @@ impl ForgeRepository for GitLabRepository {
             source_branch: &'a str,
             target_branch: &'a str,
         }
-        let title = if req.draft && !req.title.starts_with("Draft:") {
-            format!("Draft: {}", req.title)
+        let title = if req.draft {
+            draft::mark(&req.title, DRAFT_PREFIXES)
         } else {
             req.title.clone()
         };
@@ -935,8 +939,16 @@ impl ForgeRepository for GitLabRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             target_branch: Option<&'a str>,
         }
+        let path = self.project_path(&format!("/merge_requests/{number}"));
+        let mut title = req.title.clone();
+        if let Some(ref mut title) = title {
+            let now: GlMergeRequest = self.http.get_json(&path, &[]).await?;
+            if now.draft.or(now.work_in_progress).unwrap_or(false) {
+                *title = draft::keep(&now.title, title, DRAFT_PREFIXES);
+            }
+        }
         let body = Body {
-            title: req.title.as_deref(),
+            title: title.as_deref(),
             description: req.body.as_deref(),
             state_event: req.state.map(|s| match s {
                 IssueState::Open => "reopen",
@@ -944,7 +956,6 @@ impl ForgeRepository for GitLabRepository {
             }),
             target_branch: req.base_branch.as_deref(),
         };
-        let path = self.project_path(&format!("/merge_requests/{number}"));
         let raw: GlMergeRequest = self.http.put_json(&path, &body).await?;
         Ok(raw.into_model())
     }

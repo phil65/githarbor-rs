@@ -405,6 +405,18 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/pulls/40"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 40,
+            "title": "GT Diff PR",
+            "state": "open",
+            "head": {"ref": "feat/gt"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("PATCH"))
         .and(path("/repos/forgejo/forgejo/pulls/40"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1494,5 +1506,47 @@ async fn issues_without_the_label_are_no_matches() {
             let numbers: Vec<u64> = issues.iter().map(|i| i.number).collect();
             assert_eq!(numbers, expected, "{labels:?}");
         }
+    }
+}
+
+#[tokio::test]
+async fn gitea_a_draft_stays_one_when_its_title_changes() {
+    let server = MockServer::start().await;
+    let pull = |title: &str| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 1, "title": title, "state": "open", "draft": title.starts_with("wip:"),
+            "head": { "ref": "a", "sha": "s" }, "base": { "ref": "main", "sha": "t" }
+        }))
+    };
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/pulls/1"))
+        .respond_with(pull("wip: Add cache"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(pull("x"))
+        .mount(&server)
+        .await;
+    let repo = open_url(
+        "https://gitea.com/acme/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    for (new, sent) in [
+        ("Add a cache", "wip: Add a cache"),
+        ("[WIP] Add a cache", "[WIP] Add a cache"),
+        // Only the prefix is gone: it is ready.
+        ("Add cache", "Add cache"),
+    ] {
+        let req = UpdatePullRequest {
+            title: Some(new.into()),
+            ..Default::default()
+        };
+        repo.update_pull_request(1, &req).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body, serde_json::json!({ "title": sent }));
     }
 }

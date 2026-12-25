@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
 use crate::concurrent::map_concurrent;
+use crate::draft;
 use crate::error::{Error, Result};
 use crate::events::{
     Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP, last_change,
@@ -367,6 +368,10 @@ impl GiteaRepository {
         Ok(ids)
     }
 }
+
+/// What makes a pull request a draft at the start of its title, in any case. The server can have
+/// other prefixes in its settings.
+const DRAFT_PREFIXES: &[&str] = &["WIP:", "[WIP]"];
 
 /// Whether an issue has all of these labels. The server leaves out those that the repository does not
 /// have, a misspelled one or one of the organization, and then lists issues without them.
@@ -1401,8 +1406,8 @@ impl ForgeRepository for GiteaRepository {
             head: &'a str,
             base: &'a str,
         }
-        let title = if req.draft && !req.title.starts_with("WIP:") {
-            format!("WIP: {}", req.title)
+        let title = if req.draft {
+            draft::mark(&req.title, DRAFT_PREFIXES)
         } else {
             req.title.clone()
         };
@@ -1435,8 +1440,16 @@ impl ForgeRepository for GiteaRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             base: Option<&'a str>,
         }
+        let path = self.repo_path(&format!("/pulls/{number}"));
+        let mut title = req.title.clone();
+        if let Some(ref mut title) = title {
+            let now: GtPullRequest = self.http.get_json(&path, &[]).await?;
+            if now.draft.unwrap_or(false) {
+                *title = draft::keep(&now.title, title, DRAFT_PREFIXES);
+            }
+        }
         let body = Body {
-            title: req.title.as_deref(),
+            title: title.as_deref(),
             body: req.body.as_deref(),
             state: req.state.map(|s| match s {
                 IssueState::Open => "open",
@@ -1444,7 +1457,6 @@ impl ForgeRepository for GiteaRepository {
             }),
             base: req.base_branch.as_deref(),
         };
-        let path = self.repo_path(&format!("/pulls/{number}"));
         let raw: GtPullRequest = self.http.patch_json(&path, &body).await?;
         Ok(raw.into_model())
     }

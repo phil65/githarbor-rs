@@ -1691,3 +1691,48 @@ async fn gitlab_create_repository_rejects_missing_group_or_other_user() {
     let group = crate::open_owner("https://gitlab.com/acme", opts).unwrap();
     group.create_repository(&req).await.unwrap();
 }
+
+#[tokio::test]
+async fn gitlab_a_draft_stays_one_when_its_title_changes() {
+    let server = MockServer::start().await;
+    let merge_request = |title: &str| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 1, "title": title, "state": "opened", "draft": title.starts_with('['),
+            "source_branch": "a", "target_branch": "main"
+        }))
+    };
+    for (iid, title) in [(1, "[Draft] Add cache"), (2, "Add cache")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/acme%2Fapp/merge_requests/{iid}")))
+            .respond_with(merge_request(title))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("PUT"))
+        .respond_with(merge_request("x"))
+        .mount(&server)
+        .await;
+    let repo = open_url(
+        "https://gitlab.com/acme/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    for (iid, new, sent) in [
+        (1, "Add a cache", "[Draft] Add a cache"),
+        (1, "Draft: Add a cache", "Draft: Add a cache"),
+        // Only the prefix is gone: it is ready.
+        (1, "Add cache", "Add cache"),
+        (2, "Add a cache", "Add a cache"),
+    ] {
+        let req = UpdatePullRequest {
+            title: Some(new.into()),
+            ..Default::default()
+        };
+        repo.update_pull_request(iid, &req).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body, serde_json::json!({ "title": sent }));
+    }
+}
