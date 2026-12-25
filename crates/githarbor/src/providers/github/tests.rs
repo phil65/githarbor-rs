@@ -427,6 +427,13 @@ async fn github_ci_debugging_loop_and_labels_milestones() {
 #[tokio::test]
 async fn github_issue_and_pr_reactions() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "phil65" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/repos/phil65/githarbor/issues/12/reactions"))
@@ -819,6 +826,13 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
 #[tokio::test]
 async fn github_comment_lifecycle_and_review_threads() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "phil65" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("PATCH"))
         .and(path("/repos/phil65/githarbor/issues/comments/500"))
@@ -1928,6 +1942,13 @@ async fn github_compare_branches_paginates_all_commits_beyond_250() {
 #[tokio::test]
 async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "me" })),
+        )
+        .mount(&server)
+        .await;
     let repo_path = "/repos/o/r";
     let comment = |id: u64, body: &str| {
         serde_json::json!({
@@ -2148,4 +2169,74 @@ async fn commit_search_respects_branch_and_path() {
         let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
         assert_eq!(messages, expected, "{opts:?}");
     }
+}
+
+/// Somebody else's reaction stays, also when it is the only one with that name.
+#[tokio::test]
+async fn github_only_the_own_reaction_is_removed() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let by = |id: u64, login: &str, content: &str| serde_json::json!({ "id": id, "content": content, "user": { "login": login } });
+    for list in ["issues/5", "issues/comments/6"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/{list}/reactions")))
+            .respond_with(ok(serde_json::json!([
+                by(100, "bob", "+1"),
+                by(101, "bob", "eyes"),
+                by(102, "Me[bot]", "eyes")
+            ])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    // The token of an app: only GraphQL tells whose it is.
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            serde_json::json!({ "message": "Resource not accessible by integration" }),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ok(serde_json::json!({
+            "data": { "viewer": { "login": "me[bot]" } }
+        })))
+        .up_to_n_times(4)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let bobs = [
+        repo.remove_issue_reaction(5, "+1").await,
+        repo.remove_comment_reaction(5, "6", "+1", false).await,
+    ];
+    for refused in bobs {
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    }
+    repo.remove_issue_reaction(5, "eyes").await.unwrap();
+    repo.remove_comment_reaction(5, "6", "eyes", false)
+        .await
+        .unwrap();
+    // Nobody tells whose token it is.
+    let unknown = repo.remove_issue_reaction(5, "eyes").await;
+    assert!(matches!(unknown, Err(Error::Auth(_))), "{unknown:?}");
+    let requests = server.received_requests().await.unwrap();
+    let deleted: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "/repos/o/r/issues/5/reactions/102",
+            "/repos/o/r/issues/comments/6/reactions/102"
+        ]
+    );
 }

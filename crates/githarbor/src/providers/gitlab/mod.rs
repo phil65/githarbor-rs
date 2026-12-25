@@ -216,32 +216,37 @@ impl GitLabRepository {
         })
     }
 
+    /// Id of the caller's own reaction with this name: others may have the same one, and an
+    /// administrator can delete those, too.
+    async fn own_reaction(
+        &self,
+        mut reactions: Vec<Reaction>,
+        name: &str,
+        on: &str,
+    ) -> Result<String> {
+        let content = normalize_reaction_content(name);
+        reactions.retain(|r| r.content == content);
+        let missing =
+            || Error::NotFound(format!("no '{name}' reaction by the current user on {on}"));
+        if reactions.is_empty() {
+            return Err(missing());
+        }
+        let me: GlUser = self.http.get_json("/user", &[]).await?;
+        let mine = reactions.into_iter().find(|r| {
+            let user = r.user.as_ref();
+            user.is_some_and(|user| user.username.eq_ignore_ascii_case(&me.username))
+        });
+        mine.and_then(|r| r.id).ok_or_else(missing)
+    }
+
     async fn remove_award_emoji(&self, kind: &str, number: u64, reaction: &str) -> Result<()> {
         let trimmed = reaction.trim();
         let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let awards = self.list_award_emoji(kind, number).await?;
-            let matches: Vec<Reaction> =
-                awards.into_iter().filter(|r| r.content == target).collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_username = me.map(|u| u.username);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_username.as_deref().is_some_and(|u_name| {
-                            r.user.as_ref().is_some_and(|u| u.username == u_name)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen
-                .and_then(|r| r.id.clone())
-                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+            self.own_reaction(awards, trimmed, &format!("#{number}"))
+                .await?
         };
         let path = self.project_path(&format!(
             "/{kind}/{number}/award_emoji/{}",
@@ -1883,29 +1888,11 @@ impl ForgeRepository for GitLabRepository {
         let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
-            let awards = self
+            let reactions = self
                 .list_comment_reactions(number, comment_id, is_pr)
                 .await?;
-            let matches: Vec<Reaction> =
-                awards.into_iter().filter(|r| r.content == target).collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_username = me.map(|u| u.username);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_username.as_deref().is_some_and(|u_name| {
-                            r.user.as_ref().is_some_and(|u| u.username == u_name)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
-                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
-            })?
+            self.own_reaction(reactions, trimmed, &format!("comment {comment_id}"))
+                .await?
         };
         let path = self.project_path(&format!(
             "/{kind}/{number}/notes/{}/award_emoji/{}",

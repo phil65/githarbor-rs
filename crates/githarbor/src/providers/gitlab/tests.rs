@@ -369,6 +369,13 @@ async fn gitlab_commit_status_follows_the_pipeline_rules() {
 #[tokio::test]
 async fn gitlab_issue_and_mr_reactions() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "username": "alice" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji"))
@@ -1735,4 +1742,64 @@ async fn gitlab_a_draft_stays_one_when_its_title_changes() {
         let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
         assert_eq!(body, serde_json::json!({ "title": sent }));
     }
+}
+
+/// Somebody else's reaction stays, also when it is the only one with that name.
+#[tokio::test]
+async fn gitlab_only_the_own_reaction_is_removed() {
+    let server = MockServer::start().await;
+    let by = |id: u64, name: &str, user: &str| serde_json::json!({ "id": id, "name": name, "user": { "username": user } });
+    for list in ["issues/5", "merge_requests/7/notes/6"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/o%2Fr/{list}/award_emoji")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                by(100, "thumbsup", "bob"),
+                by(101, "tada", "bob"),
+                by(102, "tada", "me")
+            ])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "username": "me" })),
+        )
+        .up_to_n_times(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let bobs = [
+        repo.remove_issue_reaction(5, "+1").await,
+        repo.remove_comment_reaction(7, "6", "+1", true).await,
+    ];
+    for refused in bobs {
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    }
+    repo.remove_issue_reaction(5, "hooray").await.unwrap();
+    repo.remove_comment_reaction(7, "6", "hooray", true)
+        .await
+        .unwrap();
+    // `/user` cannot be read any more.
+    assert!(repo.remove_issue_reaction(5, "hooray").await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    let deleted: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "/projects/o%2Fr/issues/5/award_emoji/102",
+            "/projects/o%2Fr/merge_requests/7/notes/6/award_emoji/102"
+        ]
+    );
 }

@@ -131,6 +131,46 @@ impl GitHubRepository {
         }
     }
 
+    /// Name of the account that the token belongs to.
+    async fn viewer(&self) -> Result<String> {
+        match self.http.get_json::<GhUser>("/user", &[]).await {
+            Ok(user) => Ok(user.login),
+            // The token of an app, such as the one in GitHub Actions, may not read `/user`.
+            Err(Error::Auth(refused)) => {
+                let query = serde_json::json!({ "query": "query { viewer { login } }" });
+                let viewer = self.graphql("viewer", &query).await.ok();
+                let login = viewer
+                    .as_ref()
+                    .and_then(|v| v.pointer("/data/viewer/login")?.as_str());
+                login.map(str::to_string).ok_or(Error::Auth(refused))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Id of the caller's own reaction with this name: others may have the same one, and some tokens
+    /// can delete those, too.
+    async fn own_reaction(
+        &self,
+        mut reactions: Vec<Reaction>,
+        name: &str,
+        on: &str,
+    ) -> Result<String> {
+        let content = normalize_reaction_content(name);
+        reactions.retain(|r| r.content == content);
+        let missing =
+            || Error::NotFound(format!("no '{name}' reaction by the current user on {on}"));
+        if reactions.is_empty() {
+            return Err(missing());
+        }
+        let viewer = self.viewer().await?;
+        let mine = reactions.into_iter().find(|r| {
+            let user = r.user.as_ref();
+            user.is_some_and(|user| user.username.eq_ignore_ascii_case(&viewer))
+        });
+        mine.and_then(|r| r.id).ok_or_else(missing)
+    }
+
     /// Kind and mode of what is at `path`, read directory by directory: a recursive listing is cut
     /// for large repositories.
     async fn tree_entry(
@@ -2189,29 +2229,9 @@ impl ForgeRepository for GitHubRepository {
         let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let reactions = self.list_issue_reactions(number).await?;
-            let matches: Vec<Reaction> = reactions
-                .into_iter()
-                .filter(|r| r.content == target)
-                .collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_login = me.map(|u| u.login);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_login.as_deref().is_some_and(|login| {
-                            r.user.as_ref().is_some_and(|u| u.username == login)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen
-                .and_then(|r| r.id.clone())
-                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+            self.own_reaction(reactions, trimmed, &format!("#{number}"))
+                .await?
         };
         let path = self.repo_path(&format!(
             "/issues/{number}/reactions/{}",
@@ -2351,31 +2371,11 @@ impl ForgeRepository for GitHubRepository {
         let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let reactions = self
                 .list_comment_reactions(number, comment_id, is_pr)
                 .await?;
-            let matches: Vec<Reaction> = reactions
-                .into_iter()
-                .filter(|r| r.content == target)
-                .collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_login = me.map(|u| u.login);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_login.as_deref().is_some_and(|login| {
-                            r.user.as_ref().is_some_and(|u| u.username == login)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
-                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
-            })?
+            self.own_reaction(reactions, trimmed, &format!("comment {comment_id}"))
+                .await?
         };
         let reaction_id = &encode_segment(&reaction_id);
         self.on_comment(number, comment_id, is_pr, |comment| async move {
