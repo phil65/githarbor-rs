@@ -2780,7 +2780,7 @@ impl ForgeOwner for GitHubOwner {
         let mut seen_cursors = std::collections::HashSet::new();
         let page_size = opts.limit.map(|l| l.clamp(1, 20)).unwrap_or(20);
 
-        for _ in 0..15 {
+        loop {
             let mut vars = serde_json::json!({
                 "first": page_size,
                 "after": cursor,

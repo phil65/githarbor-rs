@@ -1623,3 +1623,50 @@ async fn github_summaries_of_an_unreadable_owner_are_an_error() {
     let err = owner.list_repository_summaries(&opts).await.unwrap_err();
     assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
 }
+
+#[tokio::test]
+async fn github_summaries_paginate_past_300_repositories() {
+    let pages = 16usize;
+    let per_page = 20usize;
+    let answers: Vec<ResponseTemplate> = (0..pages)
+        .map(|page| {
+            let nodes: Vec<serde_json::Value> = (0..per_page)
+                .map(|j| {
+                    let idx = page * per_page + j;
+                    serde_json::json!({
+                        "name": format!("repo-{idx}"),
+                        "nameWithOwner": format!("acme/repo-{idx}"),
+                        "url": format!("https://github.com/acme/repo-{idx}"),
+                        "isPrivate": false,
+                        "isArchived": false,
+                        "isFork": false,
+                        "stargazerCount": 0,
+                        "forkCount": 0
+                    })
+                })
+                .collect();
+            let has_next = page + 1 < pages;
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "repositoryOwner": {
+                        "repositories": {
+                            "pageInfo": {
+                                "hasNextPage": has_next,
+                                "endCursor": if has_next { Some(format!("c{page}")) } else { None }
+                            },
+                            "nodes": nodes
+                        }
+                    }
+                }
+            }))
+        })
+        .collect();
+
+    let (_server, owner) = github_owner_with_graphql(answers).await;
+    let summaries = owner
+        .list_repository_summaries(&crate::ListRepoSummariesOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(summaries.len(), pages * per_page);
+    assert_eq!(summaries[319].info.name, "repo-319");
+}

@@ -2260,7 +2260,7 @@ impl GitLabOwner {
         let mut seen_cursors = std::collections::HashSet::new();
         let mut matched_root = false;
 
-        for _ in 0..15 {
+        loop {
             let payload = serde_json::json!({
                 "query": query,
                 "variables": {
