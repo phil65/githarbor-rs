@@ -22,8 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pipes and files.
 
 ### Fixed
+- Gitea, Forgejo: requests that create something in a renamed repository did nothing, some without an error:
+  the answer is a `301`, after which the `POST` was sent as a `GET`.
 - CLI: `githarbor issues | head` ended with a panic when `head` was done first.
-
 ## [0.15.0] - 2026-12-24
 
 ### Added

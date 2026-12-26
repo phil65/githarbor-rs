@@ -319,17 +319,12 @@ enum CrossOrigin {
 ///
 /// `stop_at_sign_in` is for [`HttpClient::with_sign_in_detection`] only: a redirect to a sign-in
 /// page is then returned as the response instead of being followed.
-///
-/// A redirect to another endpoint than the one below `base_url` that was asked for is returned as the
-/// response, too: [`HttpClient::send`] knows the method of the request and decides.
 fn build_client(
     user_agent: &str,
     timeout: Duration,
-    base_url: &str,
     cross_origin: CrossOrigin,
     stop_at_sign_in: bool,
 ) -> Result<reqwest::Client> {
-    let base_len = Url::parse(base_url).map_or(0, |base| path_names(&base).len());
     // Never leave this to `reqwest`: it strips `Authorization` only for the first request to
     // another origin and sends it again after a second redirect there, and it never strips custom
     // headers like GitLab's `PRIVATE-TOKEN`.
@@ -353,12 +348,6 @@ fn build_client(
                 attempt.url().origin().ascii_serialization()
             );
             return attempt.error(msg);
-        }
-        if cross_origin != CrossOrigin::Follow
-            && let Some(asked) = attempt.previous().first()
-            && is_other_endpoint(asked, attempt.url(), base_len)
-        {
-            return attempt.stop();
         }
         attempt.follow()
     });
@@ -405,7 +394,7 @@ impl HttpClient {
             .to_string();
         let cross_origin = cross_origin_redirects(auth_scheme, token.is_some());
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = build_client(&user_agent, opts.timeout, &base_url, cross_origin, false)?;
+        let client = build_client(&user_agent, opts.timeout, cross_origin, false)?;
 
         Ok(Self {
             client,
@@ -438,13 +427,7 @@ impl HttpClient {
     /// Azure DevOps answers calls without (valid) credentials this way instead of with a `401`.
     pub fn with_sign_in_detection(mut self) -> Result<Self> {
         let cross_origin = cross_origin_redirects(self.auth_scheme, self.token.is_some());
-        self.client = build_client(
-            &self.user_agent,
-            self.timeout,
-            &self.base_url,
-            cross_origin,
-            true,
-        )?;
+        self.client = build_client(&self.user_agent, self.timeout, cross_origin, true)?;
         self.anonymous_client = Arc::new(OnceLock::new());
         self.sign_in_detection = true;
         Ok(self)
@@ -488,7 +471,6 @@ impl HttpClient {
         let built = build_client(
             &self.user_agent,
             self.timeout,
-            &self.base_url,
             CrossOrigin::Follow,
             self.sign_in_detection,
         )?;
@@ -498,7 +480,7 @@ impl HttpClient {
 
     /// Send a request of `self.client`. A redirect of a `GET` to another origin (such as GitHub's
     /// job logs in Azure Blob Storage) is followed without credentials, here and at every further
-    /// redirect. That of another method is an error, as is one to another endpoint.
+    /// redirect.
     async fn send(
         &self,
         req: reqwest::RequestBuilder,
@@ -507,11 +489,39 @@ impl HttpClient {
         let (client, req) = req.build_split();
         let req = req?;
         let method = req.method().clone();
-        let reads = method == Method::GET || method == Method::HEAD;
-        let mut next = reads.then(|| req.try_clone()).flatten();
+        if method != Method::GET && method != Method::HEAD {
+            return self.send_write(req).await;
+        }
         let start = Instant::now();
-        let mut resp = client.execute(req).await?;
+        let resp = client.execute(req).await?;
+        let Some(target) = redirect_target(&resp) else {
+            return Ok(resp);
+        };
+        if self.sign_in_detection && is_sign_in_url(&target) {
+            return Ok(resp);
+        }
+        let req = self
+            .anonymous_client()?
+            .request(method, target)
+            .timeout(self.timeout.saturating_sub(start.elapsed()));
+        // The URL is left out of the error: that of a storage is often signed, thus a secret.
+        self.apply_headers(req, extra_req_headers, false)
+            .send()
+            .await
+            .map_err(|e| Error::Http(e.without_url()))
+    }
+
+    /// Send a request that writes. It only follows its endpoint to a new address, and keeps its
+    /// method and body on the way: after a `301` or `302`, HTTP clients turn a `POST` into a `GET`,
+    /// whose answer would pass for a success although nothing was written.
+    async fn send_write(&self, mut req: reqwest::Request) -> Result<Response> {
+        let client = self.no_redirect_client()?;
+        let start = Instant::now();
+        let (method, asked) = (req.method().clone(), req.url().clone());
+        let base_len = Url::parse(&self.base_url).map_or(0, |base| path_names(&base).len());
         for _ in 0..10 {
+            let next = req.try_clone();
+            let resp = client.execute(req).await?;
             let Some(target) = redirect_target(&resp) else {
                 return Ok(resp);
             };
@@ -519,40 +529,28 @@ impl HttpClient {
                 return Ok(resp);
             }
             let origin = |url: &Url| url.origin().ascii_serialization();
-            let same_origin = origin(resp.url()) == origin(&target);
-            if !reads {
-                return Err(Error::Validation(if same_origin {
-                    let (from, to) = (resp.url().path(), target.path());
-                    format!(
-                        "refusing redirect of a {method} request to another endpoint: {from} -> {to}"
-                    )
-                } else {
-                    let (from, to) = (origin(resp.url()), origin(&target));
-                    format!("refusing cross-origin redirect of a {method} request: {from} -> {to}")
-                }));
+            if origin(&asked) != origin(&target) {
+                let (from, to) = (origin(&asked), origin(&target));
+                return Err(Error::Validation(format!(
+                    "refusing cross-origin redirect of a {method} request: {from} -> {to}"
+                )));
             }
-            let left = self.timeout.saturating_sub(start.elapsed());
-            if same_origin && let Some(mut req) = next.take() {
-                next = req.try_clone();
-                *req.url_mut() = target;
-                *req.timeout_mut() = Some(left);
-                resp = client.execute(req).await?;
-                continue;
-            }
-            let req = self
-                .anonymous_client()?
-                .request(method, target)
-                .timeout(left);
-            // The URL is left out of the error: that of a storage is often signed, thus a secret.
-            return self
-                .apply_headers(req, extra_req_headers, false)
-                .send()
-                .await
-                .map_err(|e| Error::Http(e.without_url()));
+            // `303` is the address of an answer, not of the endpoint.
+            let moved = resp.status() != StatusCode::SEE_OTHER
+                && is_same_endpoint(&asked, &target, base_len);
+            let (true, Some(again)) = (moved, next) else {
+                let (from, to) = (asked.path(), target.path());
+                return Err(Error::Validation(format!(
+                    "refusing redirect of a {method} request to another endpoint: {from} -> {to}"
+                )));
+            };
+            req = again;
+            *req.url_mut() = target;
+            *req.timeout_mut() = Some(self.timeout.saturating_sub(start.elapsed()));
         }
         Err(Error::Validation(format!(
             "too many redirects from '{}'",
-            resp.url().path()
+            asked.path()
         )))
     }
 
@@ -1784,16 +1782,37 @@ fn path_names(url: &Url) -> Vec<String> {
         .collect()
 }
 
-/// Whether a redirect of a request to `from` leads to something else than the same endpoint. That one
-/// may have moved together with its repository, which GitHub's `/repos/{owner}/{name}` in up to three
-/// names behind the base URL does when it becomes `/repositories/{id}`, or have one other name.
-fn is_other_endpoint(from: &Url, to: &Url, base_len: usize) -> bool {
+/// Whether a redirect of a request to `from` leads to the same endpoint, which may have moved together
+/// with its repository, or its organization. `base_len`: names in the path of the base URL.
+fn is_same_endpoint(from: &Url, to: &Url, base_len: usize) -> bool {
     let (from, to) = (path_names(from), path_names(to));
-    let same_end = from.iter().rev().zip(to.iter().rev());
-    let same_end = same_end.take_while(|(a, b)| a == b).count();
-    let renamed =
-        from.len() == to.len() && from.iter().zip(&to).filter(|(a, b)| a != b).count() <= 1;
-    from.len() > base_len + 3 + same_end && !renamed
+    if from == to {
+        return true;
+    }
+    let base_len = base_len.min(from.len());
+    let (from, to_end) = (&from[base_len..], to.get(base_len..).unwrap_or_default());
+    // `repos/{owner}/{name}`, or GitLab's `projects/{group%2Fname}`.
+    let repository = match from.get(1) {
+        Some(id) if id.contains('/') => 2,
+        _ => 3,
+    };
+    if from.len() > repository {
+        // Azure DevOps has the repository further behind.
+        let other_repository = |i: usize| i > 0 && from[i - 1] == "repositories";
+        let renamed = from.len() == to_end.len()
+            && (0..from.len())
+                .all(|i| i < repository || from[i] == to_end[i] || other_repository(i));
+        return renamed || to.ends_with(&from[repository..]);
+    }
+    // The repository itself, or a list such as `orgs/{name}/repos`.
+    let (Some(first), Some(first_to)) = (from.first(), to_end.first()) else {
+        return false;
+    };
+    if matches!(first.as_str(), "repos" | "repositories" | "projects") {
+        return (first == first_to || first_to == "repositories")
+            && (2..=repository).contains(&to_end.len());
+    }
+    first == first_to && from.last() == to_end.last() && from.len() == to_end.len()
 }
 
 /// Where a redirect leads that was not followed.
@@ -2541,9 +2560,17 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_of_a_write_stays_at_its_endpoint() {
         async fn sent(verb: &str, from: &str, to: &str) -> (Result<()>, Vec<String>) {
+            redirected(308, verb, from, to).await
+        }
+        async fn redirected(
+            status: u16,
+            verb: &str,
+            from: &str,
+            to: &str,
+        ) -> (Result<()>, Vec<String>) {
             let server = MockServer::start().await;
             Mock::given(path(format!("/api/v1{from}")))
-                .respond_with(ResponseTemplate::new(308).insert_header("location", to))
+                .respond_with(ResponseTemplate::new(status).insert_header("location", to))
                 .with_priority(1)
                 .mount(&server)
                 .await;
@@ -2563,6 +2590,11 @@ mod tests {
                 _ => http.put_empty(from, &serde_json::json!({})).await,
             };
             let requests = server.received_requests().await.unwrap();
+            // Every request has the method and the body of the first one.
+            let is_same = |r: &wiremock::Request| {
+                r.method == requests[0].method && r.body == requests[0].body
+            };
+            assert!(requests.iter().all(is_same), "{status} {verb} {from}");
             let paths = requests.iter().map(|r| r.url.path().to_string());
             (done, paths.collect())
         }
@@ -2575,6 +2607,22 @@ mod tests {
             (from("/contents/x"), "/api/v1/repos/o/r/pulls/7/merge"),
             (from("/contents/a/b"), "/api/v1/repos/o/r/collaborators/b"),
             (from("/issues/5/comments/x"), "/api/v1/repos/o/r/issues/5"),
+            (from("/labels/x"), "/api/v1/repos/o/r/keys/x"),
+            (from("/labels/x"), "/api/v1/repos/o/r/labels/y"),
+            (from("/labels"), "/api/v1/repos/o/r/hooks"),
+            (from("/labels"), "/api/v1/user/keys"),
+            (repo.to_string(), "/api/v1/user"),
+            (repo.to_string(), "/api/v1/repos/o/r/labels"),
+            ("/user/repos".into(), "/api/v1/user/keys"),
+            (
+                "/projects/o%2Fr/labels/x".into(),
+                "/api/v1/projects/o%2Fr/protected_branches/x",
+            ),
+            (
+                "/projects/o%2Fr/issues".into(),
+                "/api/v1/projects/o%2Fr/hooks",
+            ),
+            ("/projects/o%2Fr/issues".into(), "/api/v1/projects/o%2Fr"),
         ] {
             for verb in ["DELETE", "PUT", "FORM", "BYTES"] {
                 let (done, paths) = sent(verb, &from, to).await;
@@ -2592,12 +2640,36 @@ mod tests {
             (from("/labels/x"), "/api/v1/repos/o/r/labels/x/"),
             (repo.to_string(), "/api/v1/repositories/1"),
             (from("/labels"), "/api/v1/repositories/1/labels"),
+            (repo.to_string(), "/api/v1/repos/new/name"),
+            ("/projects/o%2Fr/issues".into(), "/api/v1/projects/7/issues"),
+            (
+                "/projects/o%2Fr/labels/x".into(),
+                "/api/v1/projects/a%2Fb%2Fc/labels/x",
+            ),
+            ("/projects/o%2Fr".into(), "/api/v1/projects/n%2Fr"),
+            ("/orgs/old/repos".into(), "/api/v1/orgs/new/repos"),
+            (
+                "/org/p/_apis/git/repositories/old/pullRequests/5".into(),
+                "/api/v1/org/q/_apis/git/repositories/new/pullRequests/5",
+            ),
         ] {
             for verb in ["DELETE", "PUT", "FORM", "BYTES", "GET"] {
                 let (done, paths) = sent(verb, &from, to).await;
                 done.unwrap();
                 assert_eq!(paths.len(), 2, "{verb} {from} {to}");
             }
+        }
+        // Gitea answers with 301 for a renamed repository.
+        let (old, new) = (from("/labels/x"), "/api/v1/repos/o/new/labels/x");
+        for verb in ["DELETE", "PUT", "FORM", "BYTES"] {
+            for status in [301, 302, 307] {
+                let (done, paths) = redirected(status, verb, &old, new).await;
+                done.unwrap();
+                assert_eq!(paths.len(), 2, "{status} {verb}");
+            }
+            let (done, paths) = redirected(303, verb, &old, new).await;
+            assert!(matches!(done, Err(Error::Validation(_))), "{verb}");
+            assert_eq!(paths.len(), 1, "{verb}");
         }
     }
 
