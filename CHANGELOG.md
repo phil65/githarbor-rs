@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-26
+
 ### Security
 - **Paths and names with `..`** in the URL of a request led to another endpoint of the forge, with the token
   of the caller. Most of all, a diff with a path such as `../pulls/17/merge` made
@@ -24,7 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Gitea, Forgejo: requests that create something in a renamed repository did nothing, some without an error:
   the answer is a `301`, after which the `POST` was sent as a `GET`.
-- CLI: `githarbor issues | head` ended with a panic when `head` was done first.
+- CLI: `githarbor issues | head` ended with a panic when `head` was done first. (#58)
+
 ## [0.15.0] - 2026-12-24
 
 ### Added
