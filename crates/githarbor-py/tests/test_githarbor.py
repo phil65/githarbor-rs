@@ -259,6 +259,8 @@ class _MockHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         elif self.path == "/repos/phil65/githarbor/issues/422":
             self._send_json(422, {"message": "Validation Failed"})
+        elif self.path == "/user":
+            self._send_json(200, {"login": "phil65"})
         elif self.path == "/users/phil65":
             self._send_json(200, {"login": "phil65", "name": "Phil", "type": "User"})
         elif self.path.split("?", 1)[0] == "/users/phil65/repos":

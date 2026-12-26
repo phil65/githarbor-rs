@@ -40,6 +40,9 @@ const MAX_INLINE: usize = 5 * 1024 * 1024;
 /// How GitHub refuses to move a branch to a commit that is not on top of it.
 const NOT_FAST_FORWARD: &str = "not a fast forward";
 
+/// Entries that `/contents` gives for a directory. It does not say that there are more.
+const MAX_CONTENTS: usize = 1000;
+
 fn github_headers() -> reqwest::header::HeaderMap {
     header_map(&[
         ("accept", "application/vnd.github+json"),
@@ -131,6 +134,46 @@ impl GitHubRepository {
         }
     }
 
+    /// Name of the account that the token belongs to.
+    async fn viewer(&self) -> Result<String> {
+        match self.http.get_json::<GhUser>("/user", &[]).await {
+            Ok(user) => Ok(user.login),
+            // The token of an app, such as the one in GitHub Actions, may not read `/user`.
+            Err(Error::Auth(refused)) => {
+                let query = serde_json::json!({ "query": "query { viewer { login } }" });
+                let viewer = self.graphql("viewer", &query).await.ok();
+                let login = viewer
+                    .as_ref()
+                    .and_then(|v| v.pointer("/data/viewer/login")?.as_str());
+                login.map(str::to_string).ok_or(Error::Auth(refused))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Id of the caller's own reaction with this name: others may have the same one, and some tokens
+    /// can delete those, too.
+    async fn own_reaction(
+        &self,
+        mut reactions: Vec<Reaction>,
+        name: &str,
+        on: &str,
+    ) -> Result<String> {
+        let content = normalize_reaction_content(name);
+        reactions.retain(|r| r.content == content);
+        let missing =
+            || Error::NotFound(format!("no '{name}' reaction by the current user on {on}"));
+        if reactions.is_empty() {
+            return Err(missing());
+        }
+        let viewer = self.viewer().await?;
+        let mine = reactions.into_iter().find(|r| {
+            let user = r.user.as_ref();
+            user.is_some_and(|user| user.username.eq_ignore_ascii_case(&viewer))
+        });
+        mine.and_then(|r| r.id).ok_or_else(missing)
+    }
+
     /// Kind and mode of what is at `path`, read directory by directory: a recursive listing is cut
     /// for large repositories.
     async fn tree_entry(
@@ -166,6 +209,150 @@ impl GitHubRepository {
             tree = entry.sha.clone();
         }
         Ok(None)
+    }
+
+    /// What is in a directory with more entries than `/contents` gives, read directory by directory
+    /// from the root.
+    async fn list_large_directory(
+        &self,
+        git_ref: Option<&str>,
+        directory: &str,
+    ) -> Result<Vec<FileEntry>> {
+        let mut tree = match git_ref {
+            Some(git_ref) => git_ref.to_string(),
+            None => self.resolve_default_branch().await?,
+        };
+        let mut names = directory.split('/').filter(|name| !name.is_empty());
+        loop {
+            let path = self.repo_path(&format!("/git/trees/{}", encode_segment(&tree)));
+            let listed: GhGitTreeResp = self.http.get_json(&path, &[]).await?;
+            if listed.truncated {
+                return Err(Error::Validation(format!(
+                    "'/{directory}' has too many files for GitHub to list"
+                )));
+            }
+            let Some(name) = names.next() else {
+                let entries = listed.tree.into_iter().map(|entry| {
+                    let path = match directory {
+                        "" => entry.path.clone(),
+                        _ => format!("{directory}/{}", entry.path),
+                    };
+                    gh_tree_entry_to_model(path, entry)
+                });
+                return Ok(entries.collect());
+            };
+            let found = listed.tree.into_iter().find(|entry| entry.path == name);
+            tree = found
+                .ok_or_else(|| Error::NotFound(format!("directory '{directory}'")))?
+                .sha;
+        }
+    }
+
+    /// Walk subtrees when GitHub's recursive tree response was truncated.
+    ///
+    /// If `prefix` is non-empty, walks directly down to that path first and tries a recursive fetch
+    /// of that subtree before falling back to level-by-level traversal. Returns `Error::Validation`
+    /// if a single directory itself is truncated or the traversal exceeds the request budget.
+    async fn walk_truncated_tree(&self, target_ref: &str, prefix: &str) -> Result<Vec<FileEntry>> {
+        const MAX_TREE_REQUESTS: usize = 100;
+        let mut requests = 0usize;
+        let mut bump = || -> Result<()> {
+            requests += 1;
+            if requests > MAX_TREE_REQUESTS {
+                return Err(Error::Validation(format!(
+                    "GitHub truncated the tree response for '{}' and subtree traversal exceeded {MAX_TREE_REQUESTS} requests; pass a narrower path or recursive = false",
+                    if prefix.is_empty() { "/" } else { prefix }
+                )));
+            }
+            Ok(())
+        };
+
+        let (start_sha, try_recursive_first) = if prefix.is_empty() {
+            (target_ref.to_string(), false)
+        } else {
+            let mut current_sha = target_ref.to_string();
+            let mut segments = prefix.split('/').peekable();
+            let mut found_sha = None;
+            while let Some(seg) = segments.next() {
+                bump()?;
+                let api_path =
+                    self.repo_path(&format!("/git/trees/{}", encode_segment(&current_sha)));
+                let resp: GhGitTreeResp = self.http.get_json(&api_path, &[]).await?;
+                if resp.truncated {
+                    return Err(Error::Validation(format!(
+                        "GitHub truncated the directory tree while resolving '{prefix}'"
+                    )));
+                }
+                let Some(entry) = resp.tree.into_iter().find(|e| e.path == seg) else {
+                    return Ok(Vec::new());
+                };
+                if segments.peek().is_none() {
+                    if entry.kind == "tree" {
+                        found_sha = Some(entry.sha);
+                        break;
+                    }
+                    return Ok(vec![gh_tree_entry_to_model(prefix.to_string(), entry)]);
+                }
+                if entry.kind != "tree" {
+                    return Ok(Vec::new());
+                }
+                current_sha = entry.sha;
+            }
+            match found_sha {
+                Some(sha) => (sha, true),
+                None => return Ok(Vec::new()),
+            }
+        };
+
+        let mut entries = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((prefix.to_string(), start_sha, try_recursive_first));
+
+        while let Some((dir_prefix, sha, try_recursive)) = queue.pop_front() {
+            let api_path = self.repo_path(&format!("/git/trees/{}", encode_segment(&sha)));
+            if try_recursive {
+                bump()?;
+                let query = vec![("recursive", "1".to_string())];
+                let resp: GhGitTreeResp = self.http.get_json(&api_path, &query).await?;
+                if !resp.truncated {
+                    for e in resp.tree {
+                        let full_path = if dir_prefix.is_empty() {
+                            e.path.clone()
+                        } else {
+                            format!("{dir_prefix}/{}", e.path)
+                        };
+                        entries.push(gh_tree_entry_to_model(full_path, e));
+                    }
+                    continue;
+                }
+            }
+
+            bump()?;
+            let resp: GhGitTreeResp = self.http.get_json(&api_path, &[]).await?;
+            if resp.truncated {
+                return Err(Error::Validation(format!(
+                    "GitHub truncated the directory tree at '{}'; pass a narrower path or recursive = false",
+                    if dir_prefix.is_empty() {
+                        "/"
+                    } else {
+                        &dir_prefix
+                    }
+                )));
+            }
+            for e in resp.tree {
+                let full_path = if dir_prefix.is_empty() {
+                    e.path.clone()
+                } else {
+                    format!("{dir_prefix}/{}", e.path)
+                };
+                if e.kind == "tree" {
+                    queue.push_back((full_path.clone(), e.sha.clone(), true));
+                }
+                entries.push(gh_tree_entry_to_model(full_path, e));
+            }
+        }
+
+        Ok(entries)
     }
 
     /// Comments of a list of the whole repository, by creation.
@@ -614,16 +801,21 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn compare_branches(&self, base: &str, head: &str) -> Result<CompareResult> {
-        let path = self.repo_path(&format!(
+        let base_path = self.repo_path(&format!(
             "/compare/{}...{}",
             encode_segment(base),
             encode_segment(head)
         ));
-        let raw: GhCompare = self.http.get_json(&path, &[]).await?;
-        let commits = raw.commits.into_iter().map(GhCommit::into_model).collect();
+        let query = vec![("per_page", "100".to_string()), ("page", "1".to_string())];
+        let (first, mut headers): (GhCompare, _) =
+            self.http.get_json_with_headers(&base_path, &query).await?;
+        let ahead_by = first.ahead_by;
+        let behind_by = first.behind_by;
+        let expected_commits = first.total_commits.unwrap_or(ahead_by);
+
         let mut total_additions = 0u64;
         let mut total_deletions = 0u64;
-        let files = raw
+        let files: Vec<DiffFile> = first
             .files
             .unwrap_or_default()
             .into_iter()
@@ -639,12 +831,76 @@ impl ForgeRepository for GitHubRepository {
                 }
             })
             .collect();
+        if files.len() >= 300 {
+            tracing::warn!(
+                repo = %format!("{}/{}", self.repo_ref.owner, self.repo_ref.name),
+                base,
+                head,
+                "GitHub compare API caps returned files at 300; file list and line totals may be incomplete"
+            );
+        }
+
+        let mut commits: Vec<Commit> = first
+            .commits
+            .into_iter()
+            .map(GhCommit::into_model)
+            .collect();
+        let mut seen_shas: std::collections::HashSet<String> =
+            commits.iter().map(|c| c.sha.clone()).collect();
+        let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut page: usize = 1;
+        let mut last_page_len = commits.len();
+
+        loop {
+            let next_req: Option<(String, Vec<(&str, String)>)> =
+                if let Some(next_url) = crate::http::parse_next_link(&headers) {
+                    let resolved = self.http.resolve_next_link(&next_url)?;
+                    if !seen_urls.insert(resolved.clone()) {
+                        return Err(Error::Validation(format!(
+                            "server returned a repeated pagination link: '{resolved}'"
+                        )));
+                    }
+                    Some((resolved, Vec::new()))
+                } else if last_page_len >= 100 && (commits.len() as u64) < expected_commits {
+                    page += 1;
+                    Some((
+                        base_path.clone(),
+                        vec![("per_page", "100".to_string()), ("page", page.to_string())],
+                    ))
+                } else {
+                    None
+                };
+
+            let Some((next_path, next_query)) = next_req else {
+                break;
+            };
+            let (raw, next_headers): (GhCompare, _) = self
+                .http
+                .get_json_with_headers(&next_path, &next_query)
+                .await?;
+            headers = next_headers;
+            last_page_len = raw.commits.len();
+            if last_page_len == 0 {
+                break;
+            }
+            let mut added = 0usize;
+            for c in raw.commits {
+                let commit = c.into_model();
+                if seen_shas.insert(commit.sha.clone()) {
+                    commits.push(commit);
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                break;
+            }
+        }
 
         Ok(CompareResult {
             base: base.to_string(),
             head: head.to_string(),
-            ahead_by: Some(raw.ahead_by),
-            behind_by: Some(raw.behind_by),
+            ahead_by: Some(ahead_by),
+            behind_by: Some(behind_by),
             commits,
             files,
             total_additions,
@@ -681,8 +937,19 @@ impl ForgeRepository for GitHubRepository {
 
     async fn get_commit(&self, sha: &str) -> Result<Commit> {
         let path = self.repo_path(&format!("/commits/{}", encode_segment(sha)));
-        let raw: GhCommit = self.http.get_json(&path, &[]).await?;
-        Ok(raw.into_model())
+        // The same commit on every page, with 300 of its files.
+        let mut commit = None;
+        let files = self
+            .http
+            .paginate_link_envelope(&path, &[], None, |mut page: GhCommit| {
+                let files = page.files.take().unwrap_or_default();
+                commit.get_or_insert(page);
+                files
+            })
+            .await?;
+        let mut commit = commit.ok_or_else(|| Error::NotFound(format!("commit '{sha}'")))?;
+        commit.files = Some(files);
+        Ok(commit.into_model())
     }
 
     async fn list_commits(&self, opts: &ListCommitsOpts) -> Result<Vec<Commit>> {
@@ -755,6 +1022,15 @@ impl ForgeRepository for GitHubRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: GhContentFile = self.http.get_json(&api_path, &query).await?;
+        if raw.kind.as_deref() == Some("submodule") || raw.submodule_git_url.is_some() {
+            return Err(Error::Validation(format!(
+                "'{path}' is a submodule, not a file: commit {} of {}",
+                raw.sha,
+                raw.submodule_git_url
+                    .as_deref()
+                    .unwrap_or("another repository")
+            )));
+        }
         let has_inline_base64 = raw.encoding.as_deref() != Some("none")
             && raw
                 .content
@@ -811,6 +1087,9 @@ impl ForgeRepository for GitHubRepository {
             let api_path = self.repo_path(&format!("/git/trees/{}", encode_segment(&target_ref)));
             let query = vec![("recursive", "1".to_string())];
             let resp: GhGitTreeResp = self.http.get_json(&api_path, &query).await?;
+            if resp.truncated {
+                return self.walk_truncated_tree(&target_ref, prefix).await;
+            }
             let prefix_with_slash = format!("{prefix}/");
             let entries = resp
                 .tree
@@ -825,26 +1104,8 @@ impl ForgeRepository for GitHubRepository {
                     }
                 })
                 .map(|e| {
-                    let name = e
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(e.path.as_str())
-                        .to_string();
-                    let kind = match (e.kind.as_str(), e.mode.as_deref()) {
-                        ("tree", _) => FileKind::Dir,
-                        ("commit", _) => FileKind::Submodule,
-                        (_, Some("120000")) => FileKind::Symlink,
-                        _ => FileKind::File,
-                    };
-                    FileEntry {
-                        path: e.path,
-                        name,
-                        kind,
-                        sha: Some(e.sha),
-                        size: e.size,
-                        download_url: None,
-                    }
+                    let full_path = e.path.clone();
+                    gh_tree_entry_to_model(full_path, e)
                 })
                 .collect();
             return Ok(entries);
@@ -860,13 +1121,16 @@ impl ForgeRepository for GitHubRepository {
             query.push(("ref", r.to_string()));
         }
         let raw: Vec<GhContentEntry> = self.http.get_json(&api_path, &query).await?;
+        if raw.len() >= MAX_CONTENTS {
+            return self.list_large_directory(git_ref, prefix).await;
+        }
         Ok(raw
             .into_iter()
             .map(|e| {
                 let kind = match e.kind.as_str() {
+                    _ if e.is_submodule() => FileKind::Submodule,
                     "dir" => FileKind::Dir,
                     "symlink" => FileKind::Symlink,
-                    "submodule" => FileKind::Submodule,
                     _ => FileKind::File,
                 };
                 FileEntry {
@@ -2028,29 +2292,9 @@ impl ForgeRepository for GitHubRepository {
         let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let reactions = self.list_issue_reactions(number).await?;
-            let matches: Vec<Reaction> = reactions
-                .into_iter()
-                .filter(|r| r.content == target)
-                .collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_login = me.map(|u| u.login);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_login.as_deref().is_some_and(|login| {
-                            r.user.as_ref().is_some_and(|u| u.username == login)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen
-                .and_then(|r| r.id.clone())
-                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+            self.own_reaction(reactions, trimmed, &format!("#{number}"))
+                .await?
         };
         let path = self.repo_path(&format!(
             "/issues/{number}/reactions/{}",
@@ -2190,31 +2434,11 @@ impl ForgeRepository for GitHubRepository {
         let reaction_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let reactions = self
                 .list_comment_reactions(number, comment_id, is_pr)
                 .await?;
-            let matches: Vec<Reaction> = reactions
-                .into_iter()
-                .filter(|r| r.content == target)
-                .collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GhUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_login = me.map(|u| u.login);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_login.as_deref().is_some_and(|login| {
-                            r.user.as_ref().is_some_and(|u| u.username == login)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
-                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
-            })?
+            self.own_reaction(reactions, trimmed, &format!("comment {comment_id}"))
+                .await?
         };
         let reaction_id = &encode_segment(&reaction_id);
         self.on_comment(number, comment_id, is_pr, |comment| async move {
@@ -3073,6 +3297,13 @@ impl ForgeOwner for GitHubOwner {
         let endpoint = if user.kind.as_deref() == Some("Organization") {
             format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name))
         } else {
+            let me: GhUser = self.http.get_json("/user", &[]).await?;
+            if !me.login.eq_ignore_ascii_case(&self.owner_ref.name) {
+                return Err(Error::Validation(format!(
+                    "cannot create repository under user '{}': authenticated as '{}'",
+                    self.owner_ref.name, me.login
+                )));
+            }
             "/user/repos".to_string()
         };
         let raw: GhRepo = self.http.post_json(&endpoint, &body).await?;
@@ -3092,6 +3323,28 @@ impl ForgeOwner for GitHubOwner {
 #[cfg(test)]
 mod tests;
 mod types;
+
+fn gh_tree_entry_to_model(full_path: String, e: GhGitTreeEntry) -> FileEntry {
+    let name = full_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(full_path.as_str())
+        .to_string();
+    let kind = match (e.kind.as_str(), e.mode.as_deref()) {
+        ("tree", _) => FileKind::Dir,
+        ("commit", _) => FileKind::Submodule,
+        (_, Some("120000")) => FileKind::Symlink,
+        _ => FileKind::File,
+    };
+    FileEntry {
+        path: full_path,
+        name,
+        kind,
+        sha: Some(e.sha),
+        size: e.size,
+        download_url: None,
+    }
+}
 
 fn parse_rfc3339_opt(v: Option<&serde_json::Value>) -> Option<chrono::DateTime<chrono::Utc>> {
     v.and_then(|x| x.as_str())

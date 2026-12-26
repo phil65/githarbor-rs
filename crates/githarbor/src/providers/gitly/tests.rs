@@ -724,3 +724,21 @@ async fn labels_milestones_raw_and_owner() {
         })
     ));
 }
+
+#[tokio::test]
+async fn an_unknown_label_changes_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/alice/demo/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    let req = UpdateIssue {
+        state: Some(IssueState::Closed),
+        labels: Some(vec!["typo".into()]),
+        ..Default::default()
+    };
+    let refused = gitly_repo(&server).update_issue(1, &req).await;
+    assert!(matches!(refused, Err(Error::Validation(_))), "{refused:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

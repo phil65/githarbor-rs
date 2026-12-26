@@ -7,6 +7,98 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- TanStack Source: `Issue.milestone`. (#40)
+- `CommitStatus` of GitCafe lists workflow runs without a job, for example one that waits for an approval.
+  They count as pending, or as failed if they could not start; the commit was green before. (#39)
+
+### Fixed
+- `create_repository` created the repository in the caller's own account when the owner was another user, or
+  a group or organization that could not be found. It is an error now. (#5)
+- `create_pr_from_diff` and `create_pr_from_local_diff` left out pure renames and empty files without a
+  message. They are part of the pull request now; binary files, copies, symbolic links, submodules and
+  changes of the mode alone are an error. (#7)
+- `local_diff` has the mode of new and deleted files, without which `git apply` refused the diff. Binary
+  files, empty files and symbolic links are in it, too. (#38)
+- GitHub, GitLab: `list_repository_summaries` stopped at 300 repositories. (#9)
+- GitHub: a recursive `list_tree` returned the part of a large tree that GitHub sends as if it was all. It
+  now reads the rest, with up to 100 requests, or fails. (#10)
+- GitHub: `compare_branches` returns all commits, not only the first 250. GitHub still gives at most 300
+  files. (#11)
+- GitCafe: `get_pr_diff` has a line for files whose changes GitCafe leaves out. They looked unchanged. (#39)
+- Gitea, Forgejo: `add_pr_review_comment` returned the id of the review around the new comment instead of
+  its own, so that a later edit, reaction or reply failed or hit another comment. (#18)
+- Gitea, Forgejo: `list_pr_review_threads` merged threads on the same line number, of both sides of the
+  diff and of different reviews, so that a resolved one hid an open one. (#23)
+- Gitea, Forgejo: `list_issues` and `search_issues` with a label that the repository does not have listed
+  all issues. (#22)
+- `create_pr_from_diff` and `create_pr_from_local_diff` ignored `\ No newline at end of file`, and changed
+  line endings of files with CRLF or both kinds. `local_diff` now writes the mark, and has the line endings
+  that Git would commit (`core.autocrlf`, `.gitattributes`). (#19)
+- `brief` triaged the newest CI run of the branch, also when another run of the commit had failed. It now
+  looks for the failed one, and has a warning when there is none. (#20)
+- MCP server: `list_tree` cut its list at `limit` without saying so. A second text now tells how many
+  entries there are. (#30)
+- GitHub: `update_pr_comment`, `delete_pr_comment` and the functions for reactions of comments (with
+  `is_pr`) answered "not found" for comments on lines of the diff. (#21)
+- GitHub: `create_branch` accepts the name of a branch or tag and a shortened SHA as `base_commit`, like
+  the other forges. (#26)
+- GitHub, Gitea, Forgejo: `get_branch` always had `default` as `false`. (#27)
+- GitHub: `search_commits` ignored `branch` and `path`, and GitLab ignored `path`. (#24)
+- `list_repository_summaries`: forks and archived repositories that are left out no longer count for
+  `limit`. `open_pr_count` stopped at `max_prs_per_repo` on forges without GraphQL: Gitea and Forgejo now
+  give the total, the others have a warning. (#25)
+- GitLab: `list_repository_summaries` ignored `exclude_forks` and marked no project as a fork. (#28)
+- GitLab: files whose diff GitLab leaves out because of its size were shown as changed by 0 lines.
+  `list_pr_files` and `get_pr_diff` now read them from the raw diff. `compare_branches`, for which there is
+  none, gives `None` as their `patch`. (#29)
+- GitLab, Gitea, Forgejo: a new title made a draft ready for review, as the state is a prefix of the title
+  there. `update_pull_request` keeps the prefix, unless only that is gone from the title. (#50)
+- GitHub, GitLab: removing a reaction by its name could delete that of somebody else. (#51)
+- Gitea, Forgejo: `compare_branches` said that no file changed. Gitea before 1.27 and Forgejo do not count
+  the lines of the files; the totals are the sums of the commits there. (#52)
+- GitHub: `list_tree` without `recursive` stopped at 1,000 entries of a directory and called submodules
+  files, and `get_commit` stopped at 300 files. (#53)
+- GitLab: `list_issue_comments` and `list_pr_comments` have the oldest comment first, like the other forges.
+  `list_pr_review_threads` had system notes such as "changed this line in version 2 of the diff" as comments.
+  (#54)
+- Gitea, Forgejo: `create_issue` and `update_issue` refused labels of the organization. There, on Gitly and
+  on GitCafe, `update_issue` with an unknown label had already made the other changes. (#55)
+- GitLab: `list_workflow_runs` ignored `workflow_id`, and `rerun_workflow_run` reported success for a
+  pipeline without failed or cancelled jobs, for which GitLab does nothing. (#56)
+- Refusals such as "not mergeable" (405), a diff that is too large (406) and disabled issues (410) were a
+  `Decode` error. They are `Validation` now, and 410 is `NotFound`. (#57)
+- CLI: no panic when the reader of the output is gone, as in `githarbor issues | head`. (#58)
+- Gitea, Forgejo: `list_commits` with `since` read the whole history. (#59)
+- GitLab: job logs and artifacts are read again after a 429 or 5xx, as on the other forges. (#60)
+- GitLab: links of `search_code` to names with `#`, `?`, `%` or spaces led elsewhere. (#61)
+- GitLab: `get_commit_status` of a commit without checks had the name that was asked for as `sha`.
+  (#62)
+- GitHub: `get_file` returned an empty file for a submodule. It is an error now. (#63)
+- TypeScript: `searchCommits` ignored `author`, for which the searches have no filter. It is not in the type
+  any more, and an error. (#64)
+
+### Changed
+- `create_repository` needs another request, for the name of the user, unless the owner is an organization.
+- Rust: lines of `parse_unified_diff` keep the `\r` of a CRLF line ending. `apply_hunks` still applies them
+  to files with either ending.
+- `search_commits` for a `path`, and on GitHub for a `branch` other than the default one, searches the
+  messages of up to 5000 listed commits for every word of the query. It is an error when these do not have
+  as many matches as `limit` asks for and there are more commits.
+- GitHub, Gitea, Forgejo: `get_branch` needs a second request, for the default branch.
+- GitHub: `create_branch` needs a second request unless `base_commit` is a full SHA.
+- Gitea, Forgejo: `add_pr_review_comment` reads the review once more for the id. If that fails, the error is
+  `PartialReview`, although the comment was posted. `list_pr_review_threads` has one thread per review and
+  line, so there can be more.
+- GitLab: `list_repository_summaries` leaves out forks unless `exclude_forks` is false, which is not the
+  default.
+- GitLab, Gitea, Forgejo: `update_pull_request` with a `title` needs another request.
+- GitHub, GitLab: removing a reaction by its name reads the name of the token's account. If that is not
+  allowed, it is an error; the id of the reaction still works.
+- GitLab: `rerun_workflow_run` reads the pipeline first.
+- GitLab: `list_pr_files` gives no `patch` for left-out files over 200 KB, only counts. `get_pr_diff` contains
+  them, as long as the raw diff has less than 32 MB, and can be much larger than before.
+
 ## [0.15.0] - 2026-12-24
 
 ### Added

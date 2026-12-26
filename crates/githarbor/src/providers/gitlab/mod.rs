@@ -5,16 +5,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, Utc};
 use reqwest::header::HeaderMap;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
 use crate::commit_search;
 use crate::concurrent::map_concurrent;
+use crate::draft;
 use crate::error::{Error, Result};
 use crate::events::{Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS};
 use crate::head::{confirm_if_expected, explain_refusal};
 use crate::http::{
-    AuthScheme, HttpClient, attribute_graphql_errors, encode_gitlab_segment,
+    AuthScheme, HttpClient, attribute_graphql_errors, encode_file_path, encode_gitlab_segment,
     encode_segment as encode_id, graphql_errors, resolve_token,
 };
 use crate::model::{
@@ -83,11 +85,12 @@ impl GitLabRepository {
         format!("/projects/{}{suffix}", self.project_id)
     }
 
-    /// The comments among the notes of an issue or merge request.
+    /// The comments among the notes of an issue or merge request, the oldest first.
     async fn list_comments(&self, notes: &str) -> Result<Vec<Comment>> {
+        let query = [("sort", "asc".to_string())];
         let raw: Vec<GlNote> = self
             .http
-            .paginate_next_page_filtered(&self.project_path(notes), &[], None, |n: &GlNote| {
+            .paginate_next_page_filtered(&self.project_path(notes), &query, None, |n: &GlNote| {
                 !n.system
             })
             .await?;
@@ -215,32 +218,37 @@ impl GitLabRepository {
         })
     }
 
+    /// Id of the caller's own reaction with this name: others may have the same one, and an
+    /// administrator can delete those, too.
+    async fn own_reaction(
+        &self,
+        mut reactions: Vec<Reaction>,
+        name: &str,
+        on: &str,
+    ) -> Result<String> {
+        let content = normalize_reaction_content(name);
+        reactions.retain(|r| r.content == content);
+        let missing =
+            || Error::NotFound(format!("no '{name}' reaction by the current user on {on}"));
+        if reactions.is_empty() {
+            return Err(missing());
+        }
+        let me: GlUser = self.http.get_json("/user", &[]).await?;
+        let mine = reactions.into_iter().find(|r| {
+            let user = r.user.as_ref();
+            user.is_some_and(|user| user.username.eq_ignore_ascii_case(&me.username))
+        });
+        mine.and_then(|r| r.id).ok_or_else(missing)
+    }
+
     async fn remove_award_emoji(&self, kind: &str, number: u64, reaction: &str) -> Result<()> {
         let trimmed = reaction.trim();
         let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
             let awards = self.list_award_emoji(kind, number).await?;
-            let matches: Vec<Reaction> =
-                awards.into_iter().filter(|r| r.content == target).collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_username = me.map(|u| u.username);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_username.as_deref().is_some_and(|u_name| {
-                            r.user.as_ref().is_some_and(|u| u.username == u_name)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen
-                .and_then(|r| r.id.clone())
-                .ok_or_else(|| Error::NotFound(format!("reaction '{reaction}' on #{number}")))?
+            self.own_reaction(awards, trimmed, &format!("#{number}"))
+                .await?
         };
         let path = self.project_path(&format!(
             "/{kind}/{number}/award_emoji/{}",
@@ -249,6 +257,9 @@ impl GitLabRepository {
         self.http.delete(&path).await
     }
 }
+
+/// What makes a merge request a draft at the start of its title, in any case.
+const DRAFT_PREFIXES: &[&str] = &["Draft:", "[Draft]", "(Draft)"];
 
 /// The note that a review leaves. A user who cannot request changes (it takes a license) still says
 /// so in the text.
@@ -411,10 +422,15 @@ impl ForgeRepository for GitLabRepository {
             encode_id(git_ref)
         ));
         let raw: Vec<GlStatus> = self.http.paginate_next_page(&path, &[], None).await?;
-        let sha = raw
-            .first()
-            .and_then(|s| s.sha.clone())
-            .unwrap_or_else(|| git_ref.to_string());
+        let sha = match raw.first().and_then(|s| s.sha.clone()) {
+            Some(sha) => sha,
+            None if matches!(git_ref.len(), 40 | 64)
+                && git_ref.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                git_ref.to_ascii_lowercase()
+            }
+            None => self.get_commit(git_ref).await?.sha,
+        };
         // What each check means for the commit, by the rules GitLab has for the status of a pipeline.
         let mut effects = Vec::with_capacity(raw.len());
         let mut checks = Vec::with_capacity(raw.len());
@@ -713,8 +729,11 @@ impl ForgeRepository for GitLabRepository {
                     .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
                 let url = h.git_ref.as_deref().map(|r| {
                     let base = format!(
-                        "{web_base}/{}/{}/-/blob/{r}/{path}",
-                        self.repo_ref.owner, self.repo_ref.name
+                        "{web_base}/{}/{}/-/blob/{}/{}",
+                        self.repo_ref.owner,
+                        self.repo_ref.name,
+                        encode_file_path(r),
+                        encode_file_path(&path)
                     );
                     match h.startline {
                         Some(line) if line > 0 => format!("{base}#L{line}"),
@@ -901,8 +920,8 @@ impl ForgeRepository for GitLabRepository {
             source_branch: &'a str,
             target_branch: &'a str,
         }
-        let title = if req.draft && !req.title.starts_with("Draft:") {
-            format!("Draft: {}", req.title)
+        let title = if req.draft {
+            draft::mark(&req.title, DRAFT_PREFIXES)
         } else {
             req.title.clone()
         };
@@ -935,8 +954,16 @@ impl ForgeRepository for GitLabRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             target_branch: Option<&'a str>,
         }
+        let path = self.project_path(&format!("/merge_requests/{number}"));
+        let mut title = req.title.clone();
+        if let Some(ref mut title) = title {
+            let now: GlMergeRequest = self.http.get_json(&path, &[]).await?;
+            if now.draft.or(now.work_in_progress).unwrap_or(false) {
+                *title = draft::keep(&now.title, title, DRAFT_PREFIXES);
+            }
+        }
         let body = Body {
-            title: req.title.as_deref(),
+            title: title.as_deref(),
             description: req.body.as_deref(),
             state_event: req.state.map(|s| match s {
                 IssueState::Open => "reopen",
@@ -944,7 +971,6 @@ impl ForgeRepository for GitLabRepository {
             }),
             target_branch: req.base_branch.as_deref(),
         };
-        let path = self.project_path(&format!("/merge_requests/{number}"));
         let raw: GlMergeRequest = self.http.put_json(&path, &body).await?;
         Ok(raw.into_model())
     }
@@ -1295,6 +1321,25 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        // A "workflow" of `list_workflows` is a pipeline here, and that is its only run.
+        if let Some(id) = opts
+            .workflow_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            let path = self.project_path(&format!("/pipelines/{}", encode_id(id.trim())));
+            let run: GlPipeline = self.http.get_json(&path, &[]).await?;
+            let wanted = opts.limit != Some(0)
+                && opts
+                    .status
+                    .as_ref()
+                    .is_none_or(|status| run.status == *status)
+                && (opts.branch.is_none() || run.git_ref == opts.branch);
+            return Ok(wanted
+                .then(|| run.into_workflow_run())
+                .into_iter()
+                .collect());
+        }
         let mut query = Vec::new();
         if let Some(ref branch) = opts.branch {
             query.push(("ref", branch.clone()));
@@ -1502,8 +1547,36 @@ impl ForgeRepository for GitLabRepository {
             .await
     }
 
+    /// GitLab only repeats failed and cancelled jobs, and says yes without any, too.
     async fn rerun_workflow_run(&self, run_id: &str, _failed_only: bool) -> Result<()> {
-        let path = self.project_path(&format!("/pipelines/{}/retry", encode_id(run_id)));
+        let pipeline = self.project_path(&format!("/pipelines/{}", encode_id(run_id)));
+        let run: GlPipeline = self.http.get_json(&pipeline, &[]).await?;
+        if !matches!(run.status.as_str(), "failed" | "canceled") {
+            // Some of a successful pipeline may fail.
+            let mut found = false;
+            for kind in ["jobs", "bridges"] {
+                let query = [
+                    ("scope[]", "failed".to_string()),
+                    ("scope[]", "canceled".to_string()),
+                    ("per_page", "1".to_string()),
+                ];
+                let path = format!("{pipeline}/{kind}");
+                found |= match self.http.get_json::<Vec<IgnoredAny>>(&path, &query).await {
+                    Ok(jobs) => !jobs.is_empty(),
+                    // `bridges` has another name since GitLab 19.2.
+                    Err(Error::NotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+            }
+            if !found {
+                return Err(Error::Validation(format!(
+                    "pipeline {run_id} ({}) has no failed or cancelled jobs, and GitLab repeats no \
+                     others; start a new pipeline with dispatch_workflow",
+                    run.status
+                )));
+            }
+        }
+        let path = format!("{pipeline}/retry");
         self.http.post_empty(&path, None).await
     }
 
@@ -1872,29 +1945,11 @@ impl ForgeRepository for GitLabRepository {
         let award_id = if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
             trimmed.to_string()
         } else {
-            let target = normalize_reaction_content(trimmed);
-            let awards = self
+            let reactions = self
                 .list_comment_reactions(number, comment_id, is_pr)
                 .await?;
-            let matches: Vec<Reaction> =
-                awards.into_iter().filter(|r| r.content == target).collect();
-            let chosen = if matches.len() > 1 {
-                let me: Option<GlUser> = self.http.get_json("/user", &[]).await.ok();
-                let my_username = me.map(|u| u.username);
-                matches
-                    .iter()
-                    .find(|r| {
-                        my_username.as_deref().is_some_and(|u_name| {
-                            r.user.as_ref().is_some_and(|u| u.username == u_name)
-                        })
-                    })
-                    .or_else(|| matches.first())
-            } else {
-                matches.first()
-            };
-            chosen.and_then(|r| r.id.clone()).ok_or_else(|| {
-                Error::NotFound(format!("reaction '{reaction}' on comment {comment_id}"))
-            })?
+            self.own_reaction(reactions, trimmed, &format!("comment {comment_id}"))
+                .await?
         };
         let path = self.project_path(&format!(
             "/{kind}/{number}/notes/{}/award_emoji/{}",
@@ -1916,6 +1971,9 @@ impl ForgeRepository for GitLabRepository {
         struct GlDiscussionNote {
             id: u64,
             body: String,
+            /// Written by GitLab, such as "changed this line in version 2 of the diff".
+            #[serde(default)]
+            system: bool,
             author: GlUser,
             created_at: DateTime<Utc>,
             updated_at: Option<DateTime<Utc>>,
@@ -1936,7 +1994,11 @@ impl ForgeRepository for GitLabRepository {
         let path = self.project_path(&format!("/merge_requests/{number}/discussions"));
         let raw: Vec<GlDiscussion> = self.http.paginate_next_page(&path, &[], None).await?;
         let mut threads = Vec::new();
-        for disc in raw {
+        for mut disc in raw {
+            disc.notes.retain(|n| !n.system);
+            if disc.notes.is_empty() {
+                continue;
+            }
             let has_resolvable = disc.notes.iter().any(|n| n.resolvable);
             let has_position = disc.notes.iter().any(|n| n.position.is_some());
             if disc.individual_note && !has_resolvable && !has_position {
@@ -2284,7 +2346,7 @@ impl GitLabOwner {
         let mut matched_root = false;
 
         loop {
-            // The first page can be all forks: don't go on in tiny pages.
+            // The first page can be all forks.
             let first = if cursor.is_none() { page_size } else { 20 };
             let payload = serde_json::json!({
                 "query": query,
@@ -2445,8 +2507,20 @@ impl ForgeOwner for GitLabOwner {
         }
         let group_path = format!("/groups/{}", encode_gitlab_segment(&self.owner_ref.name));
         let namespace_id = match self.http.get_json::<GlGroup>(&group_path, &[]).await {
-            Ok(group) => group.id,
-            Err(Error::NotFound(_)) => None,
+            Ok(group) => Some(group.id.ok_or_else(|| Error::Decode {
+                context: format!("GitLab group '{}'", self.owner_ref.name),
+                message: "missing group id".to_string(),
+            })?),
+            Err(Error::NotFound(_)) => {
+                let me: GlUser = self.http.get_json("/user", &[]).await?;
+                if !me.username.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "GitLab group '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.username
+                    )));
+                }
+                None
+            }
             Err(e) => return Err(e),
         };
         let body = Body {

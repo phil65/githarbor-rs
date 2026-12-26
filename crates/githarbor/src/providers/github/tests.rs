@@ -427,6 +427,13 @@ async fn github_ci_debugging_loop_and_labels_milestones() {
 #[tokio::test]
 async fn github_issue_and_pr_reactions() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "phil65" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/repos/phil65/githarbor/issues/12/reactions"))
@@ -819,6 +826,13 @@ async fn github_write_paths_pr_reviews_and_owner_crud() {
 #[tokio::test]
 async fn github_comment_lifecycle_and_review_threads() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "phil65" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("PATCH"))
         .and(path("/repos/phil65/githarbor/issues/comments/500"))
@@ -1674,10 +1688,267 @@ async fn github_summaries_paginate_past_300_repositories() {
     assert_eq!(summaries[319].info.name, "repo-319");
 }
 
+#[tokio::test]
+async fn github_create_repository_rejects_other_user_and_allows_self_case_insensitively() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/bob"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "bob",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/users/Alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice",
+            "type": "User"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "alice/tool",
+            "owner": {"login": "alice"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://github.com/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Another user must be rejected without calling POST /user/repos.
+    let other = crate::open_owner("https://github.com/bob", opts.clone()).unwrap();
+    let err = other.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Validation(_) | Error::NotFound(_)),
+        "{err:?}"
+    );
+
+    // The authenticated user (case-insensitive) succeeds via POST /user/repos.
+    let myself = crate::open_owner("https://github.com/Alice", opts).unwrap();
+    let created = myself.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "alice/tool");
+}
+
+#[tokio::test]
+async fn github_list_tree_walks_subtrees_when_truncated_and_errors_if_still_truncated() {
+    let server = MockServer::start().await;
+
+    // Case A: subfolder under a truncated root tree.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/main"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "README.md", "sha": "s0", "type": "blob", "size": 5 }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/main"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "crates", "sha": "sha_crates", "type": "tree" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/sha_crates"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "sub", "sha": "sha_sub", "type": "tree" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/git/trees/sha_sub"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "lib.rs", "sha": "s_lib", "type": "blob", "size": 10 }]
+        })))
+        .mount(&server)
+        .await;
+
+    // Case B: root recursive truncated, walks child subtrees to completion.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/main"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "a.txt", "sha": "sa", "type": "blob" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/main"))
+        .and(wiremock::matchers::query_param_is_missing("recursive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [
+                { "path": "a.txt", "sha": "sa", "type": "blob", "size": 1 },
+                { "path": "dir", "sha": "sha_dir", "type": "tree" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r2/git/trees/sha_dir"))
+        .and(query_param("recursive", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": false,
+            "tree": [{ "path": "b.txt", "sha": "sb", "type": "blob", "size": 2 }]
+        })))
+        .mount(&server)
+        .await;
+
+    // Case C: non-recursive tree itself is truncated -> must return an error.
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r3/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "truncated": true,
+            "tree": [{ "path": "a.txt", "sha": "sa", "type": "blob" }]
+        })))
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("ghp_test");
+
+    let r1 = open_url("https://github.com/o/r", opts.clone()).unwrap();
+    let entries = r1
+        .list_tree("crates/sub", Some("main"), true)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["crates/sub/lib.rs"]);
+
+    let r2 = open_url("https://github.com/o/r2", opts.clone()).unwrap();
+    let entries = r2.list_tree("", Some("main"), true).await.unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "dir", "dir/b.txt"]);
+
+    let r3 = open_url("https://github.com/o/r3", opts).unwrap();
+    let err = r3.list_tree("", Some("main"), true).await.unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn github_compare_branches_paginates_all_commits_beyond_250() {
+    let server = MockServer::start().await;
+
+    let make_commits = |start: usize, count: usize| -> Vec<serde_json::Value> {
+        (start..start + count)
+            .map(|i| {
+                serde_json::json!({
+                    "sha": format!("{i:040x}"),
+                    "commit": { "message": format!("commit {i}") }
+                })
+            })
+            .collect()
+    };
+
+    for (page, start, count, has_next) in [
+        (1usize, 0usize, 100usize, true),
+        (2, 100, 100, true),
+        (3, 200, 100, true),
+        (4, 300, 50, false),
+    ] {
+        let mut body = serde_json::json!({
+            "ahead_by": 350,
+            "behind_by": 0,
+            "total_commits": 350,
+            "commits": make_commits(start, count),
+        });
+        if page == 1 {
+            body["files"] = serde_json::json!([{
+                "filename": "src/lib.rs",
+                "status": "modified",
+                "additions": 10,
+                "deletions": 2,
+                "patch": "@@ -1 +1 @@\n-a\n+b"
+            }]);
+        }
+        let mut resp = ResponseTemplate::new(200).set_body_json(body);
+        if has_next {
+            resp = resp.insert_header(
+                "link",
+                format!(
+                    "<{}/repos/o/r/compare/v1...main?per_page=100&page={}>; rel=\"next\"",
+                    server.uri(),
+                    page + 1
+                ),
+            );
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/compare/v1...main"))
+            .and(query_param("per_page", "100"))
+            .and(query_param("page", page.to_string()))
+            .respond_with(resp)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let repo = open_url(
+        "https://github.com/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    let cmp = repo.compare_branches("v1", "main").await.unwrap();
+    assert_eq!(cmp.ahead_by, Some(350));
+    assert_eq!(cmp.commits.len(), 350);
+    assert_eq!(cmp.commits[0].sha, format!("{:040x}", 0));
+    assert_eq!(cmp.commits[349].sha, format!("{:040x}", 349));
+    assert_eq!(cmp.files.len(), 1);
+    assert_eq!(cmp.total_additions, 10);
+    assert_eq!(cmp.total_deletions, 2);
+}
+
 /// 600 is a comment of the conversation, 700 one on a line of the diff of pull request 7.
 #[tokio::test]
 async fn line_comments_of_a_review_are_edited_deleted_and_reacted_to() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "me" })),
+        )
+        .mount(&server)
+        .await;
     let repo_path = "/repos/o/r";
     let comment = |id: u64, body: &str| {
         serde_json::json!({
@@ -1898,4 +2169,191 @@ async fn commit_search_respects_branch_and_path() {
         let messages: Vec<&str> = found.iter().map(|c| c.message.as_str()).collect();
         assert_eq!(messages, expected, "{opts:?}");
     }
+}
+
+/// Somebody else's reaction stays, also when it is the only one with that name.
+#[tokio::test]
+async fn github_only_the_own_reaction_is_removed() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let by = |id: u64, login: &str, content: &str| serde_json::json!({ "id": id, "content": content, "user": { "login": login } });
+    for list in ["issues/5", "issues/comments/6"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/{list}/reactions")))
+            .respond_with(ok(serde_json::json!([
+                by(100, "bob", "+1"),
+                by(101, "bob", "eyes"),
+                by(102, "Me[bot]", "eyes")
+            ])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    // The token of an app: only GraphQL tells whose it is.
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(
+            serde_json::json!({ "message": "Resource not accessible by integration" }),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ok(serde_json::json!({
+            "data": { "viewer": { "login": "me[bot]" } }
+        })))
+        .up_to_n_times(4)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let bobs = [
+        repo.remove_issue_reaction(5, "+1").await,
+        repo.remove_comment_reaction(5, "6", "+1", false).await,
+    ];
+    for refused in bobs {
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    }
+    repo.remove_issue_reaction(5, "eyes").await.unwrap();
+    repo.remove_comment_reaction(5, "6", "eyes", false)
+        .await
+        .unwrap();
+    // Nobody tells whose token it is.
+    let unknown = repo.remove_issue_reaction(5, "eyes").await;
+    assert!(matches!(unknown, Err(Error::Auth(_))), "{unknown:?}");
+    let requests = server.received_requests().await.unwrap();
+    let deleted: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "/repos/o/r/issues/5/reactions/102",
+            "/repos/o/r/issues/comments/6/reactions/102"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn github_lists_directories_over_the_limit_and_submodules() {
+    let server = MockServer::start().await;
+    let entry = |name: &str, kind: &str, size: u64, git: Option<&str>, download: Option<&str>| {
+        serde_json::json!({
+            "name": name, "path": format!("small/{name}"), "sha": "a", "type": kind,
+            "size": size, "git_url": git, "download_url": download
+        })
+    };
+    let blob = Some("https://api.github.com/repos/o/r/git/blobs/a");
+    let module = Some("https://api.github.com/repos/o/lib/git/trees/b");
+    let tree = Some("https://api.github.com/repos/o/r/git/trees/c");
+    let small = [
+        entry("lib", "file", 0, module, None),
+        entry("elsewhere", "file", 0, None, None),
+        entry("empty", "file", 0, blob, Some("https://raw/empty")),
+        entry("sub", "dir", 0, tree, None),
+        entry("link", "symlink", 3, blob, Some("https://raw/link")),
+    ];
+    let large = vec![entry("x.sql", "file", 1, blob, Some("https://raw/x")); 1000];
+    let mut entries: Vec<_> = (0..1500)
+        .map(|n| serde_json::json!({ "path": format!("{n:04}.sql"), "sha": "a", "type": "blob" }))
+        .collect();
+    entries.push(serde_json::json!({ "path": "lib", "sha": "b", "type": "commit" }));
+    let directory = |name: &str, sha: &str| serde_json::json!({ "tree": [{ "path": name, "sha": sha, "type": "tree" }] });
+    for (route, body) in [
+        ("contents/small", serde_json::json!(small)),
+        ("contents/db/all", serde_json::json!(large)),
+        ("git/trees/v1", directory("db", "t1")),
+        ("git/trees/t1", directory("all", "t2")),
+        ("git/trees/t2", serde_json::json!({ "tree": entries })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/o/r/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let small = repo.list_tree("small", None, false).await.unwrap();
+    let kinds: Vec<FileKind> = small.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            FileKind::Submodule,
+            FileKind::Submodule,
+            FileKind::File,
+            FileKind::Dir,
+            FileKind::Symlink
+        ]
+    );
+    let all = repo.list_tree("db/all", Some("v1"), false).await.unwrap();
+    assert_eq!(all.len(), 1501);
+    assert_eq!(all[1499].path, "db/all/1499.sql");
+    assert_eq!(all[1500].kind, FileKind::Submodule);
+}
+
+#[tokio::test]
+async fn github_a_commit_has_all_pages_of_its_files() {
+    let server = MockServer::start().await;
+    for (page, count) in [(1, 300), (2, 300), (3, 10)] {
+        let files: Vec<_> = (0..count)
+            .map(|n| serde_json::json!({ "filename": format!("{page}/{n}") }))
+            .collect();
+        let mut answer = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sha": "abc", "commit": { "message": "m" }, "files": files,
+            "stats": { "additions": 610, "deletions": 0, "total": 610 }
+        }));
+        let url = format!("{}/repos/o/r/commits/abc", server.uri());
+        if page < 3 {
+            let link = format!("<{url}?page={}>; rel=\"next\"", page + 1);
+            answer = answer.insert_header("link", link);
+        }
+        let mock = Mock::given(method("GET")).and(path("/repos/o/r/commits/abc"));
+        let mock = match page {
+            1 => mock.respond_with(answer).with_priority(6),
+            _ => mock
+                .and(query_param("page", page.to_string()))
+                .respond_with(answer),
+        };
+        mock.mount(&server).await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let commit = repo.get_commit("abc").await.unwrap();
+    assert_eq!(commit.files_changed.len(), 610);
+    assert_eq!(commit.files_changed[609], "3/9");
+    assert_eq!(commit.stats.unwrap().additions, 610);
+}
+
+#[tokio::test]
+async fn github_a_submodule_is_no_empty_file() {
+    let server = MockServer::start().await;
+    Mock::given(path("/repos/o/r/contents/lib"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "type": "submodule", "submodule_git_url": "https://github.com/o/lib.git",
+            "size": 0, "name": "lib", "path": "lib", "sha": "abc", "download_url": null
+        })))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://github.com/o/r", opts).unwrap();
+    let error = repo.get_file("lib", None).await.unwrap_err();
+    assert!(matches!(error, Error::Validation(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("https://github.com/o/lib.git"),
+        "{error}"
+    );
 }

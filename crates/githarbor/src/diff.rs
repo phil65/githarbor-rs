@@ -1,6 +1,7 @@
 use chrono::Utc;
 
 use crate::error::{Error, Result};
+use crate::git_header::{header_path, header_paths, unquoted};
 use crate::model::{CreatePullRequest, CreatePullRequestFromDiff, PullRequest};
 use crate::traits::ForgeRepository;
 
@@ -44,130 +45,6 @@ pub struct FilePatch {
 struct NoFinalNewline {
     old: bool,
     new: bool,
-}
-
-fn unquote_git_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut raw_bytes = Vec::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut idx = 0;
-        while idx < bytes.len() {
-            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
-                match bytes[idx + 1] {
-                    b'"' => {
-                        raw_bytes.push(b'"');
-                        idx += 2;
-                    }
-                    b'\\' => {
-                        raw_bytes.push(b'\\');
-                        idx += 2;
-                    }
-                    b't' => {
-                        raw_bytes.push(b'\t');
-                        idx += 2;
-                    }
-                    b'n' => {
-                        raw_bytes.push(b'\n');
-                        idx += 2;
-                    }
-                    b'r' => {
-                        raw_bytes.push(b'\r');
-                        idx += 2;
-                    }
-                    b'0'..=b'3'
-                        if idx + 3 < bytes.len()
-                            && matches!(bytes[idx + 2], b'0'..=b'7')
-                            && matches!(bytes[idx + 3], b'0'..=b'7') =>
-                    {
-                        let val = ((bytes[idx + 1] - b'0') << 6)
-                            | ((bytes[idx + 2] - b'0') << 3)
-                            | (bytes[idx + 3] - b'0');
-                        raw_bytes.push(val);
-                        idx += 4;
-                    }
-                    other => {
-                        raw_bytes.push(b'\\');
-                        raw_bytes.push(other);
-                        idx += 2;
-                    }
-                }
-            } else {
-                raw_bytes.push(bytes[idx]);
-                idx += 1;
-            }
-        }
-        return String::from_utf8_lossy(&raw_bytes).into_owned();
-    }
-    trimmed.to_string()
-}
-
-fn strip_diff_prefix(raw: &str) -> String {
-    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
-    if before_tab == "/dev/null" {
-        return "/dev/null".to_string();
-    }
-    let unquoted = unquote_git_path(before_tab);
-    unquoted
-        .strip_prefix("a/")
-        .or_else(|| unquoted.strip_prefix("b/"))
-        .unwrap_or(&unquoted)
-        .to_string()
-}
-
-fn take_quoted_token(s: &str) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return None;
-    }
-    let mut i = 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            return Some((&s[..=i], s[i + 1..].trim_start()));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_diff_git_header(rest: &str) -> (String, String) {
-    let rest = rest.trim();
-    if let Some((first, rem)) = take_quoted_token(rest) {
-        let second = take_quoted_token(rem).map_or(rem, |(tok, _)| tok);
-        return (strip_diff_prefix(first), strip_diff_prefix(second));
-    }
-    if rest.ends_with('"')
-        && let Some(pos) = rest.find(" \"")
-    {
-        return (
-            strip_diff_prefix(&rest[..pos]),
-            strip_diff_prefix(&rest[pos + 1..]),
-        );
-    }
-    // Common case where old and new paths are identical: `a/<p> b/<p>`.
-    if rest.starts_with("a/") && rest.len() >= 5 && (rest.len() - 5).is_multiple_of(2) {
-        let p_len = (rest.len() - 5) / 2;
-        if rest.is_char_boundary(2 + p_len)
-            && rest.is_char_boundary(5 + p_len)
-            && &rest[2 + p_len..5 + p_len] == " b/"
-            && rest[2..2 + p_len] == rest[5 + p_len..]
-        {
-            let p = rest[2..2 + p_len].to_string();
-            return (p.clone(), p);
-        }
-    }
-    if let Some((left, right)) = rest.strip_prefix("a/").and_then(|s| s.split_once(" b/")) {
-        return (left.to_string(), right.to_string());
-    }
-    let mut parts = rest.split_whitespace();
-    let old = parts.next().map(strip_diff_prefix).unwrap_or_default();
-    let new = parts.next().map(strip_diff_prefix).unwrap_or_default();
-    (old, new)
 }
 
 fn parse_range(part: &str) -> Result<(usize, usize)> {
@@ -278,14 +155,14 @@ fn parse_unified_headers_and_hunks(
     lines: &[&str],
     i: &mut usize,
 ) -> Result<(FilePatch, NoFinalNewline)> {
-    let old_path = strip_diff_prefix(&lines[*i][4..]);
+    let old_path = header_path(&lines[*i][4..]);
     *i += 1;
     if *i >= lines.len() || !lines[*i].starts_with("+++ ") {
         return Err(Error::Diff(format!(
             "expected '+++ ' header after '--- {old_path}'"
         )));
     }
-    let new_path = strip_diff_prefix(&lines[*i][4..]);
+    let new_path = header_path(&lines[*i][4..]);
     // Git ends its own lines with LF. When this one has a CR, the whole diff was converted.
     let converted = lines[*i].ends_with('\r');
     *i += 1;
@@ -324,7 +201,7 @@ fn parse_files(diff: &str) -> Result<Vec<(FilePatch, NoFinalNewline)>> {
     while i < lines.len() {
         let line = lines[i];
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let (git_old, git_new) = parse_diff_git_header(rest);
+            let (git_old, git_new) = header_paths(rest);
             i += 1;
 
             let mut new_file_mode = false;
@@ -335,12 +212,20 @@ fn parse_files(diff: &str) -> Result<Vec<(FilePatch, NoFinalNewline)>> {
             let mut copy_from: Option<String> = None;
             let mut copy_to: Option<String> = None;
             let mut is_binary = false;
+            let mut special = None;
 
             while i < lines.len()
                 && !lines[i].starts_with("diff --git ")
                 && !lines[i].starts_with("--- ")
             {
                 let h = lines[i].trim_end();
+                if h.starts_with("new file mode ") || h.starts_with("index ") {
+                    if h.ends_with(" 120000") {
+                        special = Some("symbolic link");
+                    } else if h.ends_with(" 160000") {
+                        special = Some("submodule");
+                    }
+                }
                 if h.starts_with("new file mode ") {
                     new_file_mode = true;
                 } else if h.starts_with("deleted file mode ") {
@@ -348,13 +233,13 @@ fn parse_files(diff: &str) -> Result<Vec<(FilePatch, NoFinalNewline)>> {
                 } else if h.starts_with("old mode ") || h.starts_with("new mode ") {
                     mode_change = true;
                 } else if let Some(p) = h.strip_prefix("rename from ") {
-                    rename_from = Some(unquote_git_path(p));
+                    rename_from = Some(unquoted(p));
                 } else if let Some(p) = h.strip_prefix("rename to ") {
-                    rename_to = Some(unquote_git_path(p));
+                    rename_to = Some(unquoted(p));
                 } else if let Some(p) = h.strip_prefix("copy from ") {
-                    copy_from = Some(unquote_git_path(p));
+                    copy_from = Some(unquoted(p));
                 } else if let Some(p) = h.strip_prefix("copy to ") {
-                    copy_to = Some(unquote_git_path(p));
+                    copy_to = Some(unquoted(p));
                 } else if h.starts_with("Binary files ") || h == "GIT binary patch" {
                     is_binary = true;
                     break;
@@ -369,6 +254,12 @@ fn parse_files(diff: &str) -> Result<Vec<(FilePatch, NoFinalNewline)>> {
                     .unwrap_or(&git_new);
                 return Err(Error::Diff(format!(
                     "binary file change is not supported: '{target}'"
+                )));
+            }
+            // Their text would become the content of a regular file.
+            if let Some(what) = special {
+                return Err(Error::Diff(format!(
+                    "{what} change is not supported: '{git_new}'"
                 )));
             }
             if copy_from.is_some() || copy_to.is_some() {
@@ -1053,6 +944,26 @@ diff --git a/old.txt b/old.txt
         assert!(
             matches!(err, Error::Diff(ref m) if m.contains("dst.txt")),
             "{err:?}"
+        );
+
+        // A link or a submodule would become a regular file. Deleting it is fine.
+        for mode in ["120000", "160000"] {
+            let text = "--- /dev/null\n+++ b/ln\n@@ -0,0 +1 @@\n+target\n";
+            let added = format!("diff --git a/ln b/ln\nnew file mode {mode}\n{text}");
+            let text = "--- a/ln\n+++ b/ln\n@@ -1 +1 @@\n-old\n+target\n";
+            let modified = format!("diff --git a/ln b/ln\nindex 1234567..89abcde {mode}\n{text}");
+            for diff in [added, modified] {
+                let err = parse_unified_diff(&diff).unwrap_err();
+                assert!(
+                    matches!(err, Error::Diff(ref m) if m.contains("'ln'")),
+                    "{err:?}"
+                );
+            }
+        }
+        let deleted = "diff --git a/ln b/ln\ndeleted file mode 120000\n--- a/ln\n+++ /dev/null\n@@ -1 +0,0 @@\n-target\n";
+        assert_eq!(
+            parse_unified_diff(deleted).unwrap()[0].kind,
+            FileChangeKind::Deleted
         );
 
         // Mode-only change must fail naming the file.

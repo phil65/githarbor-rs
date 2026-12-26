@@ -411,6 +411,8 @@ pub(super) struct GhSearchCommitsResp {
 pub(super) struct GhCompare {
     pub(super) ahead_by: u64,
     pub(super) behind_by: u64,
+    #[serde(default)]
+    pub(super) total_commits: Option<u64>,
     pub(super) commits: Vec<GhCommit>,
     pub(super) files: Option<Vec<GhCompareFile>>,
 }
@@ -426,6 +428,9 @@ pub(super) struct GhCompareFile {
 
 #[derive(Deserialize)]
 pub(super) struct GhContentFile {
+    #[serde(rename = "type")]
+    pub(super) kind: Option<String>,
+    pub(super) submodule_git_url: Option<String>,
     pub(super) path: String,
     pub(super) sha: String,
     pub(super) size: Option<u64>,
@@ -442,7 +447,21 @@ pub(super) struct GhContentEntry {
     pub(super) size: Option<u64>,
     #[serde(rename = "type")]
     pub(super) kind: String,
+    /// `null` for a submodule on another host.
+    pub(super) git_url: Option<String>,
     pub(super) download_url: Option<String>,
+}
+
+impl GhContentEntry {
+    /// In a list, GitHub calls a submodule a file. It points to a tree and has nothing to download.
+    pub(super) fn is_submodule(&self) -> bool {
+        let points_to_blob = |url: &String| url.contains("/git/blobs/");
+        self.kind == "submodule"
+            || self.kind == "file"
+                && self.size == Some(0)
+                && self.download_url.is_none()
+                && !self.git_url.as_ref().is_some_and(points_to_blob)
+    }
 }
 
 #[derive(Deserialize)]

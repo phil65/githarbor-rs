@@ -700,6 +700,15 @@ pub struct JsListCommitsOptions {
     pub limit: Option<u32>,
 }
 
+/// The searches of the forges have no filter for the author.
+#[napi(object)]
+#[derive(Default)]
+pub struct JsSearchCommitsOptions {
+    pub branch: Option<String>,
+    pub path: Option<String>,
+    pub limit: Option<u32>,
+}
+
 #[napi(object)]
 #[derive(Default)]
 pub struct JsListIssuesOptions {

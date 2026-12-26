@@ -1,6 +1,6 @@
 use super::*;
 use crate::open_url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -243,6 +243,15 @@ async fn gitlab_ci_loop_and_labels_milestones() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "id": 501, "status": "failed" })),
+        )
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipelines/501/retry"))
         .respond_with(ResponseTemplate::new(201))
@@ -369,6 +378,13 @@ async fn gitlab_commit_status_follows_the_pipeline_rules() {
 #[tokio::test]
 async fn gitlab_issue_and_mr_reactions() {
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "username": "alice" })),
+        )
+        .mount(&server)
+        .await;
 
     Mock::given(method("GET"))
         .and(path("/api/v4/projects/grp%2Fapp/issues/5/award_emoji"))
@@ -686,6 +702,15 @@ async fn gitlab_write_paths_diff_pr_and_owner_crud() {
                 "web_url": "https://gitlab.com/alice/demo"
             }])),
         )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 1,
+            "username": "alice"
+        })))
         .mount(&server)
         .await;
 
@@ -1579,4 +1604,377 @@ async fn gitlab_summaries_paginate_past_300_repositories() {
         .unwrap();
     assert_eq!(summaries.len(), pages * per_page);
     assert_eq!(summaries[319].info.name, "repo-319");
+}
+
+#[tokio::test]
+async fn gitlab_create_repository_rejects_missing_group_or_other_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme-crop"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/Alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/groups/acme"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 42,
+            "full_path": "acme",
+            "name": "Acme"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 7,
+            "username": "alice"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public"
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "alice/tool",
+            "namespace": {"full_path": "alice"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/projects"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "name": "tool",
+            "description": "",
+            "visibility": "public",
+            "namespace_id": 42
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "path": "tool",
+            "path_with_namespace": "acme/tool",
+            "namespace": {"full_path": "acme"},
+            "default_branch": "main",
+            "visibility": "public",
+            "web_url": "https://gitlab.com/acme/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("glpat-test");
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Missing group must be rejected without calling POST /projects.
+    let typo = crate::open_owner("https://gitlab.com/acme-crop", opts.clone()).unwrap();
+    let err = typo.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Validation(_)),
+        "{err:?}"
+    );
+
+    // Authenticated user (case-insensitive) succeeds.
+    let myself = crate::open_owner("https://gitlab.com/Alice", opts.clone()).unwrap();
+    myself.create_repository(&req).await.unwrap();
+
+    // Existing group succeeds with its namespace_id.
+    let group = crate::open_owner("https://gitlab.com/acme", opts).unwrap();
+    group.create_repository(&req).await.unwrap();
+}
+
+#[tokio::test]
+async fn gitlab_a_draft_stays_one_when_its_title_changes() {
+    let server = MockServer::start().await;
+    let merge_request = |title: &str| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "iid": 1, "title": title, "state": "opened", "draft": title.starts_with('['),
+            "source_branch": "a", "target_branch": "main"
+        }))
+    };
+    for (iid, title) in [(1, "[Draft] Add cache"), (2, "Add cache")] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/acme%2Fapp/merge_requests/{iid}")))
+            .respond_with(merge_request(title))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("PUT"))
+        .respond_with(merge_request("x"))
+        .mount(&server)
+        .await;
+    let repo = open_url(
+        "https://gitlab.com/acme/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    for (iid, new, sent) in [
+        (1, "Add a cache", "[Draft] Add a cache"),
+        (1, "Draft: Add a cache", "Draft: Add a cache"),
+        // Only the prefix is gone: it is ready.
+        (1, "Add cache", "Add cache"),
+        (2, "Add a cache", "Add a cache"),
+    ] {
+        let req = UpdatePullRequest {
+            title: Some(new.into()),
+            ..Default::default()
+        };
+        repo.update_pull_request(iid, &req).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body, serde_json::json!({ "title": sent }));
+    }
+}
+
+/// Somebody else's reaction stays, also when it is the only one with that name.
+#[tokio::test]
+async fn gitlab_only_the_own_reaction_is_removed() {
+    let server = MockServer::start().await;
+    let by = |id: u64, name: &str, user: &str| serde_json::json!({ "id": id, "name": name, "user": { "username": user } });
+    for list in ["issues/5", "merge_requests/7/notes/6"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/o%2Fr/{list}/award_emoji")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                by(100, "thumbsup", "bob"),
+                by(101, "tada", "bob"),
+                by(102, "tada", "me")
+            ])))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "username": "me" })),
+        )
+        .up_to_n_times(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let bobs = [
+        repo.remove_issue_reaction(5, "+1").await,
+        repo.remove_comment_reaction(7, "6", "+1", true).await,
+    ];
+    for refused in bobs {
+        assert!(matches!(refused, Err(Error::NotFound(_))), "{refused:?}");
+    }
+    repo.remove_issue_reaction(5, "hooray").await.unwrap();
+    repo.remove_comment_reaction(7, "6", "hooray", true)
+        .await
+        .unwrap();
+    // `/user` cannot be read any more.
+    assert!(repo.remove_issue_reaction(5, "hooray").await.is_err());
+    let requests = server.received_requests().await.unwrap();
+    let deleted: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "/projects/o%2Fr/issues/5/award_emoji/102",
+            "/projects/o%2Fr/merge_requests/7/notes/6/award_emoji/102"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gitlab_comments_come_oldest_first_and_threads_without_system_notes() {
+    let server = MockServer::start().await;
+    let note = |id: u64, system: bool| {
+        serde_json::json!({
+            "id": id, "body": format!("n{id}"), "system": system, "resolvable": !system,
+            "author": { "username": "bob" }, "created_at": "2026-01-01T00:00:00Z"
+        })
+    };
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    for list in ["issues/5/notes", "merge_requests/5/notes"] {
+        let at = format!("/projects/o%2Fr/{list}");
+        let mut notes = [note(3, false), note(2, true), note(1, false)];
+        Mock::given(path(at.clone()))
+            .respond_with(ok(serde_json::json!(notes)))
+            .mount(&server)
+            .await;
+        notes.reverse();
+        Mock::given(path(at))
+            .and(query_param("sort", "asc"))
+            .respond_with(ok(serde_json::json!(notes)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/projects/o%2Fr/merge_requests/5/discussions"))
+        .respond_with(ok(serde_json::json!([
+            { "id": "d1", "notes": [note(1, false), note(2, true)] },
+            { "id": "d2", "notes": [note(4, true)] }
+        ])))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    for comments in [
+        repo.list_issue_comments(5).await.unwrap(),
+        repo.list_pr_comments(5).await.unwrap(),
+    ] {
+        let ids: Vec<&str> = comments.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["1", "3"]);
+    }
+    let threads = repo.list_pr_review_threads(5).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].comments.len(), 1);
+    assert_eq!(threads[0].comments[0].id, "1");
+    assert!(!threads[0].is_resolved);
+}
+
+#[tokio::test]
+async fn gitlab_runs_of_a_workflow_and_reruns_without_failed_jobs() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let pipeline = |id: u64, status: &str| serde_json::json!({ "id": id, "status": status, "ref": "main", "sha": "abc" });
+    let failed_job = serde_json::json!([{ "id": 9, "status": "failed", "allow_failure": true }]);
+    for (route, body) in [
+        (
+            "",
+            serde_json::json!([pipeline(1, "success"), pipeline(2, "failed")]),
+        ),
+        ("/1", pipeline(1, "success")),
+        ("/1/jobs", serde_json::json!([])),
+        ("/2", pipeline(2, "failed")),
+        ("/3", pipeline(3, "success")),
+        ("/3/jobs", failed_job),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/projects/o%2Fr/pipelines{route}")))
+            .respond_with(ok(body))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .respond_with(ok(pipeline(2, "pending")))
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let runs = async |status: Option<&str>, branch: Option<&str>| -> Vec<String> {
+        let opts = ListWorkflowRunsOpts {
+            workflow_id: Some("2".into()),
+            status: status.map(Into::into),
+            branch: branch.map(Into::into),
+            ..Default::default()
+        };
+        let runs = repo.list_workflow_runs(&opts).await.unwrap();
+        runs.into_iter().map(|run| run.id).collect()
+    };
+    assert_eq!(runs(None, None).await, ["2"]);
+    assert_eq!(runs(Some("failed"), Some("main")).await, ["2"]);
+    assert!(runs(Some("success"), None).await.is_empty());
+    assert!(runs(None, Some("dev")).await.is_empty());
+
+    let nothing = repo.rerun_workflow_run("1", false).await;
+    assert!(matches!(nothing, Err(Error::Validation(_))), "{nothing:?}");
+    repo.rerun_workflow_run("2", false).await.unwrap();
+    repo.rerun_workflow_run("3", true).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let writes: Vec<&str> = requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| r.url.path())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "/projects/o%2Fr/pipelines/2/retry",
+            "/projects/o%2Fr/pipelines/3/retry"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gitlab_links_of_a_code_search_are_encoded() {
+    let server = MockServer::start().await;
+    Mock::given(path("/projects/o%2Fr/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "path": "docs/50% a#b?.md", "basename": "50% a#b?", "ref": "fix/#7",
+                "startline": 3, "data": "x"
+            }])),
+        )
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let hits = repo
+        .search_code("x", &SearchCodeOpts::default())
+        .await
+        .unwrap();
+    assert_eq!(hits[0].path, "docs/50% a#b?.md");
+    assert_eq!(
+        hits[0].url.as_deref(),
+        Some("https://gitlab.com/o/r/-/blob/fix/%237/docs/50%25%20a%23b%3F.md#L3")
+    );
+}
+
+#[tokio::test]
+async fn gitlab_commit_status_without_checks_names_the_commit() {
+    let server = MockServer::start().await;
+    for (route, body) in [
+        ("commits/main/statuses", serde_json::json!([])),
+        (
+            "commits/main",
+            serde_json::json!({ "id": "abc", "title": "t" }),
+        ),
+    ] {
+        Mock::given(path(format!("/projects/o%2Fr/repository/{route}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://gitlab.com/o/r", opts).unwrap();
+    let status = repo.get_commit_status("main").await.unwrap();
+    assert_eq!(status.sha, "abc");
+    assert!(status.checks.is_empty());
 }

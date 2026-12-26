@@ -1,5 +1,6 @@
 use super::*;
 use crate::{DiffSide, open_url};
+use chrono::TimeZone;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -405,6 +406,18 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/repos/forgejo/forgejo/pulls/40"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 40,
+            "title": "GT Diff PR",
+            "state": "open",
+            "head": {"ref": "feat/gt"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+
     Mock::given(method("PATCH"))
         .and(path("/repos/forgejo/forgejo/pulls/40"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -496,6 +509,14 @@ async fn gitea_write_paths_diff_pr_and_owner_crud() {
                 "html_url": "https://codeberg.org/forgejo/forgejo"
             }])),
         )
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "forgejo"
+        })))
         .mount(&server)
         .await;
 
@@ -770,103 +791,6 @@ async fn review_threads_are_answered_and_resolved() {
     assert_eq!(reply.reply_to.as_deref(), Some("99"));
     repo.resolve_pr_review_thread(2, "99", true).await.unwrap();
     repo.resolve_pr_review_thread(2, "99", false).await.unwrap();
-}
-
-/// The answer to the POST is the review 41. What it holds is read afterwards.
-async fn posted_review(
-    comment: CreatePullRequestReviewComment,
-    listed: ResponseTemplate,
-) -> crate::Result<crate::Comment> {
-    let server = MockServer::start().await;
-    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
-    Mock::given(method("POST"))
-        .and(path(reviews))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": 41, "state": "COMMENT", "body": "", "user": { "login": "phil65" },
-            "submitted_at": "2026-01-01T00:00:00Z", "html_url": "https://codeberg.org/r#41"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(format!("{reviews}/41/comments")))
-        .respond_with(listed)
-        .mount(&server)
-        .await;
-    let opts = ClientOptions::default()
-        .with_base_url(format!("{}/api/v1", server.uri()))
-        .with_token("gtok")
-        .with_max_retries(0);
-    let repo = crate::open("https://codeberg.org/phil65/repo", opts).unwrap();
-    repo.add_pr_review_comment(&comment).await
-}
-
-fn line_comment(line: u64, side: DiffSide) -> CreatePullRequestReviewComment {
-    CreatePullRequestReviewComment {
-        number: 2,
-        commit_id: "c0ffee".into(),
-        path: "a.rs".into(),
-        body: "why?".into(),
-        line,
-        side,
-        ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn a_line_comment_has_its_own_id_not_the_one_of_the_review() {
-    let entry = |id: u64, path: &str, body: &str, new: u64, old: u64| {
-        serde_json::json!({
-            "id": id, "path": path, "body": body, "position": new, "original_position": old,
-            "pull_request_review_id": 41, "user": { "login": "phil65" }, "resolver": null,
-            "created_at": "2026-01-01T00:00:00Z", "html_url": format!("https://x/#{id}")
-        })
-    };
-    // Pending comments of the author are published with it, the same text on the same line too.
-    let listed = serde_json::json!([
-        entry(907, "a.rs", "why?", 3, 0),
-        entry(905, "a.rs", "why?", 3, 0),
-        entry(908, "a.rs", "why?", 0, 3),
-        entry(909, "a.rs", "other", 3, 0),
-        entry(910, "b.rs", "why?", 3, 0),
-        entry(911, "a.rs", "why?", 4, 0),
-    ]);
-    for (side, id) in [(DiffSide::New, "907"), (DiffSide::Old, "908")] {
-        let listed = ResponseTemplate::new(200).set_body_json(&listed);
-        let comment = posted_review(line_comment(3, side), listed).await.unwrap();
-        assert_eq!((comment.id.as_str(), comment.body.as_str()), (id, "why?"));
-        assert_eq!(comment.url, Some(format!("https://x/#{id}")));
-        assert_eq!(comment.author.username, "phil65");
-    }
-}
-
-#[tokio::test]
-async fn the_only_line_comment_of_the_review_is_the_posted_one() {
-    let stored = serde_json::json!({
-        "id": 907, "path": "a.rs", "body": "why?\n\nadded by a filter", "position": 3,
-        "original_position": 0, "user": { "login": "phil65" }, "resolver": null,
-        "created_at": "2026-01-01T00:00:00Z"
-    });
-    let listed = ResponseTemplate::new(200).set_body_json(serde_json::json!([stored]));
-    let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
-    assert_eq!(sent.unwrap().id, "907");
-}
-
-#[tokio::test]
-async fn a_line_comment_with_an_unknown_id_is_reported_as_posted() {
-    for listed in [
-        ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
-        ResponseTemplate::new(500),
-    ] {
-        let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
-        let error = sent.unwrap_err();
-        assert!(
-            matches!(&error, Error::PartialReview { posted, unknown: 1, total: 1, .. }
-                if posted.is_empty()),
-            "{error:?}"
-        );
-        assert!(error.to_string().contains("which was posted"), "{error}");
-    }
 }
 
 #[tokio::test]
@@ -1282,6 +1206,192 @@ async fn gitea_summaries_say_what_could_not_be_read() {
 }
 
 #[tokio::test]
+async fn gitea_create_repository_rejects_missing_org_or_other_user() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/acme-crop"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/Alice"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orgs/myorg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "myorg",
+            "full_name": "My Org"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "login": "alice"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/user/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "alice/tool",
+            "owner": {"login": "alice"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://codeberg.org/alice/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/orgs/myorg/repos"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "name": "tool",
+            "full_name": "myorg/tool",
+            "owner": {"login": "myorg"},
+            "default_branch": "main",
+            "private": false,
+            "html_url": "https://codeberg.org/myorg/tool"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("gt_tok");
+    let req = CreateRepoRequest {
+        name: "tool".into(),
+        description: String::new(),
+        private: false,
+    };
+
+    // Missing org must be rejected without calling POST /user/repos.
+    let typo = crate::open_owner("https://codeberg.org/acme-crop", opts.clone()).unwrap();
+    let err = typo.create_repository(&req).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound(_) | Error::Validation(_)),
+        "{err:?}"
+    );
+
+    // Authenticated user (case-insensitive) succeeds via POST /user/repos.
+    let myself = crate::open_owner("https://codeberg.org/Alice", opts.clone()).unwrap();
+    let created = myself.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "alice/tool");
+
+    // Existing org succeeds via POST /orgs/myorg/repos.
+    let org = crate::open_owner("https://codeberg.org/myorg", opts).unwrap();
+    let created = org.create_repository(&req).await.unwrap();
+    assert_eq!(created.full_name, "myorg/tool");
+}
+
+/// The answer to the POST is the review 41. What it holds is read afterwards.
+async fn posted_review(
+    comment: CreatePullRequestReviewComment,
+    listed: ResponseTemplate,
+) -> crate::Result<crate::Comment> {
+    let server = MockServer::start().await;
+    let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
+    Mock::given(method("POST"))
+        .and(path(reviews))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41, "state": "COMMENT", "body": "", "user": { "login": "phil65" },
+            "submitted_at": "2026-01-01T00:00:00Z", "html_url": "https://codeberg.org/r#41"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{reviews}/41/comments")))
+        .respond_with(listed)
+        .mount(&server)
+        .await;
+    let opts = ClientOptions::default()
+        .with_base_url(format!("{}/api/v1", server.uri()))
+        .with_token("gtok")
+        .with_max_retries(0);
+    let repo = crate::open("https://codeberg.org/phil65/repo", opts).unwrap();
+    repo.add_pr_review_comment(&comment).await
+}
+
+fn line_comment(line: u64, side: DiffSide) -> CreatePullRequestReviewComment {
+    CreatePullRequestReviewComment {
+        number: 2,
+        commit_id: "c0ffee".into(),
+        path: "a.rs".into(),
+        body: "why?".into(),
+        line,
+        side,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_line_comment_has_its_own_id_not_the_one_of_the_review() {
+    let entry = |id: u64, path: &str, body: &str, new: u64, old: u64| {
+        serde_json::json!({
+            "id": id, "path": path, "body": body, "position": new, "original_position": old,
+            "pull_request_review_id": 41, "user": { "login": "phil65" }, "resolver": null,
+            "created_at": "2026-01-01T00:00:00Z", "html_url": format!("https://x/#{id}")
+        })
+    };
+    // Pending comments of the author are published with it, the same text on the same line too.
+    let listed = serde_json::json!([
+        entry(907, "a.rs", "why?", 3, 0),
+        entry(905, "a.rs", "why?", 3, 0),
+        entry(908, "a.rs", "why?", 0, 3),
+        entry(909, "a.rs", "other", 3, 0),
+        entry(910, "b.rs", "why?", 3, 0),
+        entry(911, "a.rs", "why?", 4, 0),
+    ]);
+    for (side, id) in [(DiffSide::New, "907"), (DiffSide::Old, "908")] {
+        let listed = ResponseTemplate::new(200).set_body_json(&listed);
+        let comment = posted_review(line_comment(3, side), listed).await.unwrap();
+        assert_eq!((comment.id.as_str(), comment.body.as_str()), (id, "why?"));
+        assert_eq!(comment.url, Some(format!("https://x/#{id}")));
+        assert_eq!(comment.author.username, "phil65");
+    }
+}
+
+#[tokio::test]
+async fn the_only_line_comment_of_the_review_is_the_posted_one() {
+    let stored = serde_json::json!({
+        "id": 907, "path": "a.rs", "body": "why?\n\nadded by a filter", "position": 3,
+        "original_position": 0, "user": { "login": "phil65" }, "resolver": null,
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    let listed = ResponseTemplate::new(200).set_body_json(serde_json::json!([stored]));
+    let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+    assert_eq!(sent.unwrap().id, "907");
+}
+
+#[tokio::test]
+async fn a_line_comment_with_an_unknown_id_is_reported_as_posted() {
+    for listed in [
+        ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+        ResponseTemplate::new(500),
+    ] {
+        let sent = posted_review(line_comment(3, DiffSide::New), listed).await;
+        let error = sent.unwrap_err();
+        assert!(
+            matches!(&error, Error::PartialReview { posted, unknown: 1, total: 1, .. }
+                if posted.is_empty()),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("which was posted"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn a_resolved_thread_does_not_hide_another_one_with_its_line_number() {
     let server = MockServer::start().await;
     let reviews = "/api/v1/repos/phil65/repo/pulls/2/reviews";
@@ -1398,4 +1508,287 @@ async fn issues_without_the_label_are_no_matches() {
             assert_eq!(numbers, expected, "{labels:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn gitea_a_draft_stays_one_when_its_title_changes() {
+    let server = MockServer::start().await;
+    let pull = |title: &str| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "number": 1, "title": title, "state": "open", "draft": title.starts_with("wip:"),
+            "head": { "ref": "a", "sha": "s" }, "base": { "ref": "main", "sha": "t" }
+        }))
+    };
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/app/pulls/1"))
+        .respond_with(pull("wip: Add cache"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(pull("x"))
+        .mount(&server)
+        .await;
+    let repo = open_url(
+        "https://gitea.com/acme/app",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    for (new, sent) in [
+        ("Add a cache", "wip: Add a cache"),
+        ("[WIP] Add a cache", "[WIP] Add a cache"),
+        // Only the prefix is gone: it is ready.
+        ("Add cache", "Add cache"),
+    ] {
+        let req = UpdatePullRequest {
+            title: Some(new.into()),
+            ..Default::default()
+        };
+        repo.update_pull_request(1, &req).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(body, serde_json::json!({ "title": sent }));
+    }
+}
+
+#[tokio::test]
+async fn gitea_a_comparison_has_its_files() {
+    let commit = |sha: &str, files: serde_json::Value, additions: u64| {
+        serde_json::json!({
+            "sha": sha, "commit": { "message": sha }, "files": files,
+            "stats": { "additions": additions, "deletions": 1, "total": additions + 1 }
+        })
+    };
+    let file = |name: &str, status: &str| serde_json::json!({ "filename": name, "status": status });
+    // The newest first
+    let commits = serde_json::json!([
+        commit(
+            "c2",
+            serde_json::json!([
+                file("tmp", "removed"),
+                file("new", "modified"),
+                file("back", "added")
+            ]),
+            2
+        ),
+        commit(
+            "c1",
+            serde_json::json!([
+                file("tmp", "added"),
+                file("new", "added"),
+                file("back", "removed")
+            ]),
+            10
+        ),
+    ]);
+    let diff = "diff --git a/src/a.go b/src/a.go\nindex 1..2 100644\n--- a/src/a.go\n+++ b/src/a.go\n\
+                @@ -1,2 +1,3 @@\n a\n--- b\n+++ c\n+diff --git a/x b/x\n\
+                diff --git \"a/\\303\\274.txt\" \"b/\\303\\274.txt\"\nnew file mode 100644\nindex 0..1\n\
+                --- /dev/null\n+++ \"b/\\303\\274.txt\"\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n\
+                diff --git a/old b/old\ndeleted file mode 100644\n--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+                diff --git a/from b/to\nsimilarity index 100%\nrename from from\nrename to to\n\
+                diff --git a/i.png b/i.png\nindex 1..2 100644\nBinary files a/i.png and b/i.png differ\n";
+    let compare = async |forge_files: Option<serde_json::Value>, knows_diff: bool| {
+        let server = MockServer::start().await;
+        let mut json = serde_json::json!({ "total_commits": 2, "commits": commits });
+        if let Some(files) = forge_files {
+            json["files"] = files;
+        }
+        if knows_diff {
+            Mock::given(query_param("output", "diff"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(diff))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/repos/o/r/compare/main...x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json))
+            .mount(&server)
+            .await;
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t");
+        let repo = open_url("https://gitea.com/o/r", opts).unwrap();
+        let found = repo.compare_branches("main", "x").await.unwrap();
+        assert_eq!(found.commits.len(), 2);
+        let files: Vec<(String, String, u64, u64, bool)> = found
+            .files
+            .into_iter()
+            .map(|f| {
+                (
+                    f.path,
+                    f.status,
+                    f.additions,
+                    f.deletions,
+                    f.patch.is_some(),
+                )
+            })
+            .collect();
+        (files, found.total_additions, found.total_deletions)
+    };
+    let as_text = |files: Vec<(String, String, u64, u64, bool)>| -> Vec<String> {
+        let line =
+            |(path, status, more, less, patch)| format!("{path} {status} +{more} -{less} {patch}");
+        files.into_iter().map(line).collect()
+    };
+
+    let (files, additions, deletions) = compare(None, true).await;
+    assert_eq!(
+        as_text(files),
+        [
+            "src/a.go modified +2 -1 true",
+            "\u{fc}.txt added +1 -0 true",
+            "old deleted +0 -1 true",
+            "to renamed +0 -0 false",
+            "i.png modified +0 -0 false",
+        ]
+    );
+    assert_eq!((additions, deletions), (3, 2));
+
+    // Gitea before 1.27, Forgejo before 18
+    let (files, additions, deletions) = compare(None, false).await;
+    assert_eq!(
+        as_text(files),
+        ["back modified +0 -0 false", "new added +0 -0 false"]
+    );
+    assert_eq!((additions, deletions), (12, 2));
+
+    // Forgejo 18
+    let named = serde_json::json!([file("new", "added")]);
+    let (files, additions, _) = compare(Some(named), false).await;
+    assert_eq!(as_text(files), ["new added +0 -0 false"]);
+    assert_eq!(additions, 12);
+}
+
+#[tokio::test]
+async fn gitea_labels_of_an_issue_are_known_before_it_changes() {
+    let server = MockServer::start().await;
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let label = |id: u64, name: &str| serde_json::json!({ "id": id, "name": name, "color": "f" });
+    let issue = serde_json::json!({ "number": 5, "title": "t", "state": "closed" });
+    for (verb, route, answer) in [
+        (
+            "GET",
+            "/repos/o/r/labels",
+            serde_json::json!([label(1, "bug")]),
+        ),
+        (
+            "GET",
+            "/orgs/o/labels",
+            serde_json::json!([label(7, "org/priority")]),
+        ),
+        ("GET", "/repos/me/r/labels", serde_json::json!([])),
+        ("PATCH", "/repos/o/r/issues/5", issue.clone()),
+        ("POST", "/repos/o/r/issues", issue),
+        (
+            "PUT",
+            "/repos/o/r/issues/5/labels",
+            serde_json::json!([label(1, "bug"), label(7, "org/priority")]),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(route))
+            .respond_with(ok(answer))
+            .mount(&server)
+            .await;
+    }
+    let repo = |url: &str| {
+        let opts = ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t");
+        open_url(url, opts).unwrap()
+    };
+    let update = |labels: &[&str]| UpdateIssue {
+        state: Some(IssueState::Closed),
+        labels: Some(labels.iter().map(|l| l.to_string()).collect()),
+        ..Default::default()
+    };
+    let org = repo("https://gitea.com/o/r");
+    let missing = org.update_issue(5, &update(&["bug", "typo"])).await;
+    assert!(
+        matches!(&missing, Err(Error::Validation(m)) if m.contains("'typo'")),
+        "{missing:?}"
+    );
+    // The owner is a user, who has no labels.
+    let missing = repo("https://gitea.com/me/r")
+        .update_issue(5, &update(&["bug"]))
+        .await;
+    assert!(matches!(missing, Err(Error::Validation(_))), "{missing:?}");
+    let writes = async || -> Vec<(String, serde_json::Value)> {
+        let requests = server.received_requests().await.unwrap();
+        let writes = requests.iter().filter(|r| r.method.as_str() != "GET");
+        writes
+            .map(|r| (r.method.to_string(), r.body_json().unwrap()))
+            .collect()
+    };
+    assert!(writes().await.is_empty());
+
+    let changed = org
+        .update_issue(5, &update(&["Org/Priority", "bug"]))
+        .await
+        .unwrap();
+    assert_eq!(changed.labels.len(), 2);
+    let new = CreateIssue {
+        title: "t".into(),
+        body: String::new(),
+        labels: vec!["org/priority".into()],
+        assignees: Vec::new(),
+    };
+    org.create_issue(&new).await.unwrap();
+    let writes = writes().await;
+    assert_eq!(writes[1].0, "PUT");
+    assert_eq!(writes[1].1, serde_json::json!({ "labels": [7, 1] }));
+    assert_eq!(writes[2].1["labels"], serde_json::json!([7]));
+}
+
+/// Also on a server that does not know `since`, whose commits are read until they are too old.
+#[tokio::test]
+async fn gitea_commits_since_a_date_do_not_read_the_whole_history() {
+    let server = MockServer::start().await;
+    let date = |day: u32| Utc.with_ymd_and_hms(2026, 5, day, 0, 0, 0).unwrap();
+    for page in 1..=10u32 {
+        let commits: Vec<_> = (0..2)
+            .map(|n| {
+                serde_json::json!({
+                    "sha": format!("p{page}n{n}"), "commit": { "message": "m" },
+                    "created": date(30 - 2 * page - n)
+                })
+            })
+            .collect();
+        let url = format!("{}/repos/o/r/commits?page={}", server.uri(), page + 1);
+        let mock = Mock::given(method("GET")).and(path("/repos/o/r/commits"));
+        let answer = ResponseTemplate::new(200)
+            .set_body_json(commits)
+            .insert_header("link", format!("<{url}>; rel=\"next\""));
+        let mock = match page {
+            1 => mock.respond_with(answer).with_priority(6),
+            _ => mock
+                .and(query_param("page", page.to_string()))
+                .respond_with(answer),
+        };
+        mock.mount(&server).await;
+    }
+    let opts = ClientOptions::default()
+        .with_base_url(server.uri())
+        .with_token("t");
+    let repo = open_url("https://codeberg.org/o/r", opts).unwrap();
+    let list = async |limit: Option<usize>| -> Vec<String> {
+        let opts = ListCommitsOpts {
+            since: Some(date(25)),
+            until: Some(date(27)),
+            limit,
+            ..Default::default()
+        };
+        let commits = repo.list_commits(&opts).await.unwrap();
+        commits.into_iter().map(|c| c.sha).collect()
+    };
+    assert_eq!(list(None).await, ["p1n1", "p2n0", "p2n1"]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let query: BTreeMap<_, _> = requests[0].url.query_pairs().into_owned().collect();
+    assert_eq!(query["since"], "2026-05-25T00:00:00+00:00");
+    assert_eq!(query["until"], "2026-05-27T00:00:00+00:00");
+    assert_eq!(list(Some(2)).await, ["p1n1", "p2n0"]);
+    assert!(list(Some(0)).await.is_empty());
 }

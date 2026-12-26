@@ -1137,6 +1137,24 @@ async fn issues_list_search_create_update() {
     )
     .await
     .unwrap();
+
+    // A label that does not exist changes nothing.
+    let writes = async || {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() != "GET")
+            .count()
+    };
+    let before = writes().await;
+    let req = UpdateIssue {
+        title: Some("Renamed again".into()),
+        labels: Some(vec!["nope".into()]),
+        ..Default::default()
+    };
+    let unknown = repo.update_issue(5, &req).await;
+    assert!(matches!(unknown, Err(Error::Validation(m)) if m.contains("nope")));
+    assert_eq!(writes().await, before);
 }
 
 fn issue_comment_json(id: &str, body: &str, version: u64) -> Value {

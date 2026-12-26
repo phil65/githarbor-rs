@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit_files::confirm_branch;
 use crate::concurrent::map_concurrent;
+use crate::draft;
 use crate::error::{Error, Result};
 use crate::events::{
     Changes, EventLog, EventSources, ForgeEvent, LogPage, MAX_ITEMS, OVERLAP, last_change,
@@ -36,6 +37,7 @@ use crate::model::{
 use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
+use compare::{files_of_commits, files_of_diff};
 use types::*;
 
 /// Tasks of a poll for events that are looked through for restarted runs.
@@ -337,36 +339,42 @@ impl GiteaRepository {
         Ok(self.get_info().await?.default_branch)
     }
 
+    /// Ids of labels of the repository or else of its organization, which issues can have, too.
     async fn resolve_label_ids(&self, names: &[String]) -> Result<Vec<u64>> {
+        let names = names.iter().map(|name| name.trim());
+        let names: Vec<&str> = names.filter(|name| !name.is_empty()).collect();
+        let find = |labels: &[GtLabel], name: &str| {
+            let label = labels.iter().find(|l| l.name.eq_ignore_ascii_case(name));
+            label.and_then(|l| l.id)
+        };
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let repo_labels: Vec<GtLabel> = self
+        let query = [("limit", "50".to_string())];
+        let mut labels: Vec<GtLabel> = self
             .http
-            .paginate_link(
-                &self.repo_path("/labels"),
-                &[("limit", "50".to_string())],
-                None,
-            )
+            .paginate_link(&self.repo_path("/labels"), &query, None)
             .await?;
-        let mut ids = Vec::with_capacity(names.len());
-        for wanted in names {
-            let trimmed = wanted.trim();
-            if trimmed.is_empty() {
-                continue;
+        if names.iter().any(|name| find(&labels, name).is_none()) {
+            let path = format!("/orgs/{}/labels", encode_segment(&self.repo_ref.owner));
+            match self.http.paginate_link(&path, &query, None).await {
+                Ok(more) => labels.extend::<Vec<GtLabel>>(more),
+                // The owner is a user.
+                Err(Error::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
-            let id = repo_labels
-                .iter()
-                .find(|l| l.name.eq_ignore_ascii_case(trimmed))
-                .and_then(|l| l.id)
-                .ok_or_else(|| {
-                    Error::Validation(format!("Gitea repository label not found: '{trimmed}'"))
-                })?;
-            ids.push(id);
         }
-        Ok(ids)
+        let ids = names.iter().map(|name| {
+            find(&labels, name)
+                .ok_or_else(|| Error::Validation(format!("Gitea label not found: '{name}'")))
+        });
+        ids.collect()
     }
 }
+
+/// What makes a pull request a draft at the start of its title, in any case. The server can have
+/// other prefixes in its settings.
+const DRAFT_PREFIXES: &[&str] = &["WIP:", "[WIP]"];
 
 /// Whether an issue has all of these labels. The server leaves out those that the repository does not
 /// have, a misspelled one or one of the organization, and then lists issues without them.
@@ -913,37 +921,43 @@ impl ForgeRepository for GiteaRepository {
             encode_segment(head)
         ));
         let raw: GtCompare = self.http.get_json(&path, &[]).await?;
-        let commits: Vec<Commit> = raw
-            .commits
-            .unwrap_or_default()
-            .into_iter()
-            .map(GtCommit::into_model)
-            .collect();
-        let mut total_additions = 0u64;
-        let mut total_deletions = 0u64;
-        let files = raw
-            .files
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| {
-                total_additions += f.additions.unwrap_or(0);
-                total_deletions += f.deletions.unwrap_or(0);
-                DiffFile {
-                    path: f.filename,
-                    status: f.status.unwrap_or_else(|| "modified".to_string()),
-                    additions: f.additions.unwrap_or(0),
-                    deletions: f.deletions.unwrap_or(0),
-                    patch: f.patch,
+        let commits = raw.commits.unwrap_or_default();
+        // Forgejo names the files since version 18, without the number of lines.
+        let counted = |f: &GtCompareFile| f.additions.is_some() || f.deletions.is_some();
+        let listed = raw.files.map(|files| {
+            let counted = files.is_empty() || files.iter().any(counted);
+            let files: Vec<DiffFile> = files.into_iter().map(GtCompareFile::into_model).collect();
+            (files, counted)
+        });
+        let (files, counted) = match listed {
+            Some(listed) => listed,
+            None if commits.is_empty() => (Vec::new(), true),
+            None => {
+                // Since Gitea 1.27. Others ignore it and send the same JSON again.
+                let query = [("output", "diff".to_string())];
+                let diff = self.http.get_bytes(&path, &query).await?;
+                let diff = String::from_utf8_lossy(&diff);
+                if diff.starts_with('{') {
+                    (files_of_commits(&commits), false)
+                } else {
+                    (files_of_diff(&diff), true)
                 }
-            })
-            .collect();
-
+            }
+        };
+        let (total_additions, total_deletions) = if counted {
+            let additions = files.iter().map(|f| f.additions).sum();
+            (additions, files.iter().map(|f| f.deletions).sum())
+        } else {
+            let stats = || commits.iter().flat_map(|c| &c.stats);
+            let additions = stats().map(|s| s.additions).sum();
+            (additions, stats().map(|s| s.deletions).sum())
+        };
         Ok(CompareResult {
             base: base.to_string(),
             head: head.to_string(),
             ahead_by: raw.total_commits.or(Some(commits.len() as u64)),
             behind_by: None,
-            commits,
+            commits: commits.into_iter().map(GtCommit::into_model).collect(),
             files,
             total_additions,
             total_deletions,
@@ -972,6 +986,9 @@ impl ForgeRepository for GiteaRepository {
     }
 
     async fn list_commits(&self, opts: &ListCommitsOpts) -> Result<Vec<Commit>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let mut query = vec![("limit", "50".to_string())];
         if let Some(ref branch) = opts.branch {
             query.push(("sha", branch.clone()));
@@ -979,24 +996,35 @@ impl ForgeRepository for GiteaRepository {
         if let Some(ref path) = opts.path {
             query.push(("path", path.clone()));
         }
+        // Gitea knows these since 1.25, Forgejo does not.
+        if let Some(since) = opts.since {
+            query.push(("since", since.to_rfc3339()));
+        }
+        if let Some(until) = opts.until {
+            query.push(("until", until.to_rfc3339()));
+        }
+        let date = |c: &GtCommit| {
+            c.created
+                .or_else(|| c.commit.author.as_ref().and_then(|a| a.date))
+        };
+        let is_older = |c: &GtCommit| opts.since.is_some_and(|s| date(c).is_some_and(|d| d < s));
         let author_needle = opts.author.as_deref().map(str::to_ascii_lowercase);
-        let raw: Vec<GtCommit> = self
+        let max = opts.limit.unwrap_or(usize::MAX);
+        let (mut raw, _) = self
             .http
-            .paginate_link_filtered(
+            .paginate_link_while(
                 &self.repo_path("/commits"),
                 &query,
-                opts.limit,
+                max,
+                |page: Vec<GtCommit>| page,
+                // The newest come first: behind a page of older ones there is nothing.
+                |page| !page.iter().all(is_older),
                 |raw_c: &GtCommit| {
-                    let c_date = raw_c
-                        .created
-                        .or_else(|| raw_c.commit.author.as_ref().and_then(|a| a.date));
-                    if let Some(since) = opts.since
-                        && c_date.is_some_and(|d| d < since)
-                    {
+                    if is_older(raw_c) {
                         return false;
                     }
                     if let Some(until) = opts.until
-                        && c_date.is_some_and(|d| d > until)
+                        && date(raw_c).is_some_and(|d| d > until)
                     {
                         return false;
                     }
@@ -1029,6 +1057,7 @@ impl ForgeRepository for GiteaRepository {
                 },
             )
             .await?;
+        raw.truncate(max);
         Ok(raw.into_iter().map(GtCommit::into_model).collect())
     }
 
@@ -1302,14 +1331,18 @@ impl ForgeRepository for GiteaRepository {
             }),
             assignees: req.assignees.as_ref(),
         };
+        // Before the first change: a label that is not there must not leave half of them.
+        let label_ids = match req.labels {
+            Some(ref labels) => Some(self.resolve_label_ids(labels).await?),
+            None => None,
+        };
         let path = self.repo_path(&format!("/issues/{number}"));
         let mut issue = self
             .http
             .patch_json::<_, GtIssue>(&path, &body)
             .await?
             .into_model();
-        if let Some(ref labels) = req.labels {
-            let label_ids = self.resolve_label_ids(labels).await?;
+        if let Some(label_ids) = label_ids {
             #[derive(Serialize)]
             struct LabelsBody {
                 labels: Vec<u64>,
@@ -1401,8 +1434,8 @@ impl ForgeRepository for GiteaRepository {
             head: &'a str,
             base: &'a str,
         }
-        let title = if req.draft && !req.title.starts_with("WIP:") {
-            format!("WIP: {}", req.title)
+        let title = if req.draft {
+            draft::mark(&req.title, DRAFT_PREFIXES)
         } else {
             req.title.clone()
         };
@@ -1435,8 +1468,16 @@ impl ForgeRepository for GiteaRepository {
             #[serde(skip_serializing_if = "Option::is_none")]
             base: Option<&'a str>,
         }
+        let path = self.repo_path(&format!("/pulls/{number}"));
+        let mut title = req.title.clone();
+        if let Some(ref mut title) = title {
+            let now: GtPullRequest = self.http.get_json(&path, &[]).await?;
+            if now.draft.unwrap_or(false) {
+                *title = draft::keep(&now.title, title, DRAFT_PREFIXES);
+            }
+        }
         let body = Body {
-            title: req.title.as_deref(),
+            title: title.as_deref(),
             body: req.body.as_deref(),
             state: req.state.map(|s| match s {
                 IssueState::Open => "open",
@@ -1444,7 +1485,6 @@ impl ForgeRepository for GiteaRepository {
             }),
             base: req.base_branch.as_deref(),
         };
-        let path = self.repo_path(&format!("/pulls/{number}"));
         let raw: GtPullRequest = self.http.patch_json(&path, &body).await?;
         Ok(raw.into_model())
     }
@@ -1453,16 +1493,7 @@ impl ForgeRepository for GiteaRepository {
         let path = self.repo_path(&format!("/pulls/{number}/files"));
         let query = vec![("limit", "50".to_string())];
         let raw: Vec<GtCompareFile> = self.http.paginate_link(&path, &query, None).await?;
-        Ok(raw
-            .into_iter()
-            .map(|f| DiffFile {
-                path: f.filename,
-                status: f.status.unwrap_or_else(|| "modified".to_string()),
-                additions: f.additions.unwrap_or(0),
-                deletions: f.deletions.unwrap_or(0),
-                patch: f.patch,
-            })
-            .collect())
+        Ok(raw.into_iter().map(GtCompareFile::into_model).collect())
     }
 
     async fn get_pr_diff(&self, number: u64) -> Result<String> {
@@ -2622,7 +2653,16 @@ impl ForgeOwner for GiteaOwner {
         let org_check = format!("/orgs/{}", encode_segment(&self.owner_ref.name));
         let endpoint = match self.http.get_json::<GtOrg>(&org_check, &[]).await {
             Ok(_) => format!("/orgs/{}/repos", encode_segment(&self.owner_ref.name)),
-            Err(Error::NotFound(_)) => "/user/repos".to_string(),
+            Err(Error::NotFound(_)) => {
+                let me: GtUser = self.http.get_json("/user", &[]).await?;
+                if !me.login.eq_ignore_ascii_case(&self.owner_ref.name) {
+                    return Err(Error::NotFound(format!(
+                        "Gitea organization '{}' not found and authenticated user is '{}'",
+                        self.owner_ref.name, me.login
+                    )));
+                }
+                "/user/repos".to_string()
+            }
             Err(e) => return Err(e),
         };
         let raw: GtRepo = self.http.post_json(&endpoint, &body).await?;
@@ -2639,6 +2679,7 @@ impl ForgeOwner for GiteaOwner {
     }
 }
 
+mod compare;
 #[cfg(test)]
 mod tests;
 mod types;

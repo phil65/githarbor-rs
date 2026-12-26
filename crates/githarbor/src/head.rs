@@ -66,8 +66,6 @@ pub(crate) async fn explain_refusal<T>(
     };
     let text = match error {
         Error::Validation(message) => message,
-        // Refusals like "not mergeable".
-        Error::Decode { context, message } if context.starts_with("HTTP 405") => message,
         _ => return result,
     };
     let text = text.to_ascii_lowercase();

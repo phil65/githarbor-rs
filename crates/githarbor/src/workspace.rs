@@ -358,6 +358,10 @@ impl Workspace {
             paths.insert(ch.path);
         }
 
+        let (executable_bit, symlinks) = repo
+            .filesystem_options()
+            .map(|fs| (fs.executable_bit, fs.symlink))
+            .unwrap_or((cfg!(unix), cfg!(unix)));
         let mut out = String::new();
         let mut conversion = None;
         for path in paths {
@@ -366,12 +370,18 @@ impl Workspace {
                 None => None,
             };
             let mut new_file = read_worktree_file(&self.root.join(&path))?;
-            // The content of a symlink is its target.
-            if let Some(ref mut file) = new_file
-                && file.mode != FileMode::Symlink
-            {
+            if let Some(new) = new_file.as_mut().filter(|f| f.mode != FileMode::Symlink) {
                 let conversion = conversion.get_or_insert_with(|| Conversion::of(&repo));
-                file.bytes = conversion.of_commit(&path, std::mem::take(&mut file.bytes));
+                new.bytes = conversion.of_commit(&path, std::mem::take(&mut new.bytes));
+            }
+            // What the file system cannot store is as in `HEAD` (`core.fileMode`, `core.symlinks`).
+            if let Some(new) = new_file.as_mut().filter(|f| f.mode != FileMode::Symlink) {
+                match old_file.as_ref().map_or(FileMode::Regular, |f| f.mode) {
+                    FileMode::Symlink if !symlinks => new.mode = FileMode::Symlink,
+                    FileMode::Executable if !executable_bit => new.mode = FileMode::Executable,
+                    _ if !executable_bit => new.mode = FileMode::Regular,
+                    _ => {}
+                }
             }
             if old_file == new_file {
                 continue;
@@ -473,6 +483,33 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileMode {
+    Regular,
+    Executable,
+    Symlink,
+}
+
+impl FileMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+        }
+    }
+
+    fn from_entry_kind(kind: gix::objs::tree::EntryKind) -> Option<Self> {
+        use gix::objs::tree::EntryKind;
+        match kind {
+            EntryKind::Blob => Some(Self::Regular),
+            EntryKind::BlobExecutable => Some(Self::Executable),
+            EntryKind::Link => Some(Self::Symlink),
+            EntryKind::Tree | EntryKind::Commit => None,
+        }
+    }
+}
+
 /// Git's rules for files in the working tree: line endings, encodings and `ident` (`core.autocrlf`,
 /// `.gitattributes`).
 struct Conversion<'repo> {
@@ -551,33 +588,6 @@ impl<'repo> Conversion<'repo> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FileMode {
-    Regular,
-    Executable,
-    Symlink,
-}
-
-impl FileMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Regular => "100644",
-            Self::Executable => "100755",
-            Self::Symlink => "120000",
-        }
-    }
-
-    fn from_entry_kind(kind: gix::objs::tree::EntryKind) -> Option<Self> {
-        use gix::objs::tree::EntryKind;
-        match kind {
-            EntryKind::Blob => Some(Self::Regular),
-            EntryKind::BlobExecutable => Some(Self::Executable),
-            EntryKind::Link => Some(Self::Symlink),
-            EntryKind::Tree | EntryKind::Commit => None,
-        }
-    }
-}
-
 #[derive(PartialEq, Eq)]
 struct FileBlob {
     mode: FileMode,
@@ -606,7 +616,15 @@ fn read_file_at_path(tree: &gix::Tree<'_>, path: &str) -> Result<Option<FileBlob
 fn read_worktree_file(path: &Path) -> Result<Option<FileBlob>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // `NotADirectory`: a file has replaced the directory.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(e) => return Err(e.into()),
     };
     let ft = meta.file_type();
@@ -629,7 +647,7 @@ fn read_worktree_file(path: &Path) -> Result<Option<FileBlob>> {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 != 0 {
+            if meta.permissions().mode() & 0o100 != 0 {
                 FileMode::Executable
             } else {
                 FileMode::Regular
@@ -825,34 +843,6 @@ fn append_file_diff(
         None => "",
     };
 
-    // Symlink targets have no trailing newline in Git; emit exact `\ No newline at end of file`.
-    let is_symlink = old_file.is_some_and(|f| f.mode == FileMode::Symlink)
-        || new_file.is_some_and(|f| f.mode == FileMode::Symlink);
-    if is_symlink {
-        write_diff_header(out, path, old_file, new_file);
-        out.push_str(&format!("--- {old_header}\n"));
-        out.push_str(&format!("+++ {new_header}\n"));
-        match (old_file, new_file) {
-            (None, Some(_)) => {
-                out.push_str(&format!(
-                    "@@ -0,0 +1 @@\n+{new_text}\n\\ No newline at end of file\n"
-                ));
-            }
-            (Some(_), None) => {
-                out.push_str(&format!(
-                    "@@ -1 +0,0 @@\n-{old_text}\n\\ No newline at end of file\n"
-                ));
-            }
-            (Some(_), Some(_)) => {
-                out.push_str(&format!(
-                    "@@ -1 +1 @@\n-{old_text}\n\\ No newline at end of file\n+{new_text}\n\\ No newline at end of file\n"
-                ));
-            }
-            (None, None) => {}
-        }
-        return Ok(());
-    }
-
     let input = InternedInput::new(old_text, new_text);
     let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
     let printer = UnifiedDiff::new(
@@ -878,6 +868,20 @@ fn append_file_diff(
     let hunks = mark_missing_newlines(&hunks, old_text, new_text);
 
     write_diff_header(out, path, old_file, new_file);
+    if let (Some(old), Some(new)) = (old_file, new_file)
+        && new.mode == FileMode::Symlink
+    {
+        // The only line that says that this is a link.
+        let id = |bytes| {
+            gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+                .map_err(|e| Error::LocalGit(format!("failed to hash '{path}': {e}")))
+        };
+        out.push_str(&format!(
+            "index {}..{} 120000\n",
+            id(&old.bytes)?,
+            id(&new.bytes)?
+        ));
+    }
     out.push_str(&format!("--- {old_header}\n"));
     out.push_str(&format!("+++ {new_header}\n"));
     out.push_str(&hunks);
@@ -1421,6 +1425,89 @@ mod tests {
             matches!(err, Error::Diff(ref m) if m.contains("bin.dat")),
             "{err:?}"
         );
+    }
+
+    #[cfg(feature = "github")]
+    #[test]
+    fn local_diff_of_a_directory_that_became_a_file() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a/b"), "x\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "setup"]);
+        std::fs::remove_dir_all(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("a"), "y\n").unwrap();
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(None, true).unwrap();
+        assert!(
+            diff.contains("diff --git a/a/b b/a/b\ndeleted file mode 100644\n"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("diff --git a/a b/a\nnew file mode 100644\n"),
+            "{diff}"
+        );
+    }
+
+    #[cfg(all(feature = "github", unix))]
+    #[test]
+    fn local_diff_follows_core_file_mode_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        let set_mode = |name: &str, mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(dir.path().join(name), permissions).unwrap();
+        };
+        std::fs::write(dir.path().join("run.sh"), "x\n").unwrap();
+        set_mode("run.sh", 0o755);
+        std::os::unix::fs::symlink("hello.txt", dir.path().join("link")).unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "setup"]);
+
+        // As on a file system without executable bits and links.
+        git(dir.path(), &["config", "core.fileMode", "false"]);
+        git(dir.path(), &["config", "core.symlinks", "false"]);
+        std::fs::write(dir.path().join("run.sh"), "y\n").unwrap();
+        set_mode("run.sh", 0o644);
+        std::fs::write(dir.path().join("hello.txt"), "z\n").unwrap();
+        set_mode("hello.txt", 0o755);
+        std::fs::write(dir.path().join("new.txt"), "n\n").unwrap();
+        set_mode("new.txt", 0o755);
+        std::fs::remove_file(dir.path().join("link")).unwrap();
+        std::fs::write(dir.path().join("link"), "run.sh").unwrap();
+
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let diff = ws.local_diff(None, true).unwrap();
+        assert!(!diff.contains("old mode"), "{diff}");
+        assert!(diff.contains("new.txt\nnew file mode 100644\n"), "{diff}");
+        assert!(diff.contains(" 120000\n--- a/link\n"), "{diff}");
+    }
+
+    #[cfg(all(feature = "github", feature = "diff", unix))]
+    #[test]
+    fn links_of_a_local_diff_are_refused_for_a_pull_request() {
+        let dir = tempdir().unwrap();
+        init_sample_repo(dir.path());
+        let link = dir.path().join("link");
+        let ws = open_workspace(dir.path(), None, ClientOptions::default()).unwrap();
+        let refused = || {
+            let diff = ws.local_diff(None, true).unwrap();
+            let err = crate::diff::parse_unified_diff(&diff).unwrap_err();
+            assert!(err.to_string().contains("'link'"), "{err}");
+        };
+        std::os::unix::fs::symlink("hello.txt", &link).unwrap();
+        refused();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-m", "setup"]);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("other.txt", &link).unwrap();
+        refused();
+        std::fs::remove_file(&link).unwrap();
+        let diff = ws.local_diff(None, true).unwrap();
+        assert_eq!(crate::diff::parse_unified_diff(&diff).unwrap().len(), 1);
     }
 
     /// Commit `before`, write `after` and return the diff, after checking that Git makes the same

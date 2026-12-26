@@ -1262,7 +1262,7 @@ impl ForgeRepository for GitCafeRepository {
                 })
             }
             // `/blob` serves files up to 1 MiB; stream larger ones from `/raw` (no blob id).
-            Err(Error::Decode { ref context, .. }) if context.starts_with("HTTP 413") => {
+            Err(Error::Validation(ref message)) if message.starts_with("HTTP 413") => {
                 let bytes = self.http.get_bytes(&self.repo_path("/raw"), &query).await?;
                 Ok(FileContent {
                     path: clean.to_string(),
@@ -1458,6 +1458,15 @@ impl ForgeRepository for GitCafeRepository {
     async fn update_issue(&self, number: u64, req: &UpdateIssue) -> Result<Issue> {
         let mut current = self.raw_issue(number).await?;
         let mut version = current.version;
+        // Before the first change: a name that is not there must not leave half of them.
+        let label_ids = match req.labels {
+            Some(ref labels) => Some(self.label_ids(labels).await?),
+            None => None,
+        };
+        let actor_ids = match req.assignees {
+            Some(ref assignees) => Some(self.actor_ids(assignees).await?),
+            None => None,
+        };
         let issue_path = self.repo_path(&format!("/issues/{number}"));
 
         if req.title.is_some() || req.body.is_some() {
@@ -1489,8 +1498,7 @@ impl ForgeRepository for GitCafeRepository {
             version = current.version;
         }
 
-        if let Some(ref labels) = req.labels {
-            let ids = self.label_ids(labels).await?;
+        if let Some(ids) = label_ids {
             let receipt: CafeVersionReceipt = self
                 .http
                 .put_json(
@@ -1501,8 +1509,7 @@ impl ForgeRepository for GitCafeRepository {
             version = receipt.version;
         }
 
-        if let Some(ref assignees) = req.assignees {
-            let ids = self.actor_ids(assignees).await?;
+        if let Some(ids) = actor_ids {
             let _receipt: CafeVersionReceipt = self
                 .http
                 .put_json(

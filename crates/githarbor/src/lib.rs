@@ -19,8 +19,12 @@ mod concurrent;
 pub mod credentials;
 #[cfg(feature = "diff")]
 pub mod diff;
+#[cfg(any(feature = "gitlab", feature = "gitea"))]
+mod draft;
 pub mod error;
 pub mod events;
+#[cfg(any(feature = "diff", feature = "gitea"))]
+mod git_header;
 // Every forge but Gitly uses a part of it.
 #[cfg_attr(not(feature = "all"), allow(dead_code))]
 mod head;
