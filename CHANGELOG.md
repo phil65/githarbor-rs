@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- **Requests stay in the repository they are made for.** Paths, names and ids with `.` or `..`, and diffs with
+  `.git` or empty names in a path, are refused before anything is sent, with a `ValidationError` in Python and
+  `"InvalidArg"` in TypeScript. A redirect of a request that writes is only followed to the same endpoint.
+- **Searches on GitHub and TanStack Source** leave out results of other repositories.
+- **CLI**: control characters in titles, comments, names and files are shown as `\u001b` in a terminal. Logs of
+  jobs keep their colours. Nothing changes for pipes and files.
+
+### Fixed
+- Gitea, Forgejo: requests that create something in a renamed repository did nothing, some without an error.
+
 ## [0.16.1] - 2026-12-26
 
 ## [0.16.0] - 2026-12-26

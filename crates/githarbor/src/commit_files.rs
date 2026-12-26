@@ -24,15 +24,7 @@ pub(crate) fn check(req: &CommitFiles) -> Result<()> {
     let mut seen = HashSet::new();
     for change in &req.changes {
         let path = change.path();
-        // `.git` in any case: Git refuses it, as some file systems do not tell them apart.
-        let clean = path
-            .split('/')
-            .all(|name| !matches!(name, "" | "." | "..") && !name.eq_ignore_ascii_case(".git"));
-        if !clean || path.contains('\0') {
-            return Err(Error::Validation(format!(
-                "'{path}' is not a path of a file relative to the root of the repository"
-            )));
-        }
+        crate::paths::check_file(path)?;
         if !seen.insert(path) {
             return Err(Error::Validation(format!("'{path}' is changed twice")));
         }

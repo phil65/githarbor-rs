@@ -14,6 +14,7 @@ use crate::model::{
     UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun,
 };
+use crate::paths::inside;
 use crate::review::check_comments;
 use crate::traits::ForgeRepository;
 
@@ -131,7 +132,7 @@ impl Repository {
     }
 
     pub async fn get_file(&self, path: &str, git_ref: Option<&str>) -> Result<FileContent> {
-        self.inner.get_file(path, git_ref).await
+        self.inner.get_file(&inside(path)?, git_ref).await
     }
 
     pub async fn list_tree(
@@ -140,7 +141,9 @@ impl Repository {
         git_ref: Option<&str>,
         recursive: bool,
     ) -> Result<Vec<FileEntry>> {
-        self.inner.list_tree(path, git_ref, recursive).await
+        self.inner
+            .list_tree(&inside(path)?, git_ref, recursive)
+            .await
     }
 
     pub async fn search_code(
@@ -160,7 +163,8 @@ impl Repository {
     ) -> Result<Vec<std::path::PathBuf>> {
         let dest = destination.as_ref();
         let git_ref = opts.git_ref.as_deref();
-        let trimmed = repo_path.trim_matches('/');
+        let trimmed = inside(repo_path)?;
+        let trimmed = trimmed.as_str();
 
         if !opts.recursive {
             let content = self.get_file(trimmed, git_ref).await?;

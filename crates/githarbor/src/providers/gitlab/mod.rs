@@ -1209,6 +1209,12 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn upload_release_asset(&self, req: &UploadReleaseAsset) -> Result<Asset> {
+        let link_path = self.project_path(&format!(
+            "/releases/{}/assets/links",
+            encode_id(&req.tag_name)
+        ));
+        // Not after the upload.
+        self.http.check_path(&link_path)?;
         let ct = req
             .content_type
             .as_deref()
@@ -1255,10 +1261,6 @@ impl ForgeRepository for GitLabRepository {
             name: &'a str,
             url: &'a str,
         }
-        let link_path = self.project_path(&format!(
-            "/releases/{}/assets/links",
-            encode_id(&req.tag_name)
-        ));
         let link: GlReleaseLink = self
             .http
             .post_json(

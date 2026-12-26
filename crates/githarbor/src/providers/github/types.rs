@@ -242,6 +242,8 @@ pub(super) struct GhTag {
 
 #[derive(Deserialize)]
 pub(super) struct GhCommit {
+    /// Only in search results.
+    pub(super) repository: Option<GhFoundIn>,
     pub(super) sha: String,
     pub(super) commit: GhCommitInner,
     pub(super) author: Option<GhUserLite>,
@@ -287,6 +289,7 @@ pub(super) struct GhGitCommit {
 impl GhGitCommit {
     pub(super) fn into_model(self) -> Commit {
         GhCommit {
+            repository: None,
             sha: self.sha,
             commit: self.commit,
             author: None,
@@ -507,6 +510,7 @@ pub(super) struct GhMilestone {
 
 #[derive(Deserialize)]
 pub(super) struct GhIssue {
+    pub(super) repository_url: Option<String>,
     pub(super) number: u64,
     pub(super) title: String,
     pub(super) body: Option<String>,
@@ -857,11 +861,17 @@ pub(super) struct GhTextMatch {
 
 #[derive(Deserialize)]
 pub(super) struct GhCodeSearchItem {
+    pub(super) repository: Option<GhFoundIn>,
     pub(super) name: String,
     pub(super) path: String,
     pub(super) sha: Option<String>,
     pub(super) html_url: Option<String>,
     pub(super) text_matches: Option<Vec<GhTextMatch>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GhFoundIn {
+    pub(super) full_name: String,
 }
 
 #[derive(Deserialize)]

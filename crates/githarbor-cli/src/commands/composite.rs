@@ -130,7 +130,7 @@ pub(crate) async fn run_composite_commands(cli: &Cli) -> Result<bool, Box<dyn st
                         if fj.log_truncated {
                             println!("... (showing tail of {} bytes) ...", fj.log_total_bytes);
                         }
-                        print!("{tail}");
+                        crate::output::log(tail);
                         if !tail.ends_with('\n') {
                             println!();
                         }

@@ -33,6 +33,9 @@ pub mod local;
 pub mod model;
 pub mod owner;
 #[cfg(all(test, feature = "all"))]
+mod path_tests;
+mod paths;
+#[cfg(all(test, feature = "all"))]
 mod pinning_tests;
 pub mod providers;
 pub mod repository;
