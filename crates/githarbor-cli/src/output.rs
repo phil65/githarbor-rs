@@ -7,7 +7,8 @@ use std::io::{ErrorKind, IsTerminal, Write};
 
 /// `text` for a terminal. Others write titles, comments, names and files, and a control character in
 /// them could clear the screen, forge lines or fill the clipboard. They are shown the way JSON escapes
-/// them, so that JSON stays valid. A `log` may have colours and overwrite its own line.
+/// them, so that JSON stays valid. A `log` may have colours and overwrite its own line. They end with it:
+/// text can be invisible, too.
 fn for_terminal(text: &str, log: bool) -> Cow<'_, str> {
     let harmless = |c: char| !c.is_control() || matches!(c, '\n' | '\t');
     if text.chars().all(harmless) {
@@ -15,6 +16,7 @@ fn for_terminal(text: &str, log: bool) -> Cow<'_, str> {
     }
     let mut shown = String::with_capacity(text.len() + 16);
     let mut rest = text;
+    let mut styled = false;
     while let Some(c) = rest.chars().next() {
         let mut len = c.len_utf8();
         if c == '\u{1b}' && log {
@@ -22,10 +24,16 @@ fn for_terminal(text: &str, log: bool) -> Cow<'_, str> {
         }
         if harmless(c) || len > c.len_utf8() || c == '\r' && (log || rest.starts_with("\r\n")) {
             shown.push_str(&rest[..len]);
+            if len > c.len_utf8() && rest[..len].ends_with('m') {
+                styled = !matches!(&rest[1..len], "[m" | "[0m");
+            }
         } else {
             shown.push_str(&format!("\\u{:04x}", c as u32));
         }
         rest = &rest[len..];
+    }
+    if styled {
+        shown.push_str("\u{1b}[0m");
     }
     Cow::Owned(shown)
 }
@@ -122,6 +130,14 @@ mod tests {
         assert_eq!(
             for_terminal("\u{1b}[2J\u{1b}[1A\u{1b}]0;x\u{7}\u{1b}[31", true),
             r"\u001b[2J\u001b[1A\u001b]0;x\u0007\u001b[31"
+        );
+    }
+
+    #[test]
+    fn the_style_of_a_log_ends_with_it() {
+        assert_eq!(
+            for_terminal("a\u{1b}[0m\u{1b}[8mb\n", true),
+            "a\u{1b}[0m\u{1b}[8mb\n\u{1b}[0m"
         );
     }
 
