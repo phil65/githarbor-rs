@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
 ### Added
 - TanStack Source: `Issue.milestone`. (#40)
 - `CommitStatus` of GitCafe lists workflow runs without a job, for example one that waits for an approval.
