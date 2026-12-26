@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-26
+
 ### Security
 - **Requests stay in the repository they are made for.** Paths, names and ids with `.` or `..`, and diffs with
   `.git` or empty names in a path, are refused before anything is sent, with a `ValidationError` in Python and
