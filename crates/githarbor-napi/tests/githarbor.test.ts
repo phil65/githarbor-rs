@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { open, openOwner, openWorkspace, resolveLocalRemote, version } from "../index.js";
+import pkg from "../package.json" with { type: "json" };
 
 let server: ReturnType<typeof Bun.serve>;
 let baseUrl: string;
@@ -543,7 +544,7 @@ afterAll(() => {
 
 describe("githarbor-napi", () => {
   test("exports version", () => {
-    expect(version()).toBe("0.15.0");
+    expect(version()).toBe(pkg.version);
   });
 
   test("fetches repo info, filtered issues, and file content via Bun", async () => {
