@@ -437,3 +437,37 @@ async fn a_search_finds_nothing_of_another_repository() {
         }
     }
 }
+
+/// GitHub finds a renamed repository by its old name; the results have the new one.
+#[tokio::test]
+async fn a_search_works_in_a_renamed_repository() {
+    let server = MockServer::start().await;
+    let answer = |request: &Request| {
+        let body = if request.url.path() == "/repos/o/old" {
+            json!({ "name": "new", "full_name": "o/new", "owner": { "login": "o" } })
+        } else {
+            let item = |repo: &str, n: u64| {
+                json!({
+                    "number": n, "title": repo, "state": "open", "sha": SHA,
+                    "name": repo, "path": repo, "commit": { "message": repo },
+                    "repository": { "full_name": repo },
+                    "repository_url": format!("https://api.github.com/repos/{repo}"),
+                })
+            };
+            json!({ "total_count": 2, "items": [item("acme/secret", 1), item("o/new", 2)] })
+        };
+        ResponseTemplate::new(200).set_body_json(body)
+    };
+    Mock::given(any()).respond_with(answer).mount(&server).await;
+    let forge = ForgeKind::GitHub;
+    let repo = open_url(&url(forge, "o/old"), options(forge, &server)).unwrap();
+    let commits = repo.search_commits("x", &Default::default()).await.unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].message, "o/new");
+    let code = repo.search_code("x", &Default::default()).await.unwrap();
+    assert_eq!(code.len(), 1);
+    assert_eq!(code[0].path, "o/new");
+    let issues = repo.search_issues("x", &Default::default()).await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 2);
+}

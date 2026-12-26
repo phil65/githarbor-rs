@@ -267,12 +267,27 @@ impl GitHubRepository {
         }
     }
 
-    /// Whether a search result is of this repository. The text of a search can have a `repo:` or
-    /// `org:` of its own, from the title of an issue for example, and GitHub then searches there, too.
-    fn is_here(&self, full_name: Option<&str>) -> bool {
-        full_name.is_none_or(|found| {
-            found.eq_ignore_ascii_case(&format!("{}/{}", self.repo_ref.owner, self.repo_ref.name))
-        })
+    /// The repository for the text of a search and for its results.
+    fn here(&self) -> Here {
+        Here {
+            name: format!("{}/{}", self.repo_ref.owner, self.repo_ref.name),
+            elsewhere: AtomicUsize::new(0),
+        }
+    }
+
+    /// Whether to search again: GitHub finds a renamed repository by its old name, but the results
+    /// have the new one. Asked only when all results were of other repositories.
+    async fn has_new_name(&self, here: &mut Here, found_nothing: bool) -> Result<bool> {
+        if !found_nothing || *here.elsewhere.get_mut() == 0 {
+            return Ok(false);
+        }
+        let repo: GhFoundIn = self.http.get_json(&self.repo_path(""), &[]).await?;
+        if repo.full_name.eq_ignore_ascii_case(&here.name) {
+            return Ok(false);
+        }
+        here.name = repo.full_name;
+        *here.elsewhere.get_mut() = 0;
+        Ok(true)
     }
 
     fn repo_path(&self, suffix: &str) -> String {
@@ -336,6 +351,23 @@ impl GitHubRepository {
 
     async fn resolve_default_branch(&self) -> Result<String> {
         Ok(self.get_info().await?.default_branch)
+    }
+}
+
+/// The full name of the repository to search in, and how many results were of others. The text of a
+/// search can have a `repo:` or `org:` of its own, from the title of an issue for example, and GitHub
+/// then searches there, too.
+struct Here {
+    name: String,
+    elsewhere: AtomicUsize,
+}
+
+impl Here {
+    fn has(&self, full_name: Option<&str>) -> bool {
+        let has = full_name.is_none_or(|found| found.eq_ignore_ascii_case(&self.name));
+        self.elsewhere
+            .fetch_add(usize::from(!has), Ordering::Relaxed);
+        has
     }
 }
 
@@ -738,25 +770,28 @@ impl ForgeRepository for GitHubRepository {
                 .search_listed_commits(query_str, branch, path, opts.limit)
                 .await;
         }
-        let q = format!(
-            "{query_str} repo:{}/{}",
-            self.repo_ref.owner, self.repo_ref.name
-        );
         let per_page = opts.limit.unwrap_or(100).clamp(1, 100).to_string();
-        let query = vec![("q", q), ("per_page", per_page)];
-        let raw: Vec<GhCommit> = self
-            .http
-            .paginate_link_envelope(
-                "/search/commits",
-                &query,
-                opts.limit,
-                |mut resp: GhSearchCommitsResp| {
-                    let found_in = |c: &GhCommit| Some(c.repository.as_ref()?.full_name.clone());
-                    resp.items.retain(|c| self.is_here(found_in(c).as_deref()));
-                    resp.items
-                },
-            )
-            .await?;
+        let mut here = self.here();
+        let raw: Vec<GhCommit> = loop {
+            let q = format!("{query_str} repo:{}", here.name);
+            let found: Vec<GhCommit> = self
+                .http
+                .paginate_link_envelope(
+                    "/search/commits",
+                    &[("q", q), ("per_page", per_page.clone())],
+                    opts.limit,
+                    |mut resp: GhSearchCommitsResp| {
+                        let found_in =
+                            |c: &GhCommit| Some(c.repository.as_ref()?.full_name.clone());
+                        resp.items.retain(|c| here.has(found_in(c).as_deref()));
+                        resp.items
+                    },
+                )
+                .await?;
+            if !self.has_new_name(&mut here, found.is_empty()).await? {
+                break found;
+            }
+        };
         Ok(raw.into_iter().map(GhCommit::into_model).collect())
     }
 
@@ -898,41 +933,42 @@ impl ForgeRepository for GitHubRepository {
         query: &str,
         opts: &SearchCodeOpts,
     ) -> Result<Vec<CodeSearchResult>> {
-        let mut q = format!(
-            "{} repo:{}/{}",
-            query.trim(),
-            self.repo_ref.owner,
-            self.repo_ref.name
-        );
+        let mut filters = String::new();
         if let Some(ref p) = opts.path {
             let p = p.trim();
             if !p.is_empty() {
-                q.push_str(&format!(" path:{}", search_value(p)));
+                filters.push_str(&format!(" path:{}", search_value(p)));
             }
         }
         if let Some(ref ext) = opts.extension {
             let ext = ext.trim().trim_start_matches('.');
             if !ext.is_empty() {
-                q.push_str(&format!(" extension:{}", search_value(ext)));
+                filters.push_str(&format!(" extension:{}", search_value(ext)));
             }
         }
         let per_page = opts.limit.unwrap_or(30).clamp(1, 100);
         if opts.limit == Some(0) {
             return Ok(Vec::new());
         }
-        let params = vec![("q", q), ("per_page", per_page.to_string())];
-        let resp: GhCodeSearchResp = self
-            .http
-            .get_json_with_accept(
-                "/search/code",
-                &params,
-                "application/vnd.github.text-match+json",
-            )
-            .await?;
-        let mut results: Vec<CodeSearchResult> = resp
-            .items
+        let mut here = self.here();
+        let items: Vec<GhCodeSearchItem> = loop {
+            let q = format!("{} repo:{}{filters}", query.trim(), here.name);
+            let mut resp: GhCodeSearchResp = self
+                .http
+                .get_json_with_accept(
+                    "/search/code",
+                    &[("q", q), ("per_page", per_page.to_string())],
+                    "application/vnd.github.text-match+json",
+                )
+                .await?;
+            resp.items
+                .retain(|item| here.has(item.repository.as_ref().map(|r| r.full_name.as_str())));
+            if !self.has_new_name(&mut here, resp.items.is_empty()).await? {
+                break resp.items;
+            }
+        };
+        let mut results: Vec<CodeSearchResult> = items
             .into_iter()
-            .filter(|item| self.is_here(item.repository.as_ref().map(|r| r.full_name.as_str())))
             .map(|item| {
                 let snippet = item
                     .text_matches
@@ -990,43 +1026,44 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn search_issues(&self, query: &str, opts: &SearchIssuesOpts) -> Result<Vec<Issue>> {
-        let mut q = format!(
-            "{} repo:{}/{} is:issue",
-            query.trim(),
-            self.repo_ref.owner,
-            self.repo_ref.name
-        );
+        let mut filters = " is:issue".to_string();
         match opts.state {
-            Some(IssueStateFilter::Open) => q.push_str(" is:open"),
-            Some(IssueStateFilter::Closed) => q.push_str(" is:closed"),
+            Some(IssueStateFilter::Open) => filters.push_str(" is:open"),
+            Some(IssueStateFilter::Closed) => filters.push_str(" is:closed"),
             Some(IssueStateFilter::All) | None => {}
         }
         for label in &opts.labels {
             let l = label.trim();
             if !l.is_empty() {
-                q.push_str(&format!(" label:{}", search_value(l)));
+                filters.push_str(&format!(" label:{}", search_value(l)));
             }
         }
         let per_page = opts.limit.unwrap_or(100).clamp(1, 100);
-        let params = vec![("q", q), ("per_page", per_page.to_string())];
-        let raw: Vec<GhIssue> = self
-            .http
-            .paginate_link_envelope(
-                "/search/issues",
-                &params,
-                opts.limit,
-                |resp: GhIssueSearchResp| {
-                    resp.items
-                        .into_iter()
-                        .filter(|i| i.pull_request.is_none())
-                        .filter(|i| {
-                            let url = i.repository_url.as_deref();
-                            self.is_here(url.and_then(|u| Some(u.rsplit_once("/repos/")?.1)))
-                        })
-                        .collect()
-                },
-            )
-            .await?;
+        let mut here = self.here();
+        let raw: Vec<GhIssue> = loop {
+            let q = format!("{} repo:{}{filters}", query.trim(), here.name);
+            let found: Vec<GhIssue> = self
+                .http
+                .paginate_link_envelope(
+                    "/search/issues",
+                    &[("q", q), ("per_page", per_page.to_string())],
+                    opts.limit,
+                    |resp: GhIssueSearchResp| {
+                        resp.items
+                            .into_iter()
+                            .filter(|i| i.pull_request.is_none())
+                            .filter(|i| {
+                                let url = i.repository_url.as_deref();
+                                here.has(url.and_then(|u| Some(u.rsplit_once("/repos/")?.1)))
+                            })
+                            .collect()
+                    },
+                )
+                .await?;
+            if !self.has_new_name(&mut here, found.is_empty()).await? {
+                break found;
+            }
+        };
         Ok(raw.into_iter().map(GhIssue::into_model).collect())
     }
 
