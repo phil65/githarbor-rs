@@ -1978,3 +1978,201 @@ async fn gitlab_commit_status_without_checks_names_the_commit() {
     assert_eq!(status.sha, "abc");
     assert!(status.checks.is_empty());
 }
+
+#[tokio::test]
+async fn gitlab_list_pull_requests_closed_includes_merged_and_excludes_opened() {
+    use crate::PullRequestState;
+
+    let server = MockServer::start().await;
+    let mr = |iid: u64, state: &str| {
+        serde_json::json!({
+            "iid": iid,
+            "title": format!("MR {iid}"),
+            "state": state,
+            "source_branch": format!("feat-{iid}"),
+            "target_branch": "main"
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/projects/o%2Fr/merge_requests"))
+        .and(query_param("state", "all"))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-next-page", "2")
+                .set_body_json(serde_json::json!([
+                    mr(1, "opened"),
+                    mr(2, "merged"),
+                    mr(3, "locked")
+                ])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/projects/o%2Fr/merge_requests"))
+        .and(query_param("state", "all"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!([mr(4, "closed"), mr(5, "merged")])),
+        )
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://gitlab.com/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+
+    let closed = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::Closed,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let summary: Vec<(u64, PullRequestState)> =
+        closed.iter().map(|p| (p.number, p.state)).collect();
+    assert_eq!(
+        summary,
+        [
+            (2, PullRequestState::Merged),
+            (4, PullRequestState::Closed),
+            (5, PullRequestState::Merged),
+        ]
+    );
+
+    let limited = repo
+        .list_pull_requests(&ListPullRequestsOpts {
+            state: PullRequestStateFilter::Closed,
+            limit: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let numbers: Vec<u64> = limited.iter().map(|p| p.number).collect();
+    assert_eq!(numbers, [2, 4]);
+}
+
+#[tokio::test]
+async fn gitlab_list_workflow_runs_translates_unified_statuses() {
+    let server = MockServer::start().await;
+    let pipeline = |id: u64, status: &str| {
+        serde_json::json!({
+            "id": id,
+            "status": status,
+            "ref": "main",
+            "sha": "abc123"
+        })
+    };
+
+    // Translated server-side statuses
+    for (gitlab_status, id) in [
+        ("failed", 10),
+        ("running", 11),
+        ("canceled", 12),
+        ("pending", 13),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/projects/o%2Fr/pipelines"))
+            .and(query_param("status", gitlab_status))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([pipeline(id, gitlab_status)])),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    // `completed` queries without `status` and filters client-side via `is_finished()`
+    Mock::given(method("GET"))
+        .and(path("/projects/o%2Fr/pipelines"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            pipeline(1, "running"),
+            pipeline(2, "success"),
+            pipeline(3, "pending"),
+            pipeline(4, "failed"),
+            pipeline(5, "canceled"),
+            pipeline(6, "skipped")
+        ])))
+        .with_priority(6)
+        .mount(&server)
+        .await;
+
+    // Single-pipeline `workflow_id` path also translates statuses
+    Mock::given(method("GET"))
+        .and(path("/projects/o%2Fr/pipelines/4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pipeline(4, "failed")))
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://gitlab.com/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+
+    for (unified, expected_id) in [
+        ("failure", "10"),
+        ("failed", "10"),
+        ("in_progress", "11"),
+        ("running", "11"),
+        ("cancelled", "12"),
+        ("canceled", "12"),
+        ("queued", "13"),
+        ("pending", "13"),
+    ] {
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                status: Some(unified.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1, "{unified}");
+        assert_eq!(runs[0].id, expected_id, "{unified}");
+    }
+
+    let completed = repo
+        .list_workflow_runs(&ListWorkflowRunsOpts {
+            status: Some("completed".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ids: Vec<&str> = completed.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["2", "4", "5", "6"]);
+
+    // Verify no `status` param was sent for `completed`
+    let requests = server.received_requests().await.unwrap();
+    let completed_req = requests.last().unwrap();
+    assert!(
+        completed_req.url.query_pairs().all(|(k, _)| k != "status"),
+        "completed should not send status query param: {}",
+        completed_req.url
+    );
+
+    // Single-pipeline `workflow_id` branch with unified status names
+    for (status, expected) in [
+        ("completed", vec!["4"]),
+        ("failure", vec!["4"]),
+        ("in_progress", vec![]),
+    ] {
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                workflow_id: Some("4".into()),
+                status: Some(status.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, expected, "{status}");
+    }
+}

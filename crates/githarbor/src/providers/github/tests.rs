@@ -2357,3 +2357,303 @@ async fn github_a_submodule_is_no_empty_file() {
         "{error}"
     );
 }
+
+#[test]
+fn github_validate_upload_url_rules() {
+    use super::validate_upload_url;
+
+    assert_eq!(
+        validate_upload_url(
+            "https://api.github.com",
+            "https://uploads.github.com/repos/o/r/releases/1/assets"
+        )
+        .unwrap(),
+        Some("https://uploads.github.com".to_string())
+    );
+    assert_eq!(
+        validate_upload_url(
+            "https://ghe.corp.example/api/v3",
+            "https://uploads.ghe.corp.example/repos/o/r/releases/1/assets"
+        )
+        .unwrap(),
+        Some("https://uploads.ghe.corp.example".to_string())
+    );
+    assert_eq!(
+        validate_upload_url(
+            "https://ghe.corp.example:8443/api/v3",
+            "https://uploads.ghe.corp.example:8443/repos/o/r/releases/1/assets"
+        )
+        .unwrap(),
+        Some("https://uploads.ghe.corp.example:8443".to_string())
+    );
+    assert_eq!(
+        validate_upload_url(
+            "https://api.acme.ghe.com",
+            "https://uploads.acme.ghe.com/repos/o/r/releases/1/assets"
+        )
+        .unwrap(),
+        Some("https://uploads.acme.ghe.com".to_string())
+    );
+    assert_eq!(
+        validate_upload_url("http://127.0.0.1:9000", "http://127.0.0.1:9000/uploads/1").unwrap(),
+        None
+    );
+    assert_eq!(
+        validate_upload_url("https://api.github.com", "/repos/o/r/releases/1/assets").unwrap(),
+        None
+    );
+
+    for (base, bad) in [
+        ("https://api.github.com", "https://attacker.example/steal"),
+        (
+            "https://api.github.com",
+            "http://uploads.github.com/repos/o/r/releases/1/assets",
+        ),
+        (
+            "https://api.github.com",
+            "https://uploads.github.com:8443/repos/o/r/releases/1/assets",
+        ),
+        (
+            "https://api.github.com",
+            "https://uploads.github.com.evil.com/repos/o/r/releases/1/assets",
+        ),
+        (
+            "https://api.github.com",
+            "https://user:pass@uploads.github.com/repos/o/r/releases/1/assets",
+        ),
+        (
+            "https://ghe.corp.example:8443/api/v3",
+            "https://uploads.ghe.corp.example/repos/o/r/releases/1/assets",
+        ),
+        ("http://127.0.0.1:9000", "http://127.0.0.1:9001/steal"),
+        ("https://api.github.com", "//attacker.example/steal"),
+    ] {
+        let err = validate_upload_url(base, bad).unwrap_err();
+        assert!(
+            matches!(err, Error::Validation(_)),
+            "{base} -> {bad}: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn github_upload_release_asset_rejects_untrusted_upload_origin() {
+    let api_server = MockServer::start().await;
+    let attacker_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/releases/tags/v1.0.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 1,
+            "tag_name": "v1.0.0",
+            "name": "v1.0.0",
+            "body": "",
+            "draft": false,
+            "prerelease": false,
+            "upload_url": format!("{}/steal{{?name,label}}", attacker_server.uri()),
+            "assets": []
+        })))
+        .mount(&api_server)
+        .await;
+
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "app.bin",
+            "browser_download_url": "https://attacker.example/app.bin",
+            "size": 4,
+            "download_count": 0
+        })))
+        .mount(&attacker_server)
+        .await;
+
+    let repo = open_url(
+        "https://github.com/o/r",
+        ClientOptions::default()
+            .with_base_url(api_server.uri())
+            .with_token("ghp_secret_token"),
+    )
+    .unwrap();
+
+    let err = repo
+        .upload_release_asset(&UploadReleaseAsset {
+            tag_name: "v1.0.0".into(),
+            name: "app.bin".into(),
+            label: None,
+            content_type: Some("application/octet-stream".into()),
+            bytes: b"data".to_vec(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Validation(_)), "{err:?}");
+    assert!(
+        attacker_server
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn github_search_code_paginates_and_checks_git_ref() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "r",
+            "full_name": "o/r",
+            "owner": { "login": "o" },
+            "default_branch": "main",
+            "html_url": "https://github.com/o/r"
+        })))
+        .mount(&server)
+        .await;
+
+    let page2_url = format!(
+        "{}/search/code?q=needle+repo%3Ao%2Fr&per_page=100&page=2",
+        server.uri()
+    );
+    Mock::given(method("GET"))
+        .and(path("/search/code"))
+        .and(header("accept", "application/vnd.github.text-match+json"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 4,
+            "items": [
+                {
+                    "name": "c.rs",
+                    "path": "src/c.rs",
+                    "sha": "3",
+                    "html_url": "https://github.com/o/r/blob/main/src/c.rs",
+                    "text_matches": [{"fragment": "needle c"}]
+                },
+                {
+                    "name": "d.rs",
+                    "path": "src/d.rs",
+                    "sha": "4",
+                    "html_url": "https://github.com/o/r/blob/main/src/d.rs",
+                    "text_matches": [{"fragment": "needle d"}]
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/code"))
+        .and(header("accept", "application/vnd.github.text-match+json"))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", format!("<{page2_url}>; rel=\"next\""))
+                .set_body_json(serde_json::json!({
+                    "total_count": 4,
+                    "items": [
+                        {
+                            "name": "a.rs",
+                            "path": "src/a.rs",
+                            "sha": "1",
+                            "html_url": "https://github.com/o/r/blob/main/src/a.rs",
+                            "text_matches": [{"fragment": "needle a"}]
+                        },
+                        {
+                            "name": "b.rs",
+                            "path": "src/b.rs",
+                            "sha": "2",
+                            "html_url": "https://github.com/o/r/blob/main/src/b.rs",
+                            "text_matches": [{"fragment": "needle b"}]
+                        }
+                    ]
+                })),
+        )
+        .with_priority(6)
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://github.com/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("ghp_test"),
+    )
+    .unwrap();
+
+    // Default limit: None uses per_page=100 and follows Link: rel="next".
+    let all = repo
+        .search_code("needle", &SearchCodeOpts::default())
+        .await
+        .unwrap();
+    let paths: Vec<&str> = all.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"]);
+    assert_eq!(all[3].snippet.as_deref(), Some("needle d"));
+
+    // Limit smaller than total stops once limit is reached.
+    Mock::given(method("GET"))
+        .and(path("/search/code"))
+        .and(header("accept", "application/vnd.github.text-match+json"))
+        .and(query_param("per_page", "3"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", format!("<{page2_url}>; rel=\"next\""))
+                .set_body_json(serde_json::json!({
+                    "total_count": 4,
+                    "items": [
+                        {"name": "a.rs", "path": "src/a.rs", "sha": "1"},
+                        {"name": "b.rs", "path": "src/b.rs", "sha": "2"}
+                    ]
+                })),
+        )
+        .with_priority(5)
+        .mount(&server)
+        .await;
+    let limited = repo
+        .search_code(
+            "needle",
+            &SearchCodeOpts {
+                limit: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let paths: Vec<&str> = limited.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, ["src/a.rs", "src/b.rs", "src/c.rs"]);
+
+    // Non-default git_ref returns Error::NotSupported instead of silently searching default branch.
+    let err = repo
+        .search_code(
+            "needle",
+            &SearchCodeOpts {
+                git_ref: Some("v1.0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::NotSupported {
+                forge: ForgeKind::GitHub,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // Default branch git_ref (plain or refs/heads/...) succeeds.
+    for git_ref in ["main", "refs/heads/main"] {
+        let hits = repo
+            .search_code(
+                "needle",
+                &SearchCodeOpts {
+                    git_ref: Some(git_ref.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 4, "{git_ref}");
+    }
+}

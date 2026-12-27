@@ -43,6 +43,64 @@ const NOT_FAST_FORWARD: &str = "not a fast forward";
 /// Entries that `/contents` gives for a directory. It does not say that there are more.
 const MAX_CONTENTS: usize = 1000;
 
+/// Validate a GitHub release asset `upload_url` before sending credentials and bytes.
+///
+/// Allows relative paths, origins matching `api_base`, `https://uploads.github.com` for default
+/// `github.com`, and `uploads.<host>` (or `uploads.<rest>` for `api.<rest>`) on the same scheme
+/// and port for GitHub Enterprise. Returns `Ok(Some(origin))` when an allowed alternate origin
+/// needs [`HttpClient::for_base_url`].
+fn validate_upload_url(api_base: &str, upload_base: &str) -> Result<Option<String>> {
+    let trimmed = upload_base.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Validation("release upload_url is empty".into()));
+    }
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains("://") {
+        return Ok(None);
+    }
+    let base = url::Url::parse(api_base)
+        .map_err(|e| Error::InvalidUrl(format!("invalid API base URL: {e}")))?;
+    let target = url::Url::parse(trimmed)
+        .map_err(|e| Error::Validation(format!("invalid release upload_url '{trimmed}': {e}")))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err(Error::Validation(format!(
+            "refusing release upload_url with unsupported scheme '{}'",
+            target.scheme()
+        )));
+    }
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(Error::Validation(
+            "refusing release upload_url with embedded credentials".into(),
+        ));
+    }
+    if target.origin() == base.origin() {
+        return Ok(None);
+    }
+    let same_scheme_and_port = target.scheme() == base.scheme()
+        && target.port_or_known_default() == base.port_or_known_default();
+    if same_scheme_and_port
+        && let (Some(url::Host::Domain(base_host)), Some(url::Host::Domain(target_host))) =
+            (base.host(), target.host())
+    {
+        let base_host = base_host.to_ascii_lowercase();
+        let target_host = target_host.to_ascii_lowercase();
+        let is_default_uploads = base_host == "api.github.com"
+            && base.scheme() == "https"
+            && base.port().is_none()
+            && target_host == "uploads.github.com";
+        let is_ghe_uploads = target_host == format!("uploads.{base_host}")
+            || base_host
+                .strip_prefix("api.")
+                .is_some_and(|rest| rest.contains('.') && target_host == format!("uploads.{rest}"));
+        if is_default_uploads || is_ghe_uploads {
+            return Ok(Some(target.origin().ascii_serialization()));
+        }
+    }
+    Err(Error::Validation(format!(
+        "refusing release asset upload to untrusted origin '{}'",
+        target.origin().ascii_serialization()
+    )))
+}
+
 fn github_headers() -> reqwest::header::HeaderMap {
     header_map(&[
         ("accept", "application/vnd.github+json"),
@@ -1197,6 +1255,23 @@ impl ForgeRepository for GitHubRepository {
         query: &str,
         opts: &SearchCodeOpts,
     ) -> Result<Vec<CodeSearchResult>> {
+        if opts.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        if let Some(git_ref) = opts
+            .git_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            let default = self.resolve_default_branch().await?;
+            if default != git_ref.trim_start_matches("refs/heads/") {
+                return Err(Error::NotSupported {
+                    feature: "code_search on a ref other than the default branch",
+                    forge: ForgeKind::GitHub,
+                });
+            }
+        }
         let mut filters = String::new();
         if let Some(ref p) = opts.path {
             let p = p.trim();
@@ -1210,28 +1285,30 @@ impl ForgeRepository for GitHubRepository {
                 filters.push_str(&format!(" extension:{}", search_value(ext)));
             }
         }
-        let per_page = opts.limit.unwrap_or(30).clamp(1, 100);
-        if opts.limit == Some(0) {
-            return Ok(Vec::new());
-        }
+        let per_page = opts.limit.unwrap_or(100).clamp(1, 100);
         let mut here = self.here();
         let items: Vec<GhCodeSearchItem> = loop {
             let q = format!("{} repo:{}{filters}", query.trim(), here.name);
-            let mut resp: GhCodeSearchResp = self
+            let found: Vec<GhCodeSearchItem> = self
                 .http
-                .get_json_with_accept(
+                .paginate_link_envelope_with_accept(
                     "/search/code",
                     &[("q", q), ("per_page", per_page.to_string())],
                     "application/vnd.github.text-match+json",
+                    opts.limit,
+                    |mut resp: GhCodeSearchResp| {
+                        resp.items.retain(|item| {
+                            here.has(item.repository.as_ref().map(|r| r.full_name.as_str()))
+                        });
+                        resp.items
+                    },
                 )
                 .await?;
-            resp.items
-                .retain(|item| here.has(item.repository.as_ref().map(|r| r.full_name.as_str())));
-            if !self.has_new_name(&mut here, resp.items.is_empty()).await? {
-                break resp.items;
+            if !self.has_new_name(&mut here, found.is_empty()).await? {
+                break found;
             }
         };
-        let mut results: Vec<CodeSearchResult> = items
+        let results: Vec<CodeSearchResult> = items
             .into_iter()
             .map(|item| {
                 let snippet = item
@@ -1249,9 +1326,6 @@ impl ForgeRepository for GitHubRepository {
                 }
             })
             .collect();
-        if let Some(max) = opts.limit {
-            results.truncate(max);
-        }
         Ok(results)
     }
 
@@ -1754,7 +1828,7 @@ impl ForgeRepository for GitHubRepository {
         let upload_base = if let Some(ref tpl) = release.upload_url
             && !tpl.trim().is_empty()
         {
-            tpl.split('{').next().unwrap_or(tpl).to_string()
+            tpl.split('{').next().unwrap_or(tpl).trim().to_string()
         } else if let Some(id) = release.id {
             self.repo_path(&format!("/releases/{id}/assets"))
         } else {
@@ -1762,6 +1836,10 @@ impl ForgeRepository for GitHubRepository {
                 context: rel_path,
                 message: "release response missing both upload_url and id".into(),
             });
+        };
+        let upload_http = match validate_upload_url(self.http.base_url(), &upload_base)? {
+            Some(origin) => self.http.for_base_url(origin),
+            None => self.http.clone(),
         };
 
         let mut query = vec![("name", req.name.clone())];
@@ -1774,8 +1852,7 @@ impl ForgeRepository for GitHubRepository {
             .content_type
             .as_deref()
             .unwrap_or("application/octet-stream");
-        let raw: GhAsset = self
-            .http
+        let raw: GhAsset = upload_http
             .post_bytes(&upload_base, &query, ct, req.bytes.clone())
             .await?;
         Ok(raw.into_model())

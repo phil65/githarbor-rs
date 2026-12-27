@@ -55,6 +55,32 @@ struct Restarted {
     truncated: bool,
 }
 
+fn canonical_run_status(s: &str) -> &str {
+    match s {
+        "running" | "in_progress" => "in_progress",
+        "queued" | "waiting" | "pending" => "queued",
+        "failure" | "failed" => "failure",
+        "cancelled" | "canceled" => "cancelled",
+        other => other,
+    }
+}
+
+fn run_matches_status(run: &WorkflowRun, want: &str) -> bool {
+    let want = want.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return true;
+    }
+    if want == "completed" {
+        return run.is_finished();
+    }
+    let want = canonical_run_status(&want);
+    let matches_field = |have: &str| {
+        let lower = have.trim().to_ascii_lowercase();
+        canonical_run_status(&lower) == want
+    };
+    matches_field(&run.status) || run.conclusion.as_deref().is_some_and(matches_field)
+}
+
 /// Gitea, Forgejo, and Codeberg REST v1 repository provider.
 pub struct GiteaRepository {
     http: HttpClient,
@@ -1789,8 +1815,10 @@ impl ForgeRepository for GiteaRepository {
         let keep = |run: &WorkflowRun| {
             same(&opts.workflow_id, Some(&run.workflow_id))
                 && same(&opts.branch, run.branch.as_deref())
-                && (same(&opts.status, Some(&run.status))
-                    || same(&opts.status, run.conclusion.as_deref()))
+                && opts
+                    .status
+                    .as_deref()
+                    .is_none_or(|want| run_matches_status(run, want))
         };
         let (mut runs, _) = self
             .actions_pages("runs", max, GtWorkflowRun::into_model, |_| true, keep)

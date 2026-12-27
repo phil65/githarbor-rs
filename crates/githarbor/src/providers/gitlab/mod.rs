@@ -40,6 +40,29 @@ use types::*;
 /// How GitLab refuses to merge or approve another head than `sha`.
 const SHA_MISMATCH: &str = "sha does not match head";
 
+enum GitLabPipelineStatusFilter {
+    /// Any finished pipeline status (`success`, `failed`, `canceled`, `skipped`, ...), filtered
+    /// client-side because GitLab has no single `completed` query value.
+    Completed,
+    /// A single GitLab pipeline status value sent via `?status=...`.
+    Exact(String),
+}
+
+fn normalize_gitlab_pipeline_status(raw: &str) -> Option<GitLabPipelineStatusFilter> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    Some(match lower.as_str() {
+        "completed" => GitLabPipelineStatusFilter::Completed,
+        "failure" | "failed" => GitLabPipelineStatusFilter::Exact("failed".to_string()),
+        "in_progress" | "running" => GitLabPipelineStatusFilter::Exact("running".to_string()),
+        "cancelled" | "canceled" => GitLabPipelineStatusFilter::Exact("canceled".to_string()),
+        "queued" | "pending" => GitLabPipelineStatusFilter::Exact("pending".to_string()),
+        other => GitLabPipelineStatusFilter::Exact(other.to_string()),
+    })
+}
+
 /// GitLab & self-hosted GitLab REST v4 repository provider.
 pub struct GitLabRepository {
     http: HttpClient,
@@ -896,18 +919,29 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_pull_requests(&self, opts: &ListPullRequestsOpts) -> Result<Vec<PullRequest>> {
+        // GitLab treats `closed` and `merged` as separate states, so `Closed` queries `all` and
+        // filters client-side to include both closed and merged merge requests.
         let state = match opts.state {
             PullRequestStateFilter::Open => "opened",
-            PullRequestStateFilter::Closed => "closed",
-            PullRequestStateFilter::All => "all",
+            PullRequestStateFilter::Closed | PullRequestStateFilter::All => "all",
         };
         let mut query = vec![("state", state.to_string())];
         if let Some(ref branch) = opts.head_branch {
             query.push(("source_branch", branch.clone()));
         }
+        let only_closed = opts.state == PullRequestStateFilter::Closed;
         let raw: Vec<GlMergeRequest> = self
             .http
-            .paginate_next_page(&self.project_path("/merge_requests"), &query, opts.limit)
+            .paginate_next_page_filtered(
+                &self.project_path("/merge_requests"),
+                &query,
+                opts.limit,
+                |mr: &GlMergeRequest| {
+                    !only_closed
+                        || mr.state.eq_ignore_ascii_case("closed")
+                        || mr.state.eq_ignore_ascii_case("merged")
+                },
+            )
             .await?;
         Ok(raw.into_iter().map(GlMergeRequest::into_model).collect())
     }
@@ -1323,6 +1357,10 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>> {
+        let status_filter = opts
+            .status
+            .as_deref()
+            .and_then(normalize_gitlab_pipeline_status);
         // A "workflow" of `list_workflows` is a pipeline here, and that is its only run.
         if let Some(id) = opts
             .workflow_id
@@ -1331,11 +1369,17 @@ impl ForgeRepository for GitLabRepository {
         {
             let path = self.project_path(&format!("/pipelines/{}", encode_id(id.trim())));
             let run: GlPipeline = self.http.get_json(&path, &[]).await?;
+            let status_ok = match &status_filter {
+                None => true,
+                Some(GitLabPipelineStatusFilter::Completed) => {
+                    WorkflowRun::status_is_finished(&run.status)
+                }
+                Some(GitLabPipelineStatusFilter::Exact(expected)) => {
+                    run.status.eq_ignore_ascii_case(expected)
+                }
+            };
             let wanted = opts.limit != Some(0)
-                && opts
-                    .status
-                    .as_ref()
-                    .is_none_or(|status| run.status == *status)
+                && status_ok
                 && (opts.branch.is_none() || run.git_ref == opts.branch);
             return Ok(wanted
                 .then(|| run.into_workflow_run())
@@ -1346,12 +1390,18 @@ impl ForgeRepository for GitLabRepository {
         if let Some(ref branch) = opts.branch {
             query.push(("ref", branch.clone()));
         }
-        if let Some(ref status) = opts.status {
+        if let Some(GitLabPipelineStatusFilter::Exact(ref status)) = status_filter {
             query.push(("status", status.clone()));
         }
+        let only_completed = matches!(status_filter, Some(GitLabPipelineStatusFilter::Completed));
         let raw: Vec<GlPipeline> = self
             .http
-            .paginate_next_page(&self.project_path("/pipelines"), &query, opts.limit)
+            .paginate_next_page_filtered(
+                &self.project_path("/pipelines"),
+                &query,
+                opts.limit,
+                |p: &GlPipeline| !only_completed || WorkflowRun::status_is_finished(&p.status),
+            )
             .await?;
         Ok(raw.into_iter().map(GlPipeline::into_workflow_run).collect())
     }
