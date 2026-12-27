@@ -1018,6 +1018,18 @@ impl HttpClient {
         query: &[(&str, String)],
         accept: &str,
     ) -> Result<T> {
+        let (data, _) = self
+            .get_json_with_accept_and_headers(path, query, accept)
+            .await?;
+        Ok(data)
+    }
+
+    pub(crate) async fn get_json_with_accept_and_headers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        accept: &str,
+    ) -> Result<(T, HeaderMap)> {
         let mut hdrs = HeaderMap::new();
         if let Ok(hv) = HeaderValue::from_str(accept) {
             hdrs.insert(reqwest::header::ACCEPT, hv);
@@ -1025,7 +1037,9 @@ impl HttpClient {
         let resp = self
             .send_raw(Method::GET, path, query, None, Some(&hdrs))
             .await?;
-        decode_json(path, resp).await
+        let headers = resp.headers().clone();
+        let data = decode_json(path, resp).await?;
+        Ok((data, headers))
     }
 
     /// Execute a `POST` request with raw binary body and explicit `Content-Type`.
@@ -1129,6 +1143,12 @@ impl HttpClient {
         bytes: Vec<u8>,
     ) -> Result<Response> {
         let url = self.request_url(&method, path_or_url)?;
+        if !same_origin(&self.base_url, &url) {
+            return Err(Error::Validation(format!(
+                "refusing cross-origin {method} request to '{}'",
+                without_credentials(&url)
+            )));
+        }
         let mut req = self.client.request(method, &url);
         req = self.apply_headers(req, extra_req_headers, true);
         req = req.header(reqwest::header::CONTENT_TYPE, content_type);
@@ -1185,21 +1205,12 @@ impl HttpClient {
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form)
             .finish();
-        let url = self.request_url(&Method::POST, path)?;
-        let mut req = self.client.request(Method::POST, &url);
-        req = self.apply_headers(req, None, true);
-        req = req.header(
-            reqwest::header::CONTENT_TYPE,
+        self.post_bytes_empty(
+            path,
             "application/x-www-form-urlencoded",
-        );
-        req = req.body(encoded.into_bytes());
-
-        let resp = self.send(req, None).await?;
-        self.record_rate_limit(resp.headers());
-        if !resp.status().is_success() {
-            return Err(map_error_response(resp).await);
-        }
-        Ok(())
+            encoded.into_bytes(),
+        )
+        .await
     }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
@@ -1503,6 +1514,40 @@ impl HttpClient {
         path: &str,
         query: &[(&str, String)],
         limit: Option<usize>,
+        extract: F,
+    ) -> Result<Vec<T>>
+    where
+        R: DeserializeOwned,
+        F: FnMut(R) -> Vec<T>,
+    {
+        self.paginate_link_envelope_inner(path, query, None, limit, extract)
+            .await
+    }
+
+    /// Like [`Self::paginate_link_envelope`], sending an explicit `Accept` header on every page.
+    #[cfg_attr(not(feature = "github"), allow(dead_code))]
+    pub(crate) async fn paginate_link_envelope_with_accept<R, T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        accept: &str,
+        limit: Option<usize>,
+        extract: F,
+    ) -> Result<Vec<T>>
+    where
+        R: DeserializeOwned,
+        F: FnMut(R) -> Vec<T>,
+    {
+        self.paginate_link_envelope_inner(path, query, Some(accept), limit, extract)
+            .await
+    }
+
+    async fn paginate_link_envelope_inner<R, T, F>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        accept: Option<&str>,
+        limit: Option<usize>,
         mut extract: F,
     ) -> Result<Vec<T>>
     where
@@ -1517,8 +1562,13 @@ impl HttpClient {
         let mut next_target = Some((path.to_string(), query.to_vec()));
 
         while let Some((target, q)) = next_target.take() {
-            let (envelope, headers): (R, HeaderMap) =
-                self.get_json_with_headers(&target, &q).await?;
+            let (envelope, headers): (R, HeaderMap) = match accept {
+                Some(accept) => {
+                    self.get_json_with_accept_and_headers(&target, &q, accept)
+                        .await?
+                }
+                None => self.get_json_with_headers(&target, &q).await?,
+            };
             let page = extract(envelope);
             let page_empty = page.is_empty();
             for item in page {
@@ -3826,5 +3876,43 @@ mod tests {
 
         let item: Item = http.get_json("/ok", &[]).await.unwrap();
         assert_eq!(item, Item { id: 42 });
+    }
+
+    #[tokio::test]
+    async fn send_bytes_rejects_cross_origin_urls_without_sending_credentials() {
+        let home = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 1})))
+            .mount(&other)
+            .await;
+
+        let http = HttpClient::new(
+            home.uri(),
+            AuthScheme::Bearer,
+            Some(SecretString::from("ghp_secret_token".to_string())),
+            HeaderMap::new(),
+            &ClientOptions::default(),
+        )
+        .unwrap();
+
+        let target = format!("{}/steal", other.uri());
+        for err in [
+            http.post_bytes::<Item>(&target, &[], "application/octet-stream", b"secret".to_vec())
+                .await
+                .unwrap_err(),
+            http.put_bytes::<Item>(&target, &[], "application/octet-stream", b"secret".to_vec())
+                .await
+                .unwrap_err(),
+            http.post_bytes_empty(&target, "application/octet-stream", b"secret".to_vec())
+                .await
+                .unwrap_err(),
+            http.post_form_empty(&target, &[("k", "v")])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, Error::Validation(_)), "{err:?}");
+        }
+        assert!(other.received_requests().await.unwrap().is_empty());
     }
 }

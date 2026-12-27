@@ -1792,3 +1792,75 @@ async fn gitea_commits_since_a_date_do_not_read_the_whole_history() {
     assert_eq!(list(Some(2)).await, ["p1n1", "p2n0"]);
     assert!(list(Some(0)).await.is_empty());
 }
+
+#[tokio::test]
+async fn gitea_list_workflow_runs_translates_unified_statuses() {
+    let server = MockServer::start().await;
+    let forgejo_run = |id: u64, status: &str| {
+        serde_json::json!({
+            "id": id,
+            "workflow_id": "ci.yml",
+            "status": status,
+            "head_branch": "main",
+            "head_sha": "abc123"
+        })
+    };
+    let gitea_run = |id: u64, status: &str, conclusion: Option<&str>| {
+        serde_json::json!({
+            "id": id,
+            "workflow_id": "ci.yml",
+            "status": status,
+            "conclusion": conclusion,
+            "head_branch": "main",
+            "head_sha": "abc123"
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/actions/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "workflow_runs": [
+                forgejo_run(1, "success"),
+                forgejo_run(2, "failure"),
+                forgejo_run(3, "running"),
+                forgejo_run(4, "waiting"),
+                forgejo_run(5, "canceled"),
+                gitea_run(6, "completed", Some("success")),
+                gitea_run(7, "completed", Some("cancelled")),
+                gitea_run(8, "in_progress", None),
+                gitea_run(9, "queued", None)
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let repo = open_url(
+        "https://codeberg.org/o/r",
+        ClientOptions::default()
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+
+    for (status, expected) in [
+        ("completed", vec!["1", "2", "5", "6", "7"]),
+        ("success", vec!["1", "6"]),
+        ("failure", vec!["2"]),
+        ("failed", vec!["2"]),
+        ("in_progress", vec!["3", "8"]),
+        ("running", vec!["3", "8"]),
+        ("queued", vec!["4", "9"]),
+        ("waiting", vec!["4", "9"]),
+        ("cancelled", vec!["5", "7"]),
+        ("canceled", vec!["5", "7"]),
+    ] {
+        let runs = repo
+            .list_workflow_runs(&ListWorkflowRunsOpts {
+                status: Some(status.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, expected, "status filter '{status}'");
+    }
+}

@@ -660,10 +660,10 @@ pub struct WorkflowRun {
 }
 
 impl WorkflowRun {
-    /// Whether the run has ended, whatever the outcome.
-    pub fn is_finished(&self) -> bool {
+    /// Whether a raw run status represents a finished run, whatever the outcome.
+    pub(crate) fn status_is_finished(status: &str) -> bool {
         matches!(
-            self.status.trim().to_ascii_lowercase().as_str(),
+            status.trim().to_ascii_lowercase().as_str(),
             "completed"
                 | "success"
                 | "failed"
@@ -677,6 +677,11 @@ impl WorkflowRun {
                 | "stale"
                 | "startup_failure"
         )
+    }
+
+    /// Whether the run has ended, whatever the outcome.
+    pub fn is_finished(&self) -> bool {
+        Self::status_is_finished(&self.status)
     }
 }
 
