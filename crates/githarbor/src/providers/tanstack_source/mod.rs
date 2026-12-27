@@ -227,7 +227,7 @@ async fn owner_profile(http: &HttpClient, web: &str, name: &str) -> Result<User>
 
 /// TanStack Source (`https://source.tanstack.com`) repository provider.
 ///
-/// Targets the REST API v1 in its beta of 2026-12-25 (`/api/v1`, documented in `/llms.txt`) with
+/// Targets the REST API v1 in its beta of 2026-12-27 (`/api/v1`, documented in `/llms.txt`) with
 /// Bearer auth and `cursor` / `next` pagination.
 ///
 /// - The web and Git addresses name the owner `@owner`, the API `owner`; [`RepoRef::owner`] is the
@@ -235,7 +235,8 @@ async fn owner_profile(http: &HttpClient, web: &str, name: &str) -> Result<User>
 /// - A public repository can have private pull requests and issues. The forge gives them only to a
 ///   caller who may read them, among the public ones; `visibility` tells them apart, also in
 ///   lists. A private pull request has its branch in a companion repository, which a single read
-///   names as `head_repo`. This provider never opens one and never makes one public.
+///   names as `head_repo`. This provider never opens one. A merge can make one public: a setting of
+///   the repository (`publishPrivatePullsOnMerge`, off by default) does so after every merge.
 /// - Rows of `list_issues`, `search_issues` and `list_pull_requests` have an empty `body`: the
 ///   forge leaves it out of lists.
 /// - Branches and tags come from the Git server, since the REST API lists only their names.
@@ -670,15 +671,7 @@ impl TanStackSourceRepository {
         search: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<Issue>> {
-        let mut query = vec![(
-            "state",
-            match state {
-                IssueStateFilter::Open => "open",
-                IssueStateFilter::Closed => "closed",
-                IssueStateFilter::All => "all",
-            }
-            .to_string(),
-        )];
+        let mut query = vec![("state", state_filter(state).to_string())];
         // The route takes one label, the rest are matched here.
         if let Some(first) = labels.first() {
             query.push(("label", first.clone()));
@@ -1529,17 +1522,20 @@ impl ForgeRepository for TanStackSourceRepository {
         }
     }
 
+    /// A new base must be a branch of this repository. When it is the head branch of another open
+    /// pull request, the forge links the two as a stack and merges that head into this one at once.
     async fn update_pull_request(
         &self,
         number: u64,
         req: &UpdatePullRequest,
     ) -> Result<PullRequest> {
-        if req.base_branch.is_some() {
-            return Err(not_supported("update_pull_request base_branch"));
-        }
         // Read first: after the write, a failed read must not look like a failed write.
         let mut before = self.get_pull_request(number).await?;
-        if let Some(body) = patch_body(req.title.as_ref(), req.body.as_ref(), req.state) {
+        let mut patch = patch_body(req.title.as_ref(), req.body.as_ref(), req.state);
+        if let Some(ref base) = req.base_branch {
+            patch.get_or_insert_with(|| json!({}))["base"] = json!(base);
+        }
+        if let Some(body) = patch {
             let path = self.repo_path(&format!("/pulls/{number}"));
             self.write("PATCH", &path, &body).await?;
         }
@@ -1551,6 +1547,12 @@ impl ForgeRepository for TanStackSourceRepository {
                 }
                 if let Some(ref body) = req.body {
                     before.body = body.clone();
+                }
+                if let Some(ref base) = req.base_branch {
+                    before.target_branch = base.clone();
+                    // Both were about the old base.
+                    before.mergeable = None;
+                    before.changed_files = None;
                 }
                 // One that is closed or merged already stays what it is.
                 match (before.state, req.state) {
@@ -2154,12 +2156,34 @@ impl ForgeRepository for TanStackSourceRepository {
             .await
     }
 
-    async fn list_milestones(&self, _state: IssueStateFilter) -> Result<Vec<Milestone>> {
-        Err(not_supported("milestones"))
+    async fn list_milestones(&self, state: IssueStateFilter) -> Result<Vec<Milestone>> {
+        let query = [
+            ("state", state_filter(state).to_string()),
+            ("limit", PAGE_SIZE.to_string()),
+        ];
+        let path = self.repo_path("/milestones");
+        let raw: Vec<SrcMilestone> = paginate(&self.http, &path, &query, None, |_| true).await?;
+        Ok(raw.into_iter().map(|m| m.into_model(self.site())).collect())
     }
 
-    async fn create_milestone(&self, _req: &CreateMilestone) -> Result<Milestone> {
-        Err(not_supported("milestones"))
+    /// The forge keeps only the day of `due_on` (in UTC).
+    async fn create_milestone(&self, req: &CreateMilestone) -> Result<Milestone> {
+        let due_on = req.due_on.map(|due| due.format("%Y-%m-%d").to_string());
+        let mut body = json!({ "title": req.title });
+        if let Some(ref description) = req.description {
+            body["description"] = json!(description);
+        }
+        if let Some(ref day) = due_on {
+            body["dueOn"] = json!(day);
+        }
+        let mut raw: SrcMilestone = self.create(&self.repo_path("/milestones"), &body).await?;
+        // The answer may only name what was created, as that of a new issue does.
+        if raw.title.is_empty() {
+            raw.title = req.title.clone();
+        }
+        raw.description = raw.description.or_else(|| req.description.clone());
+        raw.due_on = raw.due_on.or(due_on);
+        Ok(raw.into_model(self.site()))
     }
 
     async fn request_json(
@@ -2206,6 +2230,14 @@ impl ForgeRepository for TanStackSourceRepository {
         let path = self.repo_path(&format!("/contents/{}", encode_file_path(path)));
         let body = json!({ "message": message, "sha": sha, "branch": branch });
         self.http.delete_with_body(&path, Some(&body)).await
+    }
+}
+
+fn state_filter(state: IssueStateFilter) -> &'static str {
+    match state {
+        IssueStateFilter::Open => "open",
+        IssueStateFilter::Closed => "closed",
+        IssueStateFilter::All => "all",
     }
 }
 

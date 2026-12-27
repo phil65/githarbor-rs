@@ -1464,6 +1464,7 @@ async fn a_write_that_succeeded_is_never_an_error() {
         ("POST", "/pulls/7/comments", r#"{"id":98}"#),
         ("POST", "/pulls/7/reviews", r#"{"id":97}"#),
         ("POST", "/labels", ""),
+        ("POST", "/milestones", r#"{"number":5}"#),
         ("POST", "/releases", "<html>"),
         ("PUT", "/releases/tags/v1/files/a.bin", "[]"),
     ] {
@@ -1518,6 +1519,17 @@ async fn a_write_that_succeeded_is_never_an_error() {
         description: None,
     };
     assert_eq!(repo.create_label(&label).await.unwrap().name, "bug");
+    let milestone = CreateMilestone {
+        title: "v2".into(),
+        description: Some("d".into()),
+        due_on: Some("2027-03-01T00:00:00Z".parse().unwrap()),
+    };
+    let created = repo.create_milestone(&milestone).await.unwrap();
+    assert_eq!((created.number, created.title.as_str()), (5, "v2"));
+    assert_eq!(
+        (created.description.as_str(), created.due_on),
+        ("d", milestone.due_on)
+    );
     let release = CreateRelease {
         tag_name: "v1".into(),
         name: None,
@@ -1548,6 +1560,7 @@ async fn an_update_that_cannot_be_read_back_is_not_an_error() {
             issue_detail(7, json!([entry(10, json!("old"), json!({}))]), Value::Null),
         ),
         ("/pulls/3", pull(3, json!({ "mergeable": true }))),
+        ("/pulls/6", pull(6, json!({ "mergeable": true }))),
         // The issue route of a pull request has the time of its close.
         ("/pulls/4", pull(4, json!({ "state": "closed" }))),
         ("/issues/4", issue_detail(4, json!([]), Value::Null)),
@@ -1608,6 +1621,18 @@ async fn an_update_that_cannot_be_read_back_is_not_an_error() {
         assert_eq!((pull.title.as_str(), pull.state), ("New", state));
         assert_eq!(pull.closed_at.unwrap().timestamp_millis(), 1797077352902);
     }
+
+    let new_base = UpdatePullRequest {
+        base_branch: Some("dev".into()),
+        ..Default::default()
+    };
+    let pull = repo.update_pull_request(6, &new_base).await.unwrap();
+    assert_eq!(
+        (pull.target_branch.as_str(), pull.state),
+        ("dev", PullRequestState::Open)
+    );
+    // Those were about the old base.
+    assert_eq!((pull.mergeable, pull.changed_files), (None, None));
 
     // Nothing was written when the first read fails.
     assert!(repo.update_pull_request(3, &change).await.is_err());
@@ -1876,6 +1901,125 @@ async fn labels() {
         .await
         .unwrap();
     repo.delete_label(&label.name).await.unwrap();
+}
+
+/// As `GET /repos/TanStack/source/milestones` answered on 2026-12-27.
+fn milestone(number: u64, extra: Value) -> Value {
+    let mut row = json!({
+        "number": number,
+        "title": "Merge only on Source",
+        "description": "A GitHub sync setting.",
+        "dueOn": null,
+        "state": "open",
+        "revision": 1,
+        "createdAt": 1798270273069_i64,
+        "updatedAt": 1798270273069_i64,
+        "progress": {
+            "closedIssues": 1,
+            "totalIssues": 7,
+            "openPulls": 0,
+            "mergedPulls": 0,
+            "closedPulls": 0
+        },
+        "htmlUrl": format!("https://source.tanstack.com/@TanStack/ai/milestones/{number}")
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+#[tokio::test]
+async fn lists_milestones_over_all_pages() {
+    let server = MockServer::start().await;
+    let route = format!("{REPO}/milestones");
+    let last = milestone(
+        2,
+        json!({
+            "state": "closed", "dueOn": "2027-03-01", "description": null, "progress": null,
+            "htmlUrl": null
+        }),
+    );
+    for (cursor, rows, next) in [
+        (None, json!([milestone(1, json!({}))]), json!("c2")),
+        (Some("c2"), json!([last]), Value::Null),
+    ] {
+        let mock = Mock::given(method("GET"))
+            .and(path(route.clone()))
+            .and(query_param("state", "all"));
+        match cursor {
+            Some(cursor) => mock.and(query_param("cursor", cursor)),
+            None => mock.and(query_param_is_missing("cursor")),
+        }
+        .respond_with(ok(json!({ "items": rows, "totalCount": 2, "next": next })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    let all = repo(&server)
+        .list_milestones(IssueStateFilter::All)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        (all[0].number, all[0].title.as_str(), all[0].state.as_str()),
+        (1, "Merge only on Source", "open")
+    );
+    assert_eq!(
+        (all[0].open_issues, all[0].closed_issues),
+        (Some(6), Some(1))
+    );
+    assert_eq!(all[0].due_on, None);
+    assert_eq!(
+        all[0].url.as_deref(),
+        Some("https://source.tanstack.com/@TanStack/ai/milestones/1")
+    );
+    assert_eq!(
+        (all[1].state.as_str(), all[1].description.as_str()),
+        ("closed", "")
+    );
+    assert_eq!((all[1].open_issues, all[1].closed_issues), (None, None));
+    assert_eq!(
+        all[1].due_on.unwrap().to_rfc3339(),
+        "2027-03-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        all[1].url,
+        Some(format!("{}/@TanStack/ai/milestones/2", server.uri()))
+    );
+}
+
+#[tokio::test]
+async fn creates_milestones() {
+    let server = MockServer::start().await;
+    let route = format!("{REPO}/milestones");
+    Mock::given(method("POST"))
+        .and(path(route.clone()))
+        .respond_with(ResponseTemplate::new(201).set_body_json(milestone(
+            3,
+            json!({ "title": "v2", "dueOn": "2027-03-01" }),
+        )))
+        .mount(&server)
+        .await;
+    let repo = repo(&server);
+    let due = "2027-03-01T17:30:00Z".parse().unwrap();
+    let mut wanted = CreateMilestone {
+        title: "v2".into(),
+        description: Some("d".into()),
+        due_on: Some(due),
+    };
+    let created = repo.create_milestone(&wanted).await.unwrap();
+    assert_eq!((created.number, created.title.as_str()), (3, "v2"));
+    wanted.description = None;
+    wanted.due_on = None;
+    repo.create_milestone(&wanted).await.unwrap();
+    assert_eq!(
+        bodies(&server, "POST", &route).await,
+        [
+            json!({ "title": "v2", "description": "d", "dueOn": "2027-03-01" }),
+            json!({ "title": "v2" }),
+        ]
+    );
 }
 
 // ---- pull requests ----
@@ -2174,21 +2318,52 @@ async fn creates_public_pull_requests_and_updates_them() {
     )
     .await
     .unwrap();
+    let new_base = UpdatePullRequest {
+        base_branch: Some("dev".into()),
+        ..Default::default()
+    };
+    repo.update_pull_request(3, &new_base).await.unwrap();
+    let both = UpdatePullRequest {
+        title: Some("New".into()),
+        ..new_base
+    };
+    repo.update_pull_request(3, &both).await.unwrap();
+    repo.update_pull_request(3, &UpdatePullRequest::default())
+        .await
+        .unwrap();
     assert_eq!(
         bodies(&server, "PATCH", &format!("{REPO}/pulls/3")).await,
-        [json!({ "title": "New", "state": "closed" })]
+        [
+            json!({ "title": "New", "state": "closed" }),
+            json!({ "base": "dev" }),
+            json!({ "title": "New", "base": "dev" }),
+        ]
     );
-    assert!(matches!(
-        repo.update_pull_request(
-            3,
-            &UpdatePullRequest {
-                base_branch: Some("dev".into()),
-                ..Default::default()
-            }
+}
+
+/// Such as a base that is the head branch itself, or a pull request whose base is on GitHub.
+#[tokio::test]
+async fn a_refused_base_branch_is_an_error() {
+    let server = MockServer::start().await;
+    get(&server, &format!("{REPO}/pulls/3"), pull(3, json!({}))).await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("{REPO}/pulls/3")))
+        .and(body_json(json!({ "base": "gone" })))
+        .respond_with(
+            ResponseTemplate::new(422).set_body_json(json!({ "error": "no branch gone" })),
         )
-        .await,
-        Err(Error::NotSupported { .. })
-    ));
+        .expect(1)
+        .mount(&server)
+        .await;
+    let change = UpdatePullRequest {
+        base_branch: Some("gone".into()),
+        ..Default::default()
+    };
+    let error = repo(&server)
+        .update_pull_request(3, &change)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no branch gone"), "{error}");
 }
 
 const PATCH: &str = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -11,2 +11,2 @@\n-old\n+diff --git is only text here\n ctx\ndiff --git a/new.ts b/new.ts\n--- /dev/null\n+++ b/new.ts\n@@ -0,0 +1 @@\n+x\ndiff --git a/gone.ts b/gone.ts\n--- a/gone.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n--- a/not-a-header\ndiff --git a/l.png b/l.png\n--- a/l.png\n+++ b/l.png\nBinary file\ndiff --git a/de.json b/de.json\n--- a/de.json\n+++ b/de.json\n(diff too large to show)\n";
@@ -3251,14 +3426,6 @@ async fn unsupported_features_say_so() {
             .await
             .err(),
         repo.compare_branches("a", "b").await.err(),
-        repo.list_milestones(IssueStateFilter::All).await.err(),
-        repo.create_milestone(&CreateMilestone {
-            title: "m".into(),
-            description: None,
-            due_on: None,
-        })
-        .await
-        .err(),
     ];
     for error in errors {
         assert!(matches!(

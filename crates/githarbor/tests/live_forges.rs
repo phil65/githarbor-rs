@@ -722,6 +722,13 @@ async fn live_tanstack_source_public_repos() {
         .unwrap();
     assert!(releases.iter().any(|r| r.assets == release.assets));
 
+    let source = open("https://source.tanstack.com/@TanStack/source", opts.clone()).unwrap();
+    let milestones = source
+        .list_milestones(githarbor::IssueStateFilter::All)
+        .await
+        .unwrap();
+    assert!(milestones.iter().any(|m| m.closed_issues.is_some()));
+
     let owner = open_owner("https://source.tanstack.com/@TanStack", opts).unwrap();
     let repos = owner
         .list_repositories(&ListOwnerReposOpts::default())

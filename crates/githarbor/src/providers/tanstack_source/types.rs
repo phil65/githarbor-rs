@@ -3,15 +3,15 @@
 //! The API is in beta and has no machine-readable schema, so every field that a method can do
 //! without decodes to a default when it is missing or `null`. Times are milliseconds since 1970.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::http::encode_segment;
 use crate::model::{
     Asset, Comment, Commit, CommitStats, CommitStatusState, FileEntry, FileKind, Issue, IssueState,
-    Label, PullRequest, PullRequestState, Reaction, Release, RepoInfo, StatusCheck, User,
-    Visibility, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
+    Label, Milestone, PullRequest, PullRequestState, Reaction, Release, RepoInfo, StatusCheck,
+    User, Visibility, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
 };
 
 /// Decode `null` like a missing field.
@@ -671,6 +671,60 @@ impl SrcLabel {
             color: self.color.unwrap_or_default(),
             description: self.description.unwrap_or_default(),
             url: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SrcMilestone {
+    number: u64,
+    #[serde(default, deserialize_with = "nullable")]
+    pub(super) title: String,
+    #[serde(default)]
+    pub(super) description: Option<String>,
+    /// A day, `YYYY-MM-DD`.
+    #[serde(default)]
+    pub(super) due_on: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    progress: Option<SrcProgress>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+/// The planned issues of a milestone that the caller can read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SrcProgress {
+    #[serde(default)]
+    closed_issues: Option<u64>,
+    #[serde(default)]
+    total_issues: Option<u64>,
+}
+
+impl SrcMilestone {
+    pub(super) fn into_model(self, site: Site<'_>) -> Milestone {
+        let (closed, total) = self
+            .progress
+            .map_or((None, None), |p| (p.closed_issues, p.total_issues));
+        Milestone {
+            url: self
+                .html_url
+                .or_else(|| Some(format!("{}/milestones/{}", site.repo_url(), self.number))),
+            number: self.number,
+            title: self.title,
+            description: self.description.unwrap_or_default(),
+            state: non_empty(self.state).unwrap_or_else(|| "open".to_string()),
+            open_issues: total
+                .zip(closed)
+                .map(|(all, done)| all.saturating_sub(done)),
+            closed_issues: closed,
+            due_on: self
+                .due_on
+                .and_then(|day| NaiveDate::parse_from_str(&day, "%Y-%m-%d").ok())
+                .map(|day| day.and_time(NaiveTime::MIN).and_utc()),
         }
     }
 }

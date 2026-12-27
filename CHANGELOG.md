@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- TanStack Source: `list_milestones`, `create_milestone`, and a new base branch in `update_pull_request`.
+
 ## [0.16.2] - 2026-12-26
 
 ### Security

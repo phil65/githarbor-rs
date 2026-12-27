@@ -503,7 +503,10 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
 - A public repository can have private pull requests and issues. Who may read them gets them in the
   same lists, marked by `visibility`: check it before you publish such a list. A private pull
   request names its companion repository as `head_repo` (single read only). `create_pull_request`
-  always opens a public one.
+  always opens a public one. A merge makes a private one public if the repository is set to do so
+  (off by default).
+- A pull request whose new base is the head branch of another open one joins its stack: the forge
+  merges that head into it at once.
 - A commit's status has its check runs, the checks synced from GitHub, and every CI run on it that
   is not green, so a run that waits for an approval counts as pending.
 - `create_issue` returns the issue without those labels or assignees that the forge refused, as on
@@ -511,9 +514,7 @@ or an explicit token. The API is in beta, so unknown and missing fields are tole
 - The id of a CI job is `<run id>/<job key>`.
 - `stars` and `open_issues_count` are always 0, `forks` is 0 in lists: the API does not tell.
 
-Languages, contributors, branch comparison and changing the base of a pull request are not available
-in the API and return `NotSupported`. So do listing and creating milestones, which githarbor does not
-support here yet; an issue names its milestone.
+Languages, contributors and branch comparison are not available in the API and return `NotSupported`.
 
 <!-- --8<-- [end:tanstack-source] -->
 

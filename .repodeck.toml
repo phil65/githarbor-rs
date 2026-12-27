@@ -57,7 +57,7 @@ type = "http-schema"
 url = "https://source.tanstack.com/llms.txt"
 format = "raw"
 normalize_json = false
-pin_sha256 = "fc71f2b2d90912c1d9a5194ab54fbdc7733bad09bfce9cc0b896a95445fd31c4"
+pin_sha256 = "38163de88111978efad15d4947b3c5f6d36eceab896c572f9da8ce314944b2a8"
 code = ["crates/githarbor/src/providers/tanstack_source/"]
 
 [[watch]]
