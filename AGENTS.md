@@ -56,6 +56,9 @@ cd crates/githarbor-napi && bun test
 
 ## Specs
 
+`.repodeck.toml` has the upstreams with their pins (`[[watch]]`) and the recurring jobs with their steps
+(`[[tasks]]`, e.g. `check-rust`): look there before a sync.
+
 Pin the upstream API version / commit whenever updating a provider or protocol surface so future
 syncs can diff directly against upstream.
 
