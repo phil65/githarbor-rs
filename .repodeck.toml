@@ -102,6 +102,15 @@ last_checked = "2026-12-23"
 cadence = "30d"
 code = ["crates/githarbor/src/providers/gitlab/"]
 
+[[watch]]
+name = "Forgejo API"
+type = "manual"
+url = "https://codeberg.org/api/v1/version"
+pin = "17.0.0-178-4e13368+gitea-1.22.0"
+last_checked = "2026-12-23"
+cadence = "30d"
+code = ["crates/githarbor/src/providers/gitea/"]
+
 [[tasks]]
 id = "check-rust"
 name = "Format, clippy & test workspace"
