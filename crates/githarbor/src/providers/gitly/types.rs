@@ -4,7 +4,7 @@ use serde::Deserialize;
 use crate::model::*;
 
 // ---------------------------------------------------------------------------
-// Private minimal Gitly REST v1 DTOs (gitlylabs/gitly @ 5caafe986aa6)
+// Private minimal Gitly REST v1 DTOs (gitlylabs/gitly at the commit in .repodeck.toml)
 // ---------------------------------------------------------------------------
 
 pub(super) fn unix_to_datetime(ts: i64) -> Option<DateTime<Utc>> {

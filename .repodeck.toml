@@ -81,14 +81,14 @@ code = ["crates/githarbor-cli/src/mcp/"]
 name = "rmcp crate"
 type = "crate"
 package = "rmcp"
-pin = "3.17.0"
+pin_regex = { file = "Cargo.lock", pattern = 'name = "rmcp"\nversion = "([^"]+)"' }
 code = ["crates/githarbor-cli/src/mcp/"]
 
 [[watch]]
 name = "GitHub REST API"
 type = "manual"
 url = "https://docs.github.com/en/rest/about-the-rest-api/api-versions"
-pin = "2022-11-28"
+pin_regex = { file = "crates/githarbor/src/providers/github/mod.rs", pattern = '"x-github-api-version", "([^"]+)"' }
 last_checked = "2026-12-23"
 cadence = "30d"
 code = ["crates/githarbor/src/providers/github/"]
