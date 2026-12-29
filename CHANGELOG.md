@@ -7,6 +7,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-29
+
+### Changed
+- GitHub `search_code` without a limit reads all pages (up to 10 requests) instead of the first 30 hits. This can use
+  up GitHub's small quota for code search quickly.
+- GitHub `search_code` on another ref than the default branch is a `NotSupported` error; the ref was ignored.
+- GitLab: `closed` pull requests include merged ones.
+
+### Security
+- Uploads and other requests that send bytes or forms go only to the origin of the repository's API, or to GitHub's
+  own upload host. With a custom GitHub base URL (a proxy) that hands out `uploads.github.com`, asset uploads are refused.
+
+### Fixed
+- GitLab, Gitea, Forgejo: `list_workflow_runs` understands the same status names as on GitHub.
+
 ## [0.17.0] - 2026-12-27
 
 ### Added
