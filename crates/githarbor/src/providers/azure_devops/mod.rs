@@ -24,13 +24,13 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
-    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
-    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest, PullRequestState,
-    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewThread,
-    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    DispatchedRun, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
+    IssueState, IssueStateFilter, Label, LanguageStats, LanguageUnit, ListCommitsOpts,
+    ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts,
+    ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
+    PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview,
+    Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
     WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::repository::Repository;
@@ -1371,7 +1371,7 @@ impl ForgeRepository for AzureDevOpsRepository {
         self.job_log(job_id).await
     }
 
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         self.run_pipeline(req).await
     }
 

@@ -2276,7 +2276,9 @@ async fn pipelines_dispatch_retry_cancel_and_artifacts() {
         git_ref: "main".into(),
         inputs: [("env".to_string(), "prod".to_string())].into(),
     };
-    repo.dispatch_workflow(&dispatch).await.unwrap();
+    let dispatched = repo.dispatch_workflow(&dispatch).await.unwrap();
+    assert_eq!(dispatched.run_id.as_deref(), Some("9"));
+    assert!(dispatched.url.as_deref().unwrap().contains("buildId=9"));
     dispatch.git_ref = SHA_A.into();
     assert!(matches!(
         repo.dispatch_workflow(&dispatch).await,

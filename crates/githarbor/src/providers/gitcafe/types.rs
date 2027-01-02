@@ -1504,6 +1504,8 @@ impl CafeJob {
                     status: state.map_or_else(|| "pending".to_string(), |s| s.status.clone()),
                     conclusion: state.and_then(|s| s.conclusion.clone()),
                     number: Some(i as u64 + 1),
+                    started_at: None,
+                    completed_at: None,
                 }
             })
             .collect();

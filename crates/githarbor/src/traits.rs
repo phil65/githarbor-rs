@@ -7,13 +7,13 @@ use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitFiles, CommitStatus,
     CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueStateFilter, Label,
-    LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts, ListWorkflowRunsOpts,
-    MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release, RepoInfo, RepoSummary,
-    Review, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
-    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
-    WorkflowJob, WorkflowRun,
+    DispatchedRun, FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue,
+    IssueStateFilter, JobAnnotation, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListRepoSummariesOpts, ListWorkflowRunsOpts, MergePullRequest, Milestone, PullRequest,
+    RateLimit, Reaction, Release, RepoInfo, RepoSummary, Review, ReviewThread, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
 };
 use crate::repository::Repository;
 
@@ -161,7 +161,13 @@ pub trait ForgeRepository: Send + Sync {
     async fn list_workflow_runs(&self, opts: &ListWorkflowRunsOpts) -> Result<Vec<WorkflowRun>>;
     async fn list_workflow_jobs(&self, run_id: &str) -> Result<Vec<WorkflowJob>>;
     async fn get_job_logs(&self, job_id: &str) -> Result<String>;
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()>;
+    async fn list_job_annotations(&self, _job_id: &str) -> Result<Vec<JobAnnotation>> {
+        Err(Error::NotSupported {
+            feature: "job_annotations",
+            forge: self.forge(),
+        })
+    }
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun>;
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()>;
     async fn cancel_workflow_run(&self, run_id: &str) -> Result<()>;
     async fn list_workflow_artifacts(&self, run_id: &str) -> Result<Vec<WorkflowArtifact>>;

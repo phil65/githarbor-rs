@@ -384,13 +384,15 @@ async fn github_ci_debugging_loop_and_labels_milestones() {
     let logs = repo.get_job_logs("777").await.unwrap();
     assert!(logs.contains("FAILED tests/test_foo.py"));
 
-    repo.dispatch_workflow(&DispatchWorkflow {
-        workflow_id: "ci.yml".into(),
-        git_ref: "main".into(),
-        inputs: BTreeMap::from([("env".into(), "staging".into())]),
-    })
-    .await
-    .unwrap();
+    let dispatched = repo
+        .dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: BTreeMap::from([("env".into(), "staging".into())]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dispatched, DispatchedRun::default());
     repo.rerun_workflow_run("4200", true).await.unwrap();
     repo.cancel_workflow_run("4200").await.unwrap();
 

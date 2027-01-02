@@ -25,13 +25,14 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CommitStatusState, CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
-    MergePullRequest, Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release,
-    RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
-    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    DispatchedRun, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
+    IssueState, IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::review::{Written, check_count, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -2251,7 +2252,7 @@ impl ForgeRepository for GitCafeRepository {
         Ok(out)
     }
 
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         if !req.inputs.is_empty() {
             return Err(not_supported("dispatch_workflow inputs"));
         }
@@ -2260,11 +2261,20 @@ impl ForgeRepository for GitCafeRepository {
             "ref": req.git_ref,
             "requestKey": request_key(),
         });
-        let _: Value = self
+        let resp: Value = self
             .http
             .post_json(&self.repo_path("/actions/dispatch"), &body)
             .await?;
-        Ok(())
+        let run_id = resp
+            .get("runId")
+            .or_else(|| resp.get("run").and_then(|r| r.get("id")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let url = run_id
+            .as_deref()
+            .map(|id| format!("{}/actions/runs/{id}", self.repo_url()));
+        Ok(DispatchedRun { run_id, url })
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

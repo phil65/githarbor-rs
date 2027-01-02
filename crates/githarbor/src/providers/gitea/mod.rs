@@ -24,15 +24,15 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
     CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
     CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
-    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
-    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit, Reaction, Release,
-    RepoInfo, Review, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue,
-    UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob,
-    WorkflowRun, normalize_reaction_content,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, DispatchedRun, FileChange, FileContent,
+    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
+    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
+    MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
+    Reaction, Release, RepoInfo, Review, ReviewEvent, ReviewLineComment, ReviewThread,
+    SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::review::{Written, is_ambiguous};
 use crate::traits::{ForgeOwner, ForgeRepository};
@@ -1982,7 +1982,7 @@ impl ForgeRepository for GiteaRepository {
         })
     }
 
-    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<DispatchedRun> {
         Err(Error::NotSupported {
             feature: "workflows",
             forge: ForgeKind::Gitea,
