@@ -176,8 +176,8 @@ fn classify_step_ts(ts: DateTime<Utc>, win: StepWindow) -> Option<bool> {
 /// Order of trust for the excerpt's end:
 /// 1. When `steps` gives timestamps for the first failed step: the last marked line (`##[error]`,
 ///    or `ERROR: Job failed`) within that step's time window (even if after `Post job cleanup.`),
-///    preferring lines that do not overlap the next step's start second. If that step has no
-///    marked line, ends at the last line within its time window rather than another step's error.
+///    preferring lines that do not overlap the next step's start second, except for the line with
+///    the step's exit code. If that step has no marked line, ends at the last line within its time window rather than another step's error.
 /// 2. Without step timestamps (or if no log lines carry timestamps inside the step): the last
 ///    `##[error]` before `Post job cleanup.` (if any precedes cleanup), else the last `##[error]`,
 ///    else GitLab's `ERROR: Job failed`, else the tail.
@@ -205,6 +205,7 @@ pub fn excerpt_log(
     let mut step_ambig_err: Option<usize> = None;
     let mut step_clear_gitlab: Option<usize> = None;
     let mut step_ambig_gitlab: Option<usize> = None;
+    let mut step_exit_seen = false;
     let mut step_clear_last: Option<usize> = None;
     let mut step_ambig_last: Option<usize> = None;
 
@@ -254,7 +255,12 @@ pub fn excerpt_log(
         if let (Some(win), Some(line_ts)) = (step_window, ts)
             && let Some(is_clear) = classify_step_ts(line_ts, win)
         {
-            if is_clear {
+            // The runner closes a failed step with its exit code, mostly in the second in which the
+            // next step starts: the first such line is this step's.
+            let is_exit =
+                is_error && !is_clear && !step_exit_seen && rest.contains(" with exit code ");
+            step_exit_seen |= is_exit;
+            if is_clear || is_exit {
                 step_clear_last = Some(end);
                 if is_error {
                     step_clear_err = Some(end);
@@ -293,6 +299,8 @@ pub fn excerpt_log(
             .or(gitlab_any)
             .unwrap_or(last_nb)
     };
+
+    let anchor_end = message_end(raw, anchor_end, max_lines / 2);
 
     // Walk backwards from `anchor_end`, keeping at most `max_lines` and `max_bytes`.
     let mut kept: Vec<String> = Vec::with_capacity(max_lines.min(64));
@@ -345,6 +353,27 @@ pub fn excerpt_log(
     }
 
     (out, truncated, total_bytes)
+}
+
+/// Where the message of the marked line that ends at `end` is over: GitHub stamps only the first line
+/// of a message, so the lines without a time after it belong to it.
+fn message_end(raw: &str, end: usize, max_more: usize) -> usize {
+    let line_start = raw[..end].rfind('\n').map_or(0, |nl| nl + 1);
+    let (ts, rest) = strip_leading_timestamp(&raw[line_start..end]);
+    if ts.is_none() || !rest.contains("##[error]") || end >= raw.len() {
+        return end;
+    }
+    let from = end + 1;
+    let mut last = end;
+    for (_, line_end, line) in iter_lines(&raw[from..]).take(max_more) {
+        if strip_leading_timestamp(line).0.is_some() {
+            break;
+        }
+        if !clean_ansi(line, true).trim().is_empty() {
+            last = from + line_end;
+        }
+    }
+    last
 }
 
 fn first_failed_step_window(steps: &[WorkflowStep]) -> Option<StepWindow> {
@@ -1349,6 +1378,54 @@ mod tests {
         let only_boundary = "2027-01-01T10:00:05.100Z ##[error]only boundary error\n";
         let (ex3, _, _) = excerpt_log(only_boundary, &whole_steps, 50, 8192, true);
         assert_eq!(ex3, "##[error]only boundary error");
+    }
+
+    #[test]
+    fn excerpt_ends_at_the_exit_code_and_keeps_messages_of_several_lines() {
+        let steps = |failed_end: &str| {
+            vec![
+                step(
+                    "Run e2e",
+                    "completed",
+                    Some("failure"),
+                    Some("2027-01-01T10:00:00Z"),
+                    Some(failed_end),
+                ),
+                step(
+                    "App log",
+                    "completed",
+                    Some("success"),
+                    Some("2027-01-01T10:05:07Z"),
+                    Some("2027-01-01T10:05:07Z"),
+                ),
+            ]
+        };
+        // As Playwright's reporter writes it: the message first, later the list, then the exit code
+        // in the second in which the next step starts.
+        let log = "2027-01-01T10:01:25.5Z ##[error]  1) [app] > a.spec.ts:34:1 > saves\n\
+                   \x20   Error: expect(received).toBe(expected)\n\n\
+                   \x20   Expected: 400\n\
+                   \x20   Received: 401\n\n\
+                   2027-01-01T10:05:07.1Z   1 failed\n\
+                   2027-01-01T10:05:07.5Z ##[error]Process completed with exit code 1.\n\
+                   2027-01-01T10:05:07.6Z ##[group]Run cat app.log\n\
+                   2027-01-01T10:05:07.7Z ##[error]The tool failed with exit code 3\n";
+        let (excerpt, _, _) = excerpt_log(log, &steps("2027-01-01T10:05:07Z"), 50, 8192, true);
+        assert!(excerpt.contains("Received: 401"), "{excerpt}");
+        assert!(
+            excerpt.ends_with("##[error]Process completed with exit code 1."),
+            "{excerpt}"
+        );
+
+        // Without such a line the whole message is there, and nothing after it.
+        let log = "2027-01-01T10:01:25.5Z ##[error]expect(received).toBe(expected)\n\
+                   Expected: 400\n\
+                   Received: 401\n\n\
+                   2027-01-01T10:01:26.0Z (pass) another one\n";
+        let (excerpt, truncated, _) =
+            excerpt_log(log, &steps("2027-01-01T10:05:06Z"), 50, 8192, true);
+        assert!(excerpt.ends_with("Received: 401"), "{excerpt}");
+        assert!(truncated);
     }
 
     #[test]
