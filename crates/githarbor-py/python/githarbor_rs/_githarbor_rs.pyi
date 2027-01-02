@@ -327,6 +327,22 @@ class WorkflowStep:
     status: str
     conclusion: str | None
     number: int | None
+    started_at: str | None
+    completed_at: str | None
+    def to_dict(self) -> dict[str, Any]: ...
+
+class JobAnnotation:
+    path: str | None
+    start_line: int | None
+    end_line: int | None
+    level: str | None
+    title: str | None
+    message: str
+    def to_dict(self) -> dict[str, Any]: ...
+
+class DispatchedRun:
+    run_id: str | None
+    url: str | None
     def to_dict(self) -> dict[str, Any]: ...
 
 class WorkflowJob:
@@ -596,13 +612,14 @@ class Repository:
     ) -> list[WorkflowRun]: ...
     async def list_workflow_jobs(self, run_id: str) -> list[WorkflowJob]: ...
     async def get_job_logs(self, job_id: str) -> str: ...
+    async def list_job_annotations(self, job_id: str) -> list[JobAnnotation]: ...
     async def dispatch_workflow(
         self,
         workflow_id: str,
         git_ref: str = "main",
         *,
         inputs: dict[str, str] | None = None,
-    ) -> None: ...
+    ) -> DispatchedRun: ...
     async def rerun_workflow_run(
         self, run_id: str, *, failed_only: bool = False
     ) -> None: ...
@@ -759,6 +776,7 @@ class Repository:
         *,
         run_id: str | None = None,
         branch: str | None = None,
+        log_mode: Literal["error", "tail"] = "error",
         max_failed_jobs: int | None = None,
         max_log_bytes_per_job: int | None = None,
         max_log_lines_per_job: int | None = None,
@@ -779,7 +797,11 @@ class PrContext:
 class FailedJobSummary:
     job: WorkflowJob
     failed_steps: list[str]
-    log_tail: str | None
+    runner_failed: bool
+    annotations: list[JobAnnotation]
+    failed_tests: list[str]
+    skipped_failed_tests: int
+    log_excerpt: str | None
     log_truncated: bool
     log_total_bytes: int
 
@@ -975,6 +997,7 @@ class Workspace:
         *,
         run_id: str | None = None,
         branch: str | None = None,
+        log_mode: Literal["error", "tail"] = "error",
         max_failed_jobs: int | None = None,
         max_log_bytes_per_job: int | None = None,
         max_log_lines_per_job: int | None = None,

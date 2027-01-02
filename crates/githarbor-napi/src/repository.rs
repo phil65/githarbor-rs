@@ -560,7 +560,20 @@ impl JsRepository {
     }
 
     #[napi]
-    pub async fn dispatch_workflow(&self, input: JsDispatchWorkflowInput) -> napi::Result<()> {
+    pub async fn list_job_annotations(&self, job_id: String) -> napi::Result<Vec<JsJobAnnotation>> {
+        let anns = self
+            .inner
+            .list_job_annotations(&job_id)
+            .await
+            .map_err(to_napi_err)?;
+        Ok(anns.into_iter().map(Into::into).collect())
+    }
+
+    #[napi]
+    pub async fn dispatch_workflow(
+        &self,
+        input: JsDispatchWorkflowInput,
+    ) -> napi::Result<JsDispatchedRun> {
         let inputs = input
             .inputs
             .map(|m| m.into_iter().collect::<BTreeMap<_, _>>())
@@ -572,6 +585,7 @@ impl JsRepository {
                 inputs,
             })
             .await
+            .map(Into::into)
             .map_err(to_napi_err)
     }
 
@@ -1200,26 +1214,35 @@ impl JsRepository {
     #[napi]
     pub async fn ci_triage(&self, options: Option<JsCiTriageOptions>) -> napi::Result<JsCiTriage> {
         let o = options.unwrap_or_default();
+        let log_mode = parse_log_mode(o.log_mode.as_deref())?;
         let mut opts = CiTriageOpts {
             run_id: o.run_id,
             branch: o.branch,
+            log_mode,
+            max_log_bytes_per_job: o.max_log_bytes_per_job.map(|b| b as usize),
+            max_log_lines_per_job: o.max_log_lines_per_job.map(|l| l as usize),
             strip_ansi: o.strip_ansi.unwrap_or(true),
             ..Default::default()
         };
         if let Some(n) = o.max_failed_jobs {
             opts.max_failed_jobs = n as usize;
         }
-        if let Some(b) = o.max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b as usize;
-        }
-        if let Some(l) = o.max_log_lines_per_job {
-            opts.max_log_lines_per_job = l as usize;
-        }
         self.inner
             .ci_triage(&opts)
             .await
             .map(Into::into)
             .map_err(to_napi_err)
+    }
+}
+
+pub(crate) fn parse_log_mode(raw: Option<&str>) -> napi::Result<CiLogMode> {
+    match raw {
+        None | Some("error") => Ok(CiLogMode::Error),
+        Some("tail") => Ok(CiLogMode::Tail),
+        Some(other) => Err(NapiError::new(
+            Status::InvalidArg,
+            format!("unknown logMode '{other}' (expected 'error' or 'tail')"),
+        )),
     }
 }
 

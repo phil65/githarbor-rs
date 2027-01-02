@@ -2,13 +2,13 @@ use std::collections::HashMap;
 
 use githarbor::{
     Asset, Branch, Capabilities, CiTriage, CodeSearchResult, Comment, Commit, CommitBrief,
-    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide, EventPage,
-    FailedJobSummary, FileContent, FileEntry, FileKind, ForgeEvent, Issue, IssueBrief, IssueState,
-    Label, LanguageStats, LanguageUnit, Milestone, PrContext, PullRequest, PullRequestBrief,
-    PullRequestState, Push, RateLimit, Reaction, Release, ReleaseBrief, RepoInfo, RepoSummary,
-    Review, ReviewLineComment, ReviewThread, StatusCheck, Tag, User, Workflow, WorkflowArtifact,
-    WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief, WorkspaceChange, WorkspaceChangeKind,
-    WorkspaceStatus,
+    CommitStats, CommitStatus, CommitStatusState, CompareResult, DiffFile, DiffSide, DispatchedRun,
+    EventPage, FailedJobSummary, FileContent, FileEntry, FileKind, ForgeEvent, Issue, IssueBrief,
+    IssueState, JobAnnotation, Label, LanguageStats, LanguageUnit, Milestone, PrContext,
+    PullRequest, PullRequestBrief, PullRequestState, Push, RateLimit, Reaction, Release,
+    ReleaseBrief, RepoInfo, RepoSummary, Review, ReviewLineComment, ReviewThread, StatusCheck, Tag,
+    User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, WorkspaceBrief,
+    WorkspaceChange, WorkspaceChangeKind, WorkspaceStatus,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -1053,6 +1053,8 @@ pub struct PyWorkflowStep {
     pub status: String,
     pub conclusion: Option<String>,
     pub number: Option<u64>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
 }
 
 #[pymethods]
@@ -1076,6 +1078,76 @@ impl From<WorkflowStep> for PyWorkflowStep {
             status: s.status,
             conclusion: s.conclusion,
             number: s.number,
+            started_at: dt_opt(s.started_at),
+            completed_at: dt_opt(s.completed_at),
+        }
+    }
+}
+
+#[pyclass(name = "JobAnnotation", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyJobAnnotation {
+    pub path: Option<String>,
+    pub start_line: Option<u64>,
+    pub end_line: Option<u64>,
+    pub level: Option<String>,
+    pub title: Option<String>,
+    pub message: String,
+}
+
+#[pymethods]
+impl PyJobAnnotation {
+    fn __repr__(&self) -> String {
+        format!(
+            "JobAnnotation(level={:?}, path={:?}, message={:?})",
+            self.level, self.path, self.message
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<JobAnnotation> for PyJobAnnotation {
+    fn from(a: JobAnnotation) -> Self {
+        Self {
+            path: a.path,
+            start_line: a.start_line,
+            end_line: a.end_line,
+            level: a.level,
+            title: a.title,
+            message: a.message,
+        }
+    }
+}
+
+#[pyclass(name = "DispatchedRun", frozen, get_all)]
+#[derive(Clone, serde::Serialize)]
+pub struct PyDispatchedRun {
+    pub run_id: Option<String>,
+    pub url: Option<String>,
+}
+
+#[pymethods]
+impl PyDispatchedRun {
+    fn __repr__(&self) -> String {
+        format!(
+            "DispatchedRun(run_id={:?}, url={:?})",
+            self.run_id, self.url
+        )
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        serialize_to_py(py, self)
+    }
+}
+
+impl From<DispatchedRun> for PyDispatchedRun {
+    fn from(d: DispatchedRun) -> Self {
+        Self {
+            run_id: d.run_id,
+            url: d.url,
         }
     }
 }
@@ -1368,7 +1440,11 @@ impl From<PrContext> for PyPrContext {
 pub struct PyFailedJobSummary {
     pub job: PyWorkflowJob,
     pub failed_steps: Vec<String>,
-    pub log_tail: Option<String>,
+    pub runner_failed: bool,
+    pub annotations: Vec<PyJobAnnotation>,
+    pub failed_tests: Vec<String>,
+    pub skipped_failed_tests: usize,
+    pub log_excerpt: Option<String>,
     pub log_truncated: bool,
     pub log_total_bytes: usize,
 }
@@ -1378,7 +1454,11 @@ impl From<FailedJobSummary> for PyFailedJobSummary {
         Self {
             job: f.job.into(),
             failed_steps: f.failed_steps,
-            log_tail: f.log_tail,
+            runner_failed: f.runner_failed,
+            annotations: f.annotations.into_iter().map(Into::into).collect(),
+            failed_tests: f.failed_tests,
+            skipped_failed_tests: f.skipped_failed_tests,
+            log_excerpt: f.log_excerpt,
             log_truncated: f.log_truncated,
             log_total_bytes: f.log_total_bytes,
         }
@@ -1650,6 +1730,8 @@ pub fn register_models(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEventPage>()?;
     m.add_class::<PyWorkflowJob>()?;
     m.add_class::<PyWorkflowStep>()?;
+    m.add_class::<PyJobAnnotation>()?;
+    m.add_class::<PyDispatchedRun>()?;
     m.add_class::<PyLanguageStats>()?;
     m.add_class::<PyRateLimit>()?;
     m.add_class::<PyStatusCheck>()?;
