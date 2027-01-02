@@ -69,7 +69,8 @@ export declare class Repository {
   listWorkflowRuns(options?: JsListWorkflowRunsOptions | undefined | null): Promise<Array<JsWorkflowRun>>
   listWorkflowJobs(runId: string): Promise<Array<JsWorkflowJob>>
   getJobLogs(jobId: string): Promise<string>
-  dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<void>
+  listJobAnnotations(jobId: string): Promise<Array<JsJobAnnotation>>
+  dispatchWorkflow(input: JsDispatchWorkflowInput): Promise<JsDispatchedRun>
   rerunWorkflowRun(runId: string, failedOnly?: boolean | undefined | null): Promise<void>
   cancelWorkflowRun(runId: string): Promise<void>
   listWorkflowArtifacts(runId: string): Promise<Array<JsWorkflowArtifact>>
@@ -180,6 +181,8 @@ export interface JsCiTriage {
 export interface JsCiTriageOptions {
   runId?: string
   branch?: string
+  /** Log slicing mode: `"error"` (default: 50 lines / 8 KiB) or `"tail"` (200 lines / 16 KiB). */
+  logMode?: string
   maxFailedJobs?: number
   maxLogBytesPerJob?: number
   maxLogLinesPerJob?: number
@@ -352,6 +355,11 @@ export interface JsDiffFile {
   patch?: string
 }
 
+export interface JsDispatchedRun {
+  runId?: string
+  url?: string
+}
+
 export interface JsDispatchWorkflowInput {
   workflowId: string
   gitRef?: string
@@ -374,7 +382,11 @@ export interface JsEventPage {
 export interface JsFailedJobSummary {
   job: JsWorkflowJob
   failedSteps: Array<string>
-  logTail?: string
+  runnerFailed: boolean
+  annotations: Array<JsJobAnnotation>
+  failedTests: Array<string>
+  skippedFailedTests: number
+  logExcerpt?: string
   logTruncated: boolean
   logTotalBytes: number
 }
@@ -436,6 +448,15 @@ export interface JsIssueBrief {
   updatedAt?: string
   url?: string
   visibility?: string
+}
+
+export interface JsJobAnnotation {
+  path?: string
+  startLine?: number
+  endLine?: number
+  level?: string
+  title?: string
+  message: string
 }
 
 export interface JsLabel {
@@ -864,6 +885,8 @@ export interface JsWorkflowStep {
   status: string
   conclusion?: string
   number?: number
+  startedAt?: string
+  completedAt?: string
 }
 
 export interface JsWorkspaceBrief {

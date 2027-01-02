@@ -239,7 +239,10 @@ async fn gitlab_ci_loop_and_labels_milestones() {
 
     Mock::given(method("POST"))
         .and(path("/api/v4/projects/org%2Fsub%2Fapp/pipeline"))
-        .respond_with(ResponseTemplate::new(201))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 502,
+            "web_url": "https://gitlab.com/org/sub/app/-/pipelines/502"
+        })))
         .mount(&server)
         .await;
 
@@ -308,13 +311,26 @@ async fn gitlab_ci_loop_and_labels_milestones() {
     let trace = repo.get_job_logs("9001").await.unwrap();
     assert!(trace.contains("E0308"));
 
-    repo.dispatch_workflow(&DispatchWorkflow {
-        workflow_id: "default".into(),
-        git_ref: "main".into(),
-        inputs: BTreeMap::new(),
-    })
-    .await
-    .unwrap();
+    let dispatched = repo
+        .dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "default".into(),
+            git_ref: "main".into(),
+            inputs: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dispatched.run_id.as_deref(), Some("502"));
+    assert_eq!(
+        dispatched.url.as_deref(),
+        Some("https://gitlab.com/org/sub/app/-/pipelines/502")
+    );
+    assert!(matches!(
+        repo.list_job_annotations("9001").await,
+        Err(Error::NotSupported {
+            feature: "job_annotations",
+            forge: ForgeKind::GitLab
+        })
+    ));
     repo.rerun_workflow_run("501", false).await.unwrap();
     repo.cancel_workflow_run("501").await.unwrap();
 

@@ -8,14 +8,16 @@
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-#[cfg(feature = "local")]
-use crate::error::Error;
-use crate::error::Result;
+use crate::ci_evidence::{
+    CiLogMode, DEFAULT_ERROR_LOG_BYTES_PER_JOB, DEFAULT_ERROR_LOG_LINES_PER_JOB, excerpt_log,
+    extract_failed_tests, filter_annotations, is_runner_failed,
+};
+use crate::error::{Error, Result};
 #[cfg(any(feature = "local", all(test, feature = "github")))]
 use crate::model::CommitStatusState;
 use crate::model::{
-    CommitStatus, DiffFile, ListWorkflowRunsOpts, PullRequest, ReviewThread, WorkflowJob,
-    WorkflowRun, WorkspaceStatus,
+    CommitStatus, DiffFile, JobAnnotation, ListWorkflowRunsOpts, PullRequest, ReviewThread,
+    WorkflowJob, WorkflowRun, WorkspaceStatus,
 };
 use crate::repository::Repository;
 #[cfg(feature = "local")]
@@ -69,6 +71,10 @@ pub struct PrContext {
     pub warnings: Vec<String>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Options for [`Repository::ci_triage`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -77,14 +83,36 @@ pub struct CiTriageOpts {
     pub run_id: Option<String>,
     /// Branch filter used when `run_id` is `None`.
     pub branch: Option<String>,
+    /// How each failing job's log is sliced (`error` default: 50 lines / 8 KiB around the first
+    /// failed step's error; `tail`: 200 lines / 16 KiB from the end).
+    #[serde(default)]
+    pub log_mode: CiLogMode,
     /// Maximum number of failing jobs whose logs are fetched concurrently (default: `5`).
     pub max_failed_jobs: usize,
-    /// Maximum bytes kept from the tail of each failing job's log (default: 16 KiB).
-    pub max_log_bytes_per_job: usize,
-    /// Maximum lines kept from the tail of each failing job's log (default: `200`).
-    pub max_log_lines_per_job: usize,
-    /// Strip ANSI escape codes from log tails (default: `true`).
+    /// Override byte budget per failing job log (default: 8 KiB in `error` mode, 16 KiB in `tail` mode).
+    pub max_log_bytes_per_job: Option<usize>,
+    /// Override line budget per failing job log (default: 50 in `error` mode, 200 in `tail` mode).
+    pub max_log_lines_per_job: Option<usize>,
+    /// Strip ANSI escape codes from log excerpts (default: `true`).
     pub strip_ansi: bool,
+}
+
+impl CiTriageOpts {
+    /// Resolved byte limit for each job's log excerpt, respecting explicit overrides and mode defaults.
+    pub fn effective_max_log_bytes(&self) -> usize {
+        self.max_log_bytes_per_job.unwrap_or(match self.log_mode {
+            CiLogMode::Error => DEFAULT_ERROR_LOG_BYTES_PER_JOB,
+            CiLogMode::Tail => DEFAULT_LOG_BYTES_PER_JOB,
+        })
+    }
+
+    /// Resolved line limit for each job's log excerpt, respecting explicit overrides and mode defaults.
+    pub fn effective_max_log_lines(&self) -> usize {
+        self.max_log_lines_per_job.unwrap_or(match self.log_mode {
+            CiLogMode::Error => DEFAULT_ERROR_LOG_LINES_PER_JOB,
+            CiLogMode::Tail => DEFAULT_LOG_LINES_PER_JOB,
+        })
+    }
 }
 
 impl Default for CiTriageOpts {
@@ -92,21 +120,33 @@ impl Default for CiTriageOpts {
         Self {
             run_id: None,
             branch: None,
+            log_mode: CiLogMode::Error,
             max_failed_jobs: DEFAULT_MAX_FAILED_JOBS,
-            max_log_bytes_per_job: DEFAULT_LOG_BYTES_PER_JOB,
-            max_log_lines_per_job: DEFAULT_LOG_LINES_PER_JOB,
+            max_log_bytes_per_job: None,
+            max_log_lines_per_job: None,
             strip_ansi: true,
         }
     }
 }
 
-/// Failing CI job paired with its failed step names and trimmed log tail.
+/// Failing CI job paired with its failed step names, structured evidence, and log excerpt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FailedJobSummary {
     pub job: WorkflowJob,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_steps: Vec<String>,
-    pub log_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_failed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<JobAnnotation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_tests: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_failed_tests: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log_truncated: bool,
     pub log_total_bytes: usize,
 }
@@ -118,8 +158,11 @@ pub struct CiTriage {
     pub run: Option<WorkflowRun>,
     pub total_jobs: usize,
     pub failed_job_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_jobs: Vec<FailedJobSummary>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_failed_jobs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
@@ -131,10 +174,10 @@ pub struct WorkspaceBriefOpts {
     pub include_ci_triage: bool,
     /// Maximum failing jobs to fetch logs for if CI is failing (default: `3`).
     pub max_failed_jobs: usize,
-    /// Maximum bytes kept per failing job log (default: 8 KiB).
-    pub max_log_bytes_per_job: usize,
-    /// Maximum lines kept per failing job log (default: `120`).
-    pub max_log_lines_per_job: usize,
+    /// Optional byte limit per failing job log (defaults to `CiTriageOpts`'s mode default).
+    pub max_log_bytes_per_job: Option<usize>,
+    /// Optional line limit per failing job log (defaults to `CiTriageOpts`'s mode default).
+    pub max_log_lines_per_job: Option<usize>,
 }
 
 impl Default for WorkspaceBriefOpts {
@@ -142,8 +185,8 @@ impl Default for WorkspaceBriefOpts {
         Self {
             include_ci_triage: true,
             max_failed_jobs: 3,
-            max_log_bytes_per_job: 8 * 1024,
-            max_log_lines_per_job: 120,
+            max_log_bytes_per_job: None,
+            max_log_lines_per_job: None,
         }
     }
 }
@@ -306,7 +349,7 @@ pub fn truncate_utf8_prefix(raw: &str, max_bytes: usize) -> (String, bool, usize
     (snapped.to_string(), true, total_bytes)
 }
 
-fn is_failed_outcome(status: &str, conclusion: Option<&str>) -> bool {
+pub(crate) fn is_failed_outcome(status: &str, conclusion: Option<&str>) -> bool {
     let failed_word = |s: &str| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
@@ -440,8 +483,24 @@ impl Repository {
         self.triage_run(run, opts).await
     }
 
-    async fn triage_run(&self, run: WorkflowRun, opts: &CiTriageOpts) -> Result<CiTriage> {
-        let jobs = self.list_workflow_jobs(&run.id).await?;
+    /// Triage an already-fetched [`WorkflowRun`] without requesting the run record again.
+    pub async fn triage_run(&self, run: WorkflowRun, opts: &CiTriageOpts) -> Result<CiTriage> {
+        let jobs = match self.list_workflow_jobs(&run.id).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                return Ok(CiTriage {
+                    warnings: vec![format!(
+                        "workflow jobs unavailable for run '{}': {e}",
+                        run.id
+                    )],
+                    run: Some(run),
+                    total_jobs: 0,
+                    failed_job_count: 0,
+                    failed_jobs: Vec::new(),
+                    skipped_failed_jobs: 0,
+                });
+            }
+        };
         let total_jobs = jobs.len();
         let all_failed: Vec<WorkflowJob> = jobs
             .into_iter()
@@ -453,12 +512,14 @@ impl Repository {
         let selected: Vec<WorkflowJob> = all_failed.into_iter().take(cap).collect();
         let skipped_failed_jobs = failed_job_count.saturating_sub(selected.len());
 
+        let log_mode = opts.log_mode;
+        let max_lines = opts.effective_max_log_lines();
+        let max_bytes = opts.effective_max_log_bytes();
+        let strip_ansi = opts.strip_ansi;
+
         let mut join_set = JoinSet::new();
         for (idx, job) in selected.into_iter().enumerate() {
             let repo = self.clone();
-            let max_lines = opts.max_log_lines_per_job;
-            let max_bytes = opts.max_log_bytes_per_job;
-            let strip_ansi = opts.strip_ansi;
             join_set.spawn(async move {
                 let failed_steps: Vec<String> = job
                     .steps
@@ -466,32 +527,68 @@ impl Repository {
                     .filter(|s| is_failed_outcome(&s.status, s.conclusion.as_deref()))
                     .map(|s| s.name.clone())
                     .collect();
-                let log_res = repo.get_job_logs(&job.id).await;
-                let (log_tail, log_truncated, log_total_bytes, warn) = match log_res {
-                    Ok(raw) => {
-                        let (tail, trunc, total) = tail_log(&raw, max_lines, max_bytes, strip_ansi);
-                        (Some(tail), trunc, total, None)
+
+                let (log_res, ann_res) = tokio::join!(
+                    repo.get_job_logs(&job.id),
+                    repo.list_job_annotations(&job.id),
+                );
+
+                let mut job_warnings = Vec::new();
+                let raw_annotations = match ann_res {
+                    Ok(anns) => anns,
+                    Err(Error::NotSupported { .. }) => Vec::new(),
+                    Err(e) => {
+                        job_warnings.push(format!(
+                            "annotations unavailable for job '{}' ({}): {e}",
+                            job.name, job.id
+                        ));
+                        Vec::new()
                     }
-                    Err(e) => (
-                        None,
-                        false,
-                        0,
-                        Some(format!(
+                };
+
+                let raw_log = match log_res {
+                    Ok(raw) => Some(raw),
+                    Err(e) => {
+                        job_warnings.push(format!(
                             "logs unavailable for job '{}' ({}): {e}",
                             job.name, job.id
-                        )),
-                    ),
+                        ));
+                        None
+                    }
                 };
+
+                let runner_failed = is_runner_failed(&job, &raw_annotations, raw_log.as_deref());
+                let (failed_tests, skipped_failed_tests) =
+                    extract_failed_tests(&raw_annotations, raw_log.as_deref());
+                let annotations = filter_annotations(raw_annotations);
+
+                let (log_excerpt, log_truncated, log_total_bytes) = match raw_log.as_deref() {
+                    Some(raw) => {
+                        let (excerpt, trunc, total) = match log_mode {
+                            CiLogMode::Error => {
+                                excerpt_log(raw, &job.steps, max_lines, max_bytes, strip_ansi)
+                            }
+                            CiLogMode::Tail => tail_log(raw, max_lines, max_bytes, strip_ansi),
+                        };
+                        (Some(excerpt), trunc, total)
+                    }
+                    None => (None, false, 0),
+                };
+
                 (
                     idx,
                     FailedJobSummary {
                         job,
                         failed_steps,
-                        log_tail,
+                        runner_failed,
+                        annotations,
+                        failed_tests,
+                        skipped_failed_tests,
+                        log_excerpt,
                         log_truncated,
                         log_total_bytes,
                     },
-                    warn,
+                    job_warnings,
                 )
             });
         }
@@ -500,10 +597,8 @@ impl Repository {
         let mut warnings = Vec::new();
         while let Some(res) = join_set.join_next().await {
             match res {
-                Ok((idx, summary, warn)) => {
-                    if let Some(w) = warn {
-                        warnings.push(w);
-                    }
+                Ok((idx, summary, job_warnings)) => {
+                    warnings.extend(job_warnings);
                     indexed.push((idx, summary));
                 }
                 Err(e) => warnings.push(format!("job log fetch task failed: {e}")),
@@ -586,11 +681,16 @@ async fn triage_commit(
         .filter_map(|run| Some((rank(run)?, run)))
         .collect();
     suspects.sort_by_key(|(rank, _)| *rank);
-    let mut without_failure = None;
+    let mut without_failure: Option<CiTriage> = None;
+    let mut skipped_warnings: Vec<String> = Vec::new();
     for &(_, run) in suspects.iter().take(TRIAGED_RUNS) {
         let triage = remote.triage_run(run.clone(), opts).await?;
         if triage.failed_job_count == 0 {
-            without_failure.get_or_insert(triage);
+            if without_failure.is_none() {
+                without_failure = Some(triage);
+            } else {
+                skipped_warnings.extend(triage.warnings);
+            }
             continue;
         }
         let others: Vec<String> = suspects
@@ -599,6 +699,10 @@ async fn triage_commit(
             .map(|(_, other)| format!("{} ({})", other.name, other.id))
             .collect();
         let mut warnings = Vec::new();
+        if let Some(prev) = without_failure {
+            warnings.extend(prev.warnings);
+        }
+        warnings.extend(skipped_warnings);
         if !others.is_empty() {
             let others = others.join(", ");
             warnings.push(format!(
@@ -622,7 +726,8 @@ async fn triage_commit(
     if !failing.is_empty() {
         warning.push_str(&format!("; the failing checks are: {}", failing.join(", ")));
     }
-    Ok((without_failure, vec![warning]))
+    skipped_warnings.push(warning);
+    Ok((without_failure, skipped_warnings))
 }
 
 #[cfg(feature = "local")]
@@ -984,7 +1089,7 @@ mod tests {
             .ci_triage(&CiTriageOpts {
                 branch: Some("feat/fix".into()),
                 max_failed_jobs: 5,
-                max_log_lines_per_job: 2,
+                max_log_lines_per_job: Some(2),
                 ..Default::default()
             })
             .await
@@ -996,13 +1101,18 @@ mod tests {
         assert_eq!(triage.failed_jobs[0].job.name, "test-linux");
         assert_eq!(triage.failed_jobs[0].failed_steps, vec!["cargo test"]);
         assert_eq!(
-            triage.failed_jobs[0].log_tail.as_deref(),
-            Some("line3\nerror[E0308]: mismatched types\n")
+            triage.failed_jobs[0].log_excerpt.as_deref(),
+            Some("line3\nerror[E0308]: mismatched types")
         );
         assert!(triage.failed_jobs[0].log_truncated);
         // Second failing job had 404 logs -> degraded cleanly into warnings
-        assert!(triage.failed_jobs[1].log_tail.is_none());
-        assert_eq!(triage.warnings.len(), 1);
+        assert!(triage.failed_jobs[1].log_excerpt.is_none());
+        assert!(
+            triage
+                .warnings
+                .iter()
+                .any(|w| w.contains("logs unavailable for job"))
+        );
     }
 
     /// Open a mocked pull request 7 with the given `head` and return its context.
@@ -1243,8 +1353,8 @@ mod tests {
         assert_eq!(triage.failed_jobs.len(), 1);
         assert_eq!(triage.failed_jobs[0].failed_steps, vec!["clippy"]);
         assert_eq!(
-            triage.failed_jobs[0].log_tail.as_deref(),
-            Some("warning: unused variable\n")
+            triage.failed_jobs[0].log_excerpt.as_deref(),
+            Some("warning: unused variable")
         );
     }
 
@@ -1367,5 +1477,338 @@ mod tests {
         assert_eq!(strip_ansi_codes("\x1bé"), "é");
         assert_eq!(strip_ansi_codes("\x1b(é"), "é");
         assert_eq!(strip_ansi_codes("ok\x1b[31mred\x1b[0m café"), "okred café");
+    }
+
+    #[test]
+    fn ci_triage_opts_mode_defaults_and_overrides() {
+        let err_default = CiTriageOpts::default();
+        assert_eq!(err_default.log_mode, CiLogMode::Error);
+        assert_eq!(err_default.effective_max_log_lines(), 50);
+        assert_eq!(err_default.effective_max_log_bytes(), 8 * 1024);
+
+        let tail_default = CiTriageOpts {
+            log_mode: CiLogMode::Tail,
+            ..Default::default()
+        };
+        assert_eq!(tail_default.effective_max_log_lines(), 200);
+        assert_eq!(tail_default.effective_max_log_bytes(), 16 * 1024);
+
+        let custom = CiTriageOpts {
+            log_mode: CiLogMode::Error,
+            max_log_lines_per_job: Some(12),
+            max_log_bytes_per_job: Some(512),
+            ..Default::default()
+        };
+        assert_eq!(custom.effective_max_log_lines(), 12);
+        assert_eq!(custom.effective_max_log_bytes(), 512);
+    }
+
+    #[cfg(feature = "github")]
+    #[tokio::test]
+    async fn github_dispatch_returns_run_details_and_triage_extracts_evidence() {
+        use crate::{ClientOptions, DispatchWorkflow, open};
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/o/r/actions/workflows/ci.yml/dispatches"))
+            .and(body_json(serde_json::json!({
+                "ref": "main",
+                "return_run_details": true
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_run_id": 98765,
+                "run_url": "https://api.github.com/repos/o/r/actions/runs/98765",
+                "html_url": "https://github.com/o/r/actions/runs/98765"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/98765"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 98765,
+                "workflow_id": 1,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "failure",
+                "head_branch": "main"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/98765/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{
+                    "id": 501,
+                    "run_id": 98765,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "runner_name": "GitHub Actions 1",
+                    "started_at": "2027-01-01T10:00:00Z",
+                    "completed_at": "2027-01-01T10:00:10Z",
+                    "steps": [
+                        {
+                            "name": "Set up job",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "number": 1,
+                            "started_at": "2027-01-01T10:00:00Z",
+                            "completed_at": "2027-01-01T10:00:01Z"
+                        },
+                        {
+                            "name": "Run tests",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "number": 2,
+                            "started_at": "2027-01-01T10:00:01Z",
+                            "completed_at": "2027-01-01T10:00:08Z"
+                        }
+                    ]
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/check-runs/501/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {
+                    "path": ".github",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "annotation_level": "warning",
+                    "title": "",
+                    "message": "The ubuntu-latest label will migrate to Ubuntu 24.04"
+                },
+                {
+                    "path": ".github",
+                    "start_line": 2,
+                    "end_line": 2,
+                    "annotation_level": "failure",
+                    "title": "",
+                    "message": "Process completed with exit code 1."
+                },
+                {
+                    "path": "src/lib.rs",
+                    "start_line": 42,
+                    "end_line": 42,
+                    "annotation_level": "failure",
+                    "title": "clippy",
+                    "message": "unused variable `x`"
+                }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/jobs/501/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
+                "2027-01-01T10:00:05.000Z test math::adds ... FAILED\n",
+                "2027-01-01T10:00:07.500Z ##[error]Process completed with exit code 1.\n",
+                "2027-01-01T10:00:08.000Z Post job cleanup.\n",
+                "2027-01-01T10:00:09.000Z cleanup done\n"
+            )))
+            .mount(&server)
+            .await;
+
+        let repo = open(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t"),
+        )
+        .unwrap();
+
+        let dispatched = repo
+            .dispatch_workflow(&DispatchWorkflow {
+                workflow_id: "ci.yml".into(),
+                git_ref: "main".into(),
+                inputs: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(dispatched.run_id.as_deref(), Some("98765"));
+        assert_eq!(
+            dispatched.url.as_deref(),
+            Some("https://github.com/o/r/actions/runs/98765")
+        );
+
+        let triage = repo
+            .ci_triage(&CiTriageOpts {
+                run_id: dispatched.run_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(triage.warnings.is_empty());
+        let fj = &triage.failed_jobs[0];
+        assert!(!fj.runner_failed);
+        assert_eq!(fj.annotations.len(), 1);
+        assert_eq!(fj.annotations[0].message, "unused variable `x`");
+        assert_eq!(fj.failed_tests, vec!["math::adds"]);
+        assert_eq!(fj.skipped_failed_tests, 0);
+        assert_eq!(
+            fj.log_excerpt.as_deref(),
+            Some("test math::adds ... FAILED\n##[error]Process completed with exit code 1.")
+        );
+
+        // Serialized JSON omits `false`, empty lists, and zero `skipped_failed_tests`.
+        let json = serde_json::to_value(&triage).unwrap();
+        assert!(json.get("warnings").is_none());
+        assert!(json.get("skipped_failed_jobs").is_none());
+        assert!(json["failed_jobs"][0].get("runner_failed").is_none());
+        assert!(json["failed_jobs"][0].get("skipped_failed_tests").is_none());
+    }
+
+    #[cfg(feature = "gitlab")]
+    #[tokio::test]
+    async fn gitlab_triage_skips_unsupported_annotations_without_warning() {
+        use crate::{ClientOptions, open};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fapp/pipelines/77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 77,
+                "status": "failed",
+                "ref": "main"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fapp/pipelines/77/jobs"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "id": 808,
+                    "name": "cargo-test",
+                    "status": "failed",
+                    "runner": { "description": "shared-linux" },
+                    "started_at": "2027-01-01T10:00:00Z"
+                }])),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/projects/org%2Fapp/jobs/808/trace"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "test unit::bad ... FAILED\nERROR: Job failed: exit code 1\ncleaning up\n",
+            ))
+            .mount(&server)
+            .await;
+
+        let repo = open(
+            "https://gitlab.com/org/app",
+            ClientOptions::default()
+                .with_base_url(format!("{}/api/v4", server.uri()))
+                .with_token("gltok"),
+        )
+        .unwrap();
+
+        let triage = repo
+            .ci_triage(&CiTriageOpts {
+                run_id: Some("77".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(triage.warnings.is_empty(), "{:?}", triage.warnings);
+        let fj = &triage.failed_jobs[0];
+        assert!(!fj.runner_failed);
+        assert!(fj.annotations.is_empty());
+        assert_eq!(fj.failed_tests, vec!["unit::bad"]);
+        assert_eq!(
+            fj.log_excerpt.as_deref(),
+            Some("test unit::bad ... FAILED\nERROR: Job failed: exit code 1")
+        );
+    }
+
+    #[cfg(all(feature = "github", feature = "local"))]
+    #[tokio::test]
+    async fn triage_commit_keeps_warnings_from_earlier_candidate_when_later_run_has_failed_jobs() {
+        use crate::{ClientOptions, StatusCheck};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [
+                    { "id": 10, "workflow_id": 1, "name": "wf10", "head_sha": "c1", "status": "completed", "conclusion": "failure", "head_branch": "dev" },
+                    { "id": 11, "workflow_id": 2, "name": "wf11", "head_sha": "c1", "status": "completed", "conclusion": "failure", "head_branch": "dev" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        // First candidate fails to list jobs -> returns 0 failed jobs + warning.
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/10/jobs"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        // Second candidate succeeds with a failed job.
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/11/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{ "id": 110, "run_id": 11, "name": "test", "status": "completed", "conclusion": "failure" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/jobs/110/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("boom\n"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/check-runs/110/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open_url(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t")
+                .with_max_retries(0),
+        )
+        .unwrap();
+        let red = CommitStatus {
+            sha: "c1".into(),
+            state: CommitStatusState::Failure,
+            checks: vec![StatusCheck {
+                context: "ci".into(),
+                state: CommitStatusState::Failure,
+                description: None,
+                target_url: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        };
+        let (triage, warnings) = triage_commit(
+            &repo,
+            &red,
+            "c1",
+            &CiTriageOpts {
+                branch: Some("dev".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(triage.unwrap().run.unwrap().id, "11");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("workflow jobs unavailable for run '10'")),
+            "{warnings:?}"
+        );
     }
 }

@@ -65,7 +65,7 @@ pub(super) struct AzLinks {
     pub badge: Option<AzHref>,
 }
 
-fn href(link: Option<AzHref>) -> Option<String> {
+pub(super) fn href(link: Option<AzHref>) -> Option<String> {
     link.and_then(|l| l.href).filter(|h| !h.is_empty())
 }
 
@@ -955,6 +955,8 @@ impl AzTimeline {
                             status,
                             conclusion,
                             number: s.order,
+                            started_at: s.start_time,
+                            completed_at: s.finish_time,
                         }
                     })
                     .collect(),

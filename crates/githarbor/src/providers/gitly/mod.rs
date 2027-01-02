@@ -12,8 +12,8 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    DispatchedRun, FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts,
     MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
     Reaction, Release, RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
@@ -714,7 +714,7 @@ impl ForgeRepository for GitlyRepository {
         Err(not_supported("workflows"))
     }
 
-    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<DispatchedRun> {
         Err(not_supported("workflows"))
     }
 

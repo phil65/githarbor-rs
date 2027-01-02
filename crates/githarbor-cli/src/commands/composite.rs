@@ -85,6 +85,7 @@ pub(crate) async fn run_composite_commands(cli: &Cli) -> Result<bool, Box<dyn st
         CompositeCommand::CiTriage {
             run_id,
             branch,
+            log_mode,
             max_jobs,
             max_log_bytes,
             max_log_lines,
@@ -94,17 +95,14 @@ pub(crate) async fn run_composite_commands(cli: &Cli) -> Result<bool, Box<dyn st
             let mut opts = CiTriageOpts {
                 run_id: run_id.clone(),
                 branch: branch.clone(),
+                log_mode: (*log_mode).into(),
+                max_log_bytes_per_job: *max_log_bytes,
+                max_log_lines_per_job: *max_log_lines,
                 strip_ansi: !*keep_ansi,
                 ..Default::default()
             };
             if let Some(n) = max_jobs {
                 opts.max_failed_jobs = *n;
-            }
-            if let Some(b) = max_log_bytes {
-                opts.max_log_bytes_per_job = *b;
-            }
-            if let Some(l) = max_log_lines {
-                opts.max_log_lines_per_job = *l;
             }
             let triage = open_repo(repo, cli).await?.ci_triage(&opts).await?;
             if as_json {
@@ -126,12 +124,44 @@ pub(crate) async fn run_composite_commands(cli: &Cli) -> Result<bool, Box<dyn st
                         fj.job.id,
                         fj.failed_steps.join(", ")
                     );
-                    if let Some(ref tail) = fj.log_tail {
-                        if fj.log_truncated {
-                            println!("... (showing tail of {} bytes) ...", fj.log_total_bytes);
+                    if fj.runner_failed {
+                        println!("runner_failed: true");
+                    }
+                    if !fj.failed_tests.is_empty() {
+                        print!(
+                            "failed_tests ({}): {}",
+                            fj.failed_tests.len(),
+                            fj.failed_tests.join(", ")
+                        );
+                        if fj.skipped_failed_tests > 0 {
+                            print!(" (+{} more)", fj.skipped_failed_tests);
                         }
-                        crate::output::log(tail);
-                        if !tail.ends_with('\n') {
+                        println!();
+                    }
+                    for ann in &fj.annotations {
+                        let lvl = ann.level.as_deref().unwrap_or("info");
+                        let loc = match (ann.path.as_deref(), ann.start_line) {
+                            (Some(p), Some(l)) => format!("{p}:{l}"),
+                            (Some(p), None) => p.to_string(),
+                            _ => String::new(),
+                        };
+                        let title = ann.title.as_deref().unwrap_or("");
+                        if loc.is_empty() && title.is_empty() {
+                            println!("  [{lvl}] {}", ann.message);
+                        } else if title.is_empty() {
+                            println!("  [{lvl}] {loc}: {}", ann.message);
+                        } else if loc.is_empty() {
+                            println!("  [{lvl}] {title}: {}", ann.message);
+                        } else {
+                            println!("  [{lvl}] {loc} ({title}): {}", ann.message);
+                        }
+                    }
+                    if let Some(ref excerpt) = fj.log_excerpt {
+                        if fj.log_truncated {
+                            println!("... (showing excerpt of {} bytes) ...", fj.log_total_bytes);
+                        }
+                        crate::output::log(excerpt);
+                        if !excerpt.ends_with('\n') {
                             println!();
                         }
                     }

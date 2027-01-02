@@ -2,14 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use githarbor::{
-    CiTriageOpts, CommitFiles, ContributorSort, CreateIssue, CreateLabel, CreateMilestone,
-    CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DispatchWorkflow, DownloadOpts, EventKind, FileChange, GetLatestReleaseOpts,
-    IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListRepoSummariesOpts,
-    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Owner, PollEventsOpts, PrContextOpts,
-    PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest, UploadReleaseAsset,
+    CiLogMode, CiTriageOpts, CommitFiles, ContributorSort, CreateIssue, CreateLabel,
+    CreateMilestone, CreatePullRequest, CreatePullRequestFromDiff, CreatePullRequestReviewComment,
+    CreateRelease, CreateRepoRequest, DispatchWorkflow, DownloadOpts, EventKind, FileChange,
+    GetLatestReleaseOpts, IssueState, IssueStateFilter, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListRepoSummariesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Owner,
+    PollEventsOpts, PrContextOpts, PullRequestStateFilter, Repository, ReviewEvent, SearchCodeOpts,
+    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, UpdateIssue, UpdatePullRequest,
+    UploadReleaseAsset,
 };
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -17,10 +18,11 @@ use pyo3::pybacked::PyBackedBytes;
 use crate::error::err_to_py;
 use crate::model::{
     PyAsset, PyBranch, PyCapabilities, PyCiTriage, PyCodeSearchResult, PyComment, PyCommit,
-    PyCommitStatus, PyCompareResult, PyDiffFile, PyEventPage, PyFileContent, PyFileEntry, PyIssue,
-    PyLabel, PyLanguageStats, PyMilestone, PyPrContext, PyPullRequest, PyRateLimit, PyReaction,
-    PyRelease, PyRepoInfo, PyRepoSummary, PyReviewLineComment, PyReviewThread, PyTag, PyUser,
-    PyWorkflow, PyWorkflowArtifact, PyWorkflowJob, PyWorkflowRun, json_to_py,
+    PyCommitStatus, PyCompareResult, PyDiffFile, PyDispatchedRun, PyEventPage, PyFileContent,
+    PyFileEntry, PyIssue, PyJobAnnotation, PyLabel, PyLanguageStats, PyMilestone, PyPrContext,
+    PyPullRequest, PyRateLimit, PyReaction, PyRelease, PyRepoInfo, PyRepoSummary,
+    PyReviewLineComment, PyReviewThread, PyTag, PyUser, PyWorkflow, PyWorkflowArtifact,
+    PyWorkflowJob, PyWorkflowRun, json_to_py,
 };
 
 #[derive(FromPyObject)]
@@ -1030,6 +1032,24 @@ impl PyRepository {
         })
     }
 
+    fn list_job_annotations<'py>(
+        &self,
+        py: Python<'py>,
+        job_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repo = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let anns = repo
+                .list_job_annotations(&job_id)
+                .await
+                .map_err(err_to_py)?;
+            Ok(anns
+                .into_iter()
+                .map(PyJobAnnotation::from)
+                .collect::<Vec<_>>())
+        })
+    }
+
     #[pyo3(signature = (workflow_id, git_ref = "main", *, inputs = None))]
     fn dispatch_workflow<'py>(
         &self,
@@ -1047,7 +1067,10 @@ impl PyRepository {
                 .unwrap_or_default(),
         };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            repo.dispatch_workflow(&req).await.map_err(err_to_py)
+            repo.dispatch_workflow(&req)
+                .await
+                .map(PyDispatchedRun::from)
+                .map_err(err_to_py)
         })
     }
 
@@ -1506,32 +1529,39 @@ impl PyRepository {
         })
     }
 
-    #[pyo3(signature = (*, run_id = None, branch = None, max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
+    #[pyo3(signature = (*, run_id = None, branch = None, log_mode = "error", max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
     #[allow(clippy::too_many_arguments)]
     fn ci_triage<'py>(
         &self,
         py: Python<'py>,
         run_id: Option<String>,
         branch: Option<String>,
+        log_mode: &str,
         max_failed_jobs: Option<usize>,
         max_log_bytes_per_job: Option<usize>,
         max_log_lines_per_job: Option<usize>,
         strip_ansi: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let log_mode = match log_mode {
+            "error" => CiLogMode::Error,
+            "tail" => CiLogMode::Tail,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown log_mode '{other}' (expected 'error' or 'tail')"
+                )));
+            }
+        };
         let mut opts = CiTriageOpts {
             run_id,
             branch,
+            log_mode,
+            max_log_bytes_per_job,
+            max_log_lines_per_job,
             strip_ansi,
             ..Default::default()
         };
         if let Some(n) = max_failed_jobs {
             opts.max_failed_jobs = n;
-        }
-        if let Some(b) = max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b;
-        }
-        if let Some(l) = max_log_lines_per_job {
-            opts.max_log_lines_per_job = l;
         }
         let repo = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

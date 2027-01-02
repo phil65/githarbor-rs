@@ -201,7 +201,30 @@ beforeAll(() => {
         req.method === "GET" &&
         url.pathname === "/repos/phil65/githarbor/actions/jobs/9001/logs"
       ) {
-        return new Response("FAIL test/foo.test.ts\n");
+        return new Response("(fail) suite > adds numbers [1.2ms]\n##[error]Process completed with exit code 1.\n");
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/repos/phil65/githarbor/check-runs/9001/annotations"
+      ) {
+        return Response.json([
+          {
+            path: ".github",
+            start_line: 1,
+            end_line: 1,
+            annotation_level: "failure",
+            title: "",
+            message: "Process completed with exit code 1.",
+          },
+          {
+            path: "src/lib.rs",
+            start_line: 10,
+            end_line: 10,
+            annotation_level: "failure",
+            title: "clippy",
+            message: "unused variable",
+          },
+        ]);
       }
       if (
         req.method === "GET" &&
@@ -219,8 +242,16 @@ beforeAll(() => {
       }
       if (
         req.method === "POST" &&
-        (url.pathname === "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches" ||
-          url.pathname === "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs" ||
+        url.pathname === "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches"
+      ) {
+        return Response.json({
+          workflow_run_id: 502,
+          html_url: "https://github.com/phil65/githarbor/actions/runs/502",
+        });
+      }
+      if (
+        req.method === "POST" &&
+        (url.pathname === "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs" ||
           url.pathname === "/repos/phil65/githarbor/actions/runs/501/cancel")
       ) {
         return new Response(null, { status: 204 });
@@ -641,7 +672,10 @@ describe("githarbor-napi", () => {
     expect(jobs[0]!.steps[0]!.name).toBe("bun test");
 
     const logs = await repo.getJobLogs("9001");
-    expect(logs).toContain("FAIL test/foo.test.ts");
+    expect(logs).toContain("(fail) suite > adds numbers");
+    const anns = await repo.listJobAnnotations("9001");
+    expect(anns.length).toBe(2);
+    expect(anns[1]!.path).toBe("src/lib.rs");
 
     const artifacts = await repo.listWorkflowArtifacts("501");
     expect(artifacts.length).toBe(1);
@@ -649,11 +683,13 @@ describe("githarbor-napi", () => {
     const zipBytes = await repo.downloadWorkflowArtifact("777");
     expect(zipBytes.toString("utf8")).toBe("zipbin");
 
-    await repo.dispatchWorkflow({
+    const dispatched = await repo.dispatchWorkflow({
       workflowId: "ci.yml",
       gitRef: "main",
       inputs: { env: "staging" },
     });
+    expect(dispatched.runId).toBe("502");
+    expect(dispatched.url).toBe("https://github.com/phil65/githarbor/actions/runs/502");
     await repo.rerunWorkflowRun("501", true);
     await repo.cancelWorkflowRun("501");
 
@@ -709,11 +745,14 @@ describe("githarbor-napi", () => {
     expect(reply.id).toBe("701");
     await repo.resolvePrReviewThread(7, "PRRT_1", true);
 
-    const triage = await repo.ciTriage({ branch: "main" });
+    const triage = await repo.ciTriage({ branch: "main", logMode: "error" });
     expect(triage.totalJobs).toBe(1);
     expect(triage.failedJobCount).toBe(1);
     expect(triage.failedJobs[0]!.failedSteps).toEqual(["bun test"]);
-    expect(triage.failedJobs[0]!.logTail).toContain("FAIL test/foo.test.ts");
+    expect(triage.failedJobs[0]!.runnerFailed).toBe(false);
+    expect(triage.failedJobs[0]!.failedTests).toEqual(["suite > adds numbers"]);
+    expect(triage.failedJobs[0]!.annotations.length).toBe(1);
+    expect(triage.failedJobs[0]!.logExcerpt).toContain("adds numbers");
 
     const prCtx = await repo.prContext(7, { maxDiffBytes: 4096 });
     expect(prCtx.pr.number).toBe(7);

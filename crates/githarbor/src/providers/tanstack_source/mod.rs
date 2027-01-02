@@ -27,14 +27,14 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CommitStatusState, CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
-    MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
-    normalize_reaction_content,
+    DispatchedRun, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
+    IssueState, IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest, PullRequestState,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::repository::Repository;
 use crate::review::check_count;
@@ -2091,15 +2091,22 @@ impl ForgeRepository for TanStackSourceRepository {
         }
     }
 
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         let name = self.workflow_name(&req.workflow_id).await?;
         let path = self.repo_path(&format!("/ci/workflows/{}/runs", encode_segment(&name)));
-        self.http
-            .post_empty(
-                &path,
-                Some(&json!({ "ref": req.git_ref, "inputs": req.inputs })),
-            )
-            .await
+        let (_status, _headers, raw) = self
+            .http
+            .post_json_raw(&path, &json!({ "ref": req.git_ref, "inputs": req.inputs }))
+            .await?;
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            let run_id = val.get("id").and_then(crate::providers::json_id_string);
+            let url = crate::providers::json_non_empty_str(val.get("html_url")).or_else(|| {
+                run_id
+                    .as_deref()
+                    .map(|id| format!("{}/ci/{id}", self.site().repo_url()))
+            });
+            DispatchedRun { run_id, url }
+        }))
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

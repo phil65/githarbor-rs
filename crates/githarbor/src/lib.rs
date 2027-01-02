@@ -1,6 +1,7 @@
 //! Unified async client for GitHub, GitLab, Gitea/Forgejo, Gitly, GitCafe, Azure DevOps,
 //! Cursor Origin, TanStack Source, and Bitbucket Cloud repositories.
 
+pub mod ci_evidence;
 #[cfg(any(feature = "gitcafe", feature = "cursor_origin"))]
 mod commit_author;
 mod commit_files;
@@ -63,6 +64,11 @@ use std::path::Path;
 ))]
 use std::sync::Arc;
 
+pub use ci_evidence::{
+    CiLogMode, DEFAULT_ERROR_LOG_BYTES_PER_JOB, DEFAULT_ERROR_LOG_LINES_PER_JOB,
+    MAX_ANNOTATIONS_PER_JOB, MAX_FAILED_TESTS_PER_JOB, excerpt_log, extract_failed_tests,
+    filter_annotations, is_runner_failed, test_from_annotation, tests_from_log,
+};
 pub use composite::{
     CiTriage, CiTriageOpts, FailedJobSummary, PrContext, PrContextOpts, WorkspaceBrief,
     WorkspaceBriefOpts, strip_ansi_codes, tail_log, truncate_utf8_prefix,

@@ -222,20 +222,18 @@ impl JsWorkspace {
     #[napi]
     pub async fn ci_triage(&self, options: Option<JsCiTriageOptions>) -> napi::Result<JsCiTriage> {
         let o = options.unwrap_or_default();
+        let log_mode = crate::repository::parse_log_mode(o.log_mode.as_deref())?;
         let mut opts = CiTriageOpts {
             run_id: o.run_id,
             branch: o.branch,
+            log_mode,
+            max_log_bytes_per_job: o.max_log_bytes_per_job.map(|b| b as usize),
+            max_log_lines_per_job: o.max_log_lines_per_job.map(|l| l as usize),
             strip_ansi: o.strip_ansi.unwrap_or(true),
             ..Default::default()
         };
         if let Some(n) = o.max_failed_jobs {
             opts.max_failed_jobs = n as usize;
-        }
-        if let Some(b) = o.max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b as usize;
-        }
-        if let Some(l) = o.max_log_lines_per_job {
-            opts.max_log_lines_per_job = l as usize;
         }
         self.inner
             .ci_triage(&opts)
@@ -252,16 +250,12 @@ impl JsWorkspace {
         let o = options.unwrap_or_default();
         let mut opts = WorkspaceBriefOpts {
             include_ci_triage: o.include_ci_triage.unwrap_or(true),
+            max_log_bytes_per_job: o.max_log_bytes_per_job.map(|b| b as usize),
+            max_log_lines_per_job: o.max_log_lines_per_job.map(|l| l as usize),
             ..Default::default()
         };
         if let Some(n) = o.max_failed_jobs {
             opts.max_failed_jobs = n as usize;
-        }
-        if let Some(b) = o.max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b as usize;
-        }
-        if let Some(l) = o.max_log_lines_per_job {
-            opts.max_log_lines_per_job = l as usize;
         }
         self.inner
             .brief(&opts)

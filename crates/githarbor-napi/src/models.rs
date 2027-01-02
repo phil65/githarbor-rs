@@ -962,6 +962,8 @@ pub struct JsWorkflowStep {
     pub status: String,
     pub conclusion: Option<String>,
     pub number: Option<f64>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
 }
 
 impl From<WorkflowStep> for JsWorkflowStep {
@@ -971,6 +973,46 @@ impl From<WorkflowStep> for JsWorkflowStep {
             status: s.status,
             conclusion: s.conclusion,
             number: s.number.map(|v| v as f64),
+            started_at: dt_opt(s.started_at),
+            completed_at: dt_opt(s.completed_at),
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsJobAnnotation {
+    pub path: Option<String>,
+    pub start_line: Option<f64>,
+    pub end_line: Option<f64>,
+    pub level: Option<String>,
+    pub title: Option<String>,
+    pub message: String,
+}
+
+impl From<JobAnnotation> for JsJobAnnotation {
+    fn from(a: JobAnnotation) -> Self {
+        Self {
+            path: a.path,
+            start_line: a.start_line.map(|v| v as f64),
+            end_line: a.end_line.map(|v| v as f64),
+            level: a.level,
+            title: a.title,
+            message: a.message,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct JsDispatchedRun {
+    pub run_id: Option<String>,
+    pub url: Option<String>,
+}
+
+impl From<DispatchedRun> for JsDispatchedRun {
+    fn from(d: DispatchedRun) -> Self {
+        Self {
+            run_id: d.run_id,
+            url: d.url,
         }
     }
 }
@@ -1290,6 +1332,8 @@ impl From<PrContext> for JsPrContext {
 pub struct JsCiTriageOptions {
     pub run_id: Option<String>,
     pub branch: Option<String>,
+    /// Log slicing mode: `"error"` (default: 50 lines / 8 KiB) or `"tail"` (200 lines / 16 KiB).
+    pub log_mode: Option<String>,
     pub max_failed_jobs: Option<u32>,
     pub max_log_bytes_per_job: Option<u32>,
     pub max_log_lines_per_job: Option<u32>,
@@ -1300,7 +1344,11 @@ pub struct JsCiTriageOptions {
 pub struct JsFailedJobSummary {
     pub job: JsWorkflowJob,
     pub failed_steps: Vec<String>,
-    pub log_tail: Option<String>,
+    pub runner_failed: bool,
+    pub annotations: Vec<JsJobAnnotation>,
+    pub failed_tests: Vec<String>,
+    pub skipped_failed_tests: u32,
+    pub log_excerpt: Option<String>,
     pub log_truncated: bool,
     pub log_total_bytes: f64,
 }
@@ -1310,7 +1358,11 @@ impl From<FailedJobSummary> for JsFailedJobSummary {
         Self {
             job: f.job.into(),
             failed_steps: f.failed_steps,
-            log_tail: f.log_tail,
+            runner_failed: f.runner_failed,
+            annotations: f.annotations.into_iter().map(Into::into).collect(),
+            failed_tests: f.failed_tests,
+            skipped_failed_tests: f.skipped_failed_tests as u32,
+            log_excerpt: f.log_excerpt,
             log_truncated: f.log_truncated,
             log_total_bytes: f.log_total_bytes as f64,
         }

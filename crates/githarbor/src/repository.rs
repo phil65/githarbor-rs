@@ -6,9 +6,9 @@ use crate::model::{
     Asset, Branch, Capabilities, CodeSearchResult, Comment, Commit, CommitFiles, CommitStatus,
     CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestFromDiff, CreatePullRequestReviewComment, CreateRelease, DiffFile,
-    DispatchWorkflow, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
-    GetLatestReleaseOpts, Issue, IssueStateFilter, Label, LanguageStats, ListCommitsOpts,
-    ListContributorsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
+    DispatchWorkflow, DispatchedRun, DownloadOpts, FileContent, FileEntry, FileKind, ForgeKind,
+    GetLatestReleaseOpts, Issue, IssueStateFilter, JobAnnotation, Label, LanguageStats,
+    ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListPullRequestsOpts, ListReleasesOpts,
     ListWorkflowRunsOpts, MergePullRequest, Milestone, PullRequest, RateLimit, Reaction, Release,
     RepoInfo, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
     UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
@@ -456,7 +456,11 @@ impl Repository {
         self.inner.get_job_logs(job_id).await
     }
 
-    pub async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    pub async fn list_job_annotations(&self, job_id: &str) -> Result<Vec<JobAnnotation>> {
+        self.inner.list_job_annotations(job_id).await
+    }
+
+    pub async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         self.inner.dispatch_workflow(req).await
     }
 

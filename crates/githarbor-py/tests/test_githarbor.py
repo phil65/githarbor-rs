@@ -217,12 +217,34 @@ class _MockHandler(BaseHTTPRequestHandler):
                 [{"filename": "src/lib.rs", "status": "modified", "additions": 2, "deletions": 1}],
             )
         elif self.path == "/repos/phil65/githarbor/actions/jobs/9001/logs":
-            body = b"error[E0425]: cannot find value `x`\n"
+            body = b"test math::adds ... FAILED\nerror[E0425]: cannot find value `x`\n##[error]Process completed with exit code 1.\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/check-runs/9001/annotations":
+            self._send_json(
+                200,
+                [
+                    {
+                        "path": ".github",
+                        "start_line": 1,
+                        "end_line": 1,
+                        "annotation_level": "failure",
+                        "title": "",
+                        "message": "Process completed with exit code 1.",
+                    },
+                    {
+                        "path": "src/lib.rs",
+                        "start_line": 10,
+                        "end_line": 10,
+                        "annotation_level": "failure",
+                        "title": "rustc",
+                        "message": "cannot find value `x`",
+                    },
+                ],
+            )
         elif self.path.split("?", 1)[0] == "/repos/phil65/githarbor/labels":
             self._send_json(
                 200,
@@ -347,8 +369,15 @@ class _MockHandler(BaseHTTPRequestHandler):
                     "content_type": self.headers.get("Content-Type"),
                 },
             )
+        elif self.path == "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches":
+            self._send_json(
+                200,
+                {
+                    "workflow_run_id": 502,
+                    "html_url": "https://github.com/phil65/githarbor/actions/runs/502",
+                },
+            )
         elif self.path in (
-            "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches",
             "/repos/phil65/githarbor/actions/runs/501/rerun-failed-jobs",
             "/repos/phil65/githarbor/actions/runs/501/cancel",
         ):
@@ -661,7 +690,13 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     logs = await repo.get_job_logs("9001")
     assert "E0425" in logs
 
-    await repo.dispatch_workflow("ci.yml", "main", inputs={"env": "staging"})
+    anns = await repo.list_job_annotations("9001")
+    assert len(anns) == 2
+    assert anns[1].path == "src/lib.rs"
+
+    dispatched = await repo.dispatch_workflow("ci.yml", "main", inputs={"env": "staging"})
+    assert dispatched.run_id == "502"
+    assert dispatched.url == "https://github.com/phil65/githarbor/actions/runs/502"
     await repo.rerun_workflow_run("501", failed_only=True)
     await repo.cancel_workflow_run("501")
 
@@ -721,11 +756,15 @@ async def test_github_info_issues_and_file(mock_server: str) -> None:
     assert artifacts[0].name == "wheels-linux"
     assert await repo.download_workflow_artifact("777") == b"zipbin"
 
-    triage = await repo.ci_triage(branch="main")
+    triage = await repo.ci_triage(branch="main", log_mode="error")
     assert triage.total_jobs == 1
     assert triage.failed_job_count == 1
     assert triage.failed_jobs[0].failed_steps == ["cargo test"]
-    assert "E0425" in (triage.failed_jobs[0].log_tail or "")
+    assert triage.failed_jobs[0].runner_failed is False
+    assert triage.failed_jobs[0].failed_tests == ["math::adds"]
+    assert len(triage.failed_jobs[0].annotations) == 1
+    assert triage.failed_jobs[0].annotations[0].message == "cannot find value `x`"
+    assert "E0425" in (triage.failed_jobs[0].log_excerpt or "")
 
     pr_ctx = await repo.pr_context(5, max_diff_bytes=4096)
     assert pr_ctx.pr.number == 5

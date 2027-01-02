@@ -1409,6 +1409,8 @@ impl SrcJobTiming {
                 .to_string(),
                 conclusion: s.conclusion,
                 number: Some(number),
+                started_at: None,
+                completed_at: None,
             })
             .collect()
     }

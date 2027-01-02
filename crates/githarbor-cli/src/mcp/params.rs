@@ -233,6 +233,12 @@ pub struct JobIdParam {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobAnnotationsParam {
+    pub repo: Option<String>,
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DispatchWorkflowParam {
     pub repo: Option<String>,
     pub workflow_id: String,
@@ -435,13 +441,15 @@ pub struct TriageCiParam {
     pub run_id: Option<String>,
     /// Optional branch filter when `run_id` is omitted.
     pub branch: Option<String>,
+    /// Log mode: `error` (default: 50 lines / 8 KiB around the failure) or `tail` (200 lines / 16 KiB).
+    pub log_mode: Option<githarbor::CiLogMode>,
     /// Maximum failing jobs whose logs are fetched (default: 5).
     pub max_failed_jobs: Option<usize>,
-    /// Maximum trailing bytes kept per failing job log (default: 16384).
+    /// Override byte limit per failing job log (default: 8192 in error mode, 16384 in tail mode).
     pub max_log_bytes_per_job: Option<usize>,
-    /// Maximum trailing lines kept per failing job log (default: 200).
+    /// Override line limit per failing job log (default: 50 in error mode, 200 in tail mode).
     pub max_log_lines_per_job: Option<usize>,
-    /// Strip ANSI escape codes from log tails (default: true).
+    /// Strip ANSI escape codes from log excerpts (default: true).
     pub strip_ansi: Option<bool>,
 }
 

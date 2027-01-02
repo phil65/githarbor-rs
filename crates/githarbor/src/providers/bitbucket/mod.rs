@@ -28,8 +28,8 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStats,
     CommitStatus, CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
-    Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    DispatchedRun, FileContent, FileEntry, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
+    IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
     ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
     MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
     Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
@@ -1819,7 +1819,7 @@ impl ForgeRepository for BitbucketRepository {
     /// `workflow_id` names the pipeline to run: empty or `bitbucket-pipelines.yml` for the one that
     /// matches the ref, `custom:<name>` (or just the name) for a custom pipeline. Inputs become
     /// pipeline variables.
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         let mut target = self.pipeline_target(req.git_ref.trim()).await?;
         if let Some((kind, pattern)) = parse_selector(&req.workflow_id) {
             let mut selector = json!({ "type": kind });
@@ -1835,9 +1835,21 @@ impl ForgeRepository for BitbucketRepository {
                 .map(|(k, v)| json!({ "key": k, "value": v }))
                 .collect();
         }
-        self.http
-            .post_empty(&self.repo_path("/pipelines"), Some(&body))
-            .await
+        let path = self.repo_path("/pipelines");
+        let (_status, _headers, raw) = self.http.post_json_raw(&path, &body).await?;
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            DispatchedRun {
+                run_id: val
+                    .get("uuid")
+                    .and_then(crate::providers::json_id_string)
+                    .map(|u| strip_braces(&u))
+                    .filter(|s| !s.is_empty()),
+                url: val
+                    .get("build_number")
+                    .and_then(crate::providers::json_id_string)
+                    .map(|n| format!("{}/pipelines/results/{n}", self.repo_url())),
+            }
+        }))
     }
 
     async fn rerun_workflow_run(&self, _run_id: &str, _failed_only: bool) -> Result<()> {

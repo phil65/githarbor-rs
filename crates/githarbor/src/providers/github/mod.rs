@@ -21,15 +21,15 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
     CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
     CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
-    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
-    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review,
-    ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts,
-    SearchIssuesOpts, StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep,
-    normalize_reaction_content,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, DispatchedRun, FileChange, FileContent,
+    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
+    JobAnnotation, Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, Review, ReviewEvent,
+    ReviewLineComment, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, WorkflowStep, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -166,6 +166,14 @@ impl GitHubRepository {
             opts,
         )?;
         Ok(Self { http, repo_ref })
+    }
+
+    fn supports_return_run_details(&self) -> bool {
+        let host = self.repo_ref.host.to_ascii_lowercase();
+        host == "github.com"
+            || host
+                .strip_suffix(".ghe.com")
+                .is_some_and(|prefix| !prefix.is_empty())
     }
 
     pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
@@ -2092,6 +2100,8 @@ impl ForgeRepository for GitHubRepository {
             status: Option<String>,
             conclusion: Option<String>,
             number: Option<u64>,
+            started_at: Option<DateTime<Utc>>,
+            completed_at: Option<DateTime<Utc>>,
         }
         #[derive(Deserialize)]
         struct GhJob {
@@ -2144,6 +2154,8 @@ impl ForgeRepository for GitHubRepository {
                         status: s.status.unwrap_or_default(),
                         conclusion: s.conclusion,
                         number: s.number,
+                        started_at: s.started_at,
+                        completed_at: s.completed_at,
                     })
                     .collect(),
             })
@@ -2155,16 +2167,61 @@ impl ForgeRepository for GitHubRepository {
         self.http.get_text_with_accept(&path, None).await
     }
 
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn list_job_annotations(&self, job_id: &str) -> Result<Vec<JobAnnotation>> {
+        #[derive(Deserialize)]
+        struct GhAnnotation {
+            path: Option<String>,
+            start_line: Option<u64>,
+            end_line: Option<u64>,
+            annotation_level: Option<String>,
+            title: Option<String>,
+            #[serde(default)]
+            message: String,
+        }
+        let path = self.repo_path(&format!(
+            "/check-runs/{}/annotations",
+            encode_segment(job_id)
+        ));
+        let raw: Vec<GhAnnotation> = self
+            .http
+            .paginate_link_max_pages(&path, &[("per_page", "50".to_string())], 2)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|a| JobAnnotation {
+                path: a.path.filter(|s| !s.is_empty()),
+                start_line: a.start_line,
+                end_line: a.end_line,
+                level: a.annotation_level.filter(|s| !s.is_empty()),
+                title: a.title.filter(|s| !s.is_empty()),
+                message: a.message,
+            })
+            .collect())
+    }
+
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         let path = self.repo_path(&format!(
             "/actions/workflows/{}/dispatches",
             encode_segment(&req.workflow_id)
         ));
         let mut payload = serde_json::json!({ "ref": req.git_ref });
+        // Older GitHub Enterprise Server (<= 3.20) rejects `return_run_details` with HTTP 400.
+        if self.supports_return_run_details() {
+            payload["return_run_details"] = serde_json::json!(true);
+        }
         if !req.inputs.is_empty() {
             payload["inputs"] = serde_json::json!(req.inputs);
         }
-        self.http.post_empty(&path, Some(&payload)).await
+        let (_status, _headers, body) = self.http.post_json_raw(&path, &payload).await?;
+        Ok(crate::providers::parse_dispatched_run(&body, |val| {
+            DispatchedRun {
+                run_id: val
+                    .get("workflow_run_id")
+                    .and_then(crate::providers::json_id_string),
+                url: crate::providers::json_non_empty_str(val.get("html_url"))
+                    .or_else(|| crate::providers::json_non_empty_str(val.get("run_url"))),
+            }
+        }))
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

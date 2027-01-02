@@ -22,13 +22,14 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitStatus,
     CompareResult, CreateIssue, CreateLabel, CreateMilestone, CreatePullRequest,
     CreatePullRequestReviewComment, CreateRelease, CreateRepoRequest, DiffFile, DispatchWorkflow,
-    FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState,
-    IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
-    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
-    MergePullRequest, Milestone, PullRequest, PullRequestState, PullRequestStateFilter, RateLimit,
-    Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment, ReviewThread, SearchCodeOpts,
-    SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag, UpdateIssue, UpdatePullRequest,
-    UploadReleaseAsset, User, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    DispatchedRun, FileContent, FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue,
+    IssueState, IssueStateFilter, Label, LanguageStats, ListCommitsOpts, ListContributorsOpts,
+    ListIssuesOpts, ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts,
+    ListWorkflowRunsOpts, MergeMethod, MergePullRequest, Milestone, PullRequest, PullRequestState,
+    PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo, ReviewEvent, ReviewLineComment,
+    ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, SubmitReview, Tag,
+    UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow, WorkflowArtifact,
+    WorkflowJob, WorkflowRun,
 };
 use crate::repository::Repository;
 use crate::review::check_count;
@@ -1599,7 +1600,7 @@ impl ForgeRepository for CursorOriginRepository {
         Err(not_supported("workflows"))
     }
 
-    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, _req: &DispatchWorkflow) -> Result<DispatchedRun> {
         Err(not_supported("workflows"))
     }
 

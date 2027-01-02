@@ -7,6 +7,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **Structured CI failure evidence on `FailedJobSummary`**: `annotations` (from the new
+  `list_job_annotations` method on GitHub check runs, silently skipped on other forges, dropping
+  runner-image notices and generic exit-code lines, capped at 10 per job), `failed_tests` +
+  `skipped_failed_tests` (unique names from annotations or the full log across Vitest, Jest,
+  pytest, `go test`, `cargo test`, RSpec, `bun test`, `cargo nextest`, and Playwright, capped at
+  20 per job), and `runner_failed` (when no step ran or GitHub reports no/lost runner).
+- **`CiLogMode` (`error` default, or `tail`) on `CiTriageOpts`**: `error` mode searches the full
+  log for the first failed step's last `##[error]` (or GitLab's `ERROR: Job failed`, else tail)
+  and keeps up to 50 lines / 8 KiB without timestamps or ANSI codes (`tail` keeps 200 lines /
+  16 KiB; explicit limits win in both).
+- **`list_job_annotations`** across Rust, CLI (`job-annotations`), MCP (`list_job_annotations`),
+  Python, and TypeScript/Bun bindings.
+- **`WorkflowStep.started_at` and `WorkflowStep.completed_at`** (populated on GitHub and Azure
+  DevOps).
+
+### Changed
+- **Breaking**: renamed `FailedJobSummary.log_tail` to `log_excerpt` (`logExcerpt` in TypeScript)
+  and changed `CiTriageOpts.max_log_bytes_per_job` / `max_log_lines_per_job` (and
+  `WorkspaceBriefOpts`) to `Option<usize>` so mode-specific defaults apply cleanly. Empty lists,
+  `false`, and zero omission counts are omitted from serialized triage JSON.
+- **Breaking**: `dispatch_workflow` now returns `DispatchedRun { run_id, url }` instead of `()`.
+  GitHub sends `return_run_details: true` (accepting both 200 with body and 204); GitLab, Azure
+  DevOps, Bitbucket Cloud, and TanStack Source return the created run's ID and URL when present.
+
 ## [0.17.1] - 2026-12-29
 
 ### Changed

@@ -384,13 +384,15 @@ async fn github_ci_debugging_loop_and_labels_milestones() {
     let logs = repo.get_job_logs("777").await.unwrap();
     assert!(logs.contains("FAILED tests/test_foo.py"));
 
-    repo.dispatch_workflow(&DispatchWorkflow {
-        workflow_id: "ci.yml".into(),
-        git_ref: "main".into(),
-        inputs: BTreeMap::from([("env".into(), "staging".into())]),
-    })
-    .await
-    .unwrap();
+    let dispatched = repo
+        .dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: BTreeMap::from([("env".into(), "staging".into())]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dispatched, DispatchedRun::default());
     repo.rerun_workflow_run("4200", true).await.unwrap();
     repo.cancel_workflow_run("4200").await.unwrap();
 
@@ -2656,4 +2658,130 @@ async fn github_search_code_paginates_and_checks_git_ref() {
             .unwrap();
         assert_eq!(hits.len(), 4, "{git_ref}");
     }
+}
+
+#[tokio::test]
+async fn dispatch_return_run_details_host_gating_and_tolerant_decode() {
+    let server = MockServer::start().await;
+
+    // 1. *.ghe.com sends return_run_details: true and accepts a string id.
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/actions/workflows/ci.yml/dispatches"))
+        .and(body_json(serde_json::json!({
+            "ref": "main",
+            "return_run_details": true
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "workflow_run_id": "4242",
+            "html_url": "https://acme.ghe.com/o/r/actions/runs/4242"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let ghe_cloud = crate::open(
+        "https://acme.ghe.com/o/r",
+        ClientOptions::default()
+            .with_forge(ForgeKind::GitHub)
+            .with_base_url(server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    let res = ghe_cloud
+        .dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.run_id.as_deref(), Some("4242"));
+
+    // 2. Older GHES custom host omits return_run_details; non-JSON 200 succeeds with None.
+    let ghes_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/repos/o/r/actions/workflows/ci.yml/dispatches"))
+        .and(body_json(serde_json::json!({ "ref": "main" })))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>ok</html>"))
+        .expect(1)
+        .mount(&ghes_server)
+        .await;
+
+    let ghes = crate::open(
+        "https://ghe.corp.internal/o/r",
+        ClientOptions::default()
+            .with_forge(ForgeKind::GitHub)
+            .with_base_url(ghes_server.uri())
+            .with_token("t"),
+    )
+    .unwrap();
+    let res = ghes
+        .dispatch_workflow(&DispatchWorkflow {
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res, DispatchedRun::default());
+}
+
+#[tokio::test]
+async fn list_job_annotations_stops_after_two_pages() {
+    let server = MockServer::start().await;
+    let base = server.uri();
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/check-runs/99/annotations"))
+        .and(query_param("per_page", "50"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    format!("<{base}/repos/o/r/check-runs/99/annotations?page=2>; rel=\"next\""),
+                )
+                .set_body_json(serde_json::json!([
+                    { "path": "a.rs", "annotation_level": "failure", "message": "p1" }
+                ])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/check-runs/99/annotations"))
+        .and(query_param("page", "2"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    format!("<{base}/repos/o/r/check-runs/99/annotations?page=3>; rel=\"next\""),
+                )
+                .set_body_json(serde_json::json!([
+                    { "path": "b.rs", "annotation_level": "failure", "message": "p2" }
+                ])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/check-runs/99/annotations"))
+        .and(query_param("page", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "path": "c.rs", "annotation_level": "failure", "message": "p3" }
+        ])))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let repo = crate::open(
+        "https://github.com/o/r",
+        ClientOptions::default().with_base_url(base).with_token("t"),
+    )
+    .unwrap();
+    let anns = repo.list_job_annotations("99").await.unwrap();
+    assert_eq!(anns.len(), 2);
+    assert_eq!(anns[0].message, "p1");
+    assert_eq!(anns[1].message, "p2");
 }

@@ -1,6 +1,6 @@
 use githarbor::{
-    CiTriageOpts, CreatePrFromCurrentBranch, CreatePrFromLocalDiff, PrContextOpts, Workspace,
-    WorkspaceBriefOpts,
+    CiLogMode, CiTriageOpts, CreatePrFromCurrentBranch, CreatePrFromLocalDiff, PrContextOpts,
+    Workspace, WorkspaceBriefOpts,
 };
 use pyo3::prelude::*;
 
@@ -171,32 +171,39 @@ impl PyWorkspace {
         })
     }
 
-    #[pyo3(signature = (*, run_id = None, branch = None, max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
+    #[pyo3(signature = (*, run_id = None, branch = None, log_mode = "error", max_failed_jobs = None, max_log_bytes_per_job = None, max_log_lines_per_job = None, strip_ansi = true))]
     #[allow(clippy::too_many_arguments)]
     fn ci_triage<'py>(
         &self,
         py: Python<'py>,
         run_id: Option<String>,
         branch: Option<String>,
+        log_mode: &str,
         max_failed_jobs: Option<usize>,
         max_log_bytes_per_job: Option<usize>,
         max_log_lines_per_job: Option<usize>,
         strip_ansi: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let log_mode = match log_mode {
+            "error" => CiLogMode::Error,
+            "tail" => CiLogMode::Tail,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown log_mode '{other}' (expected 'error' or 'tail')"
+                )));
+            }
+        };
         let mut opts = CiTriageOpts {
             run_id,
             branch,
+            log_mode,
+            max_log_bytes_per_job,
+            max_log_lines_per_job,
             strip_ansi,
             ..Default::default()
         };
         if let Some(n) = max_failed_jobs {
             opts.max_failed_jobs = n;
-        }
-        if let Some(b) = max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b;
-        }
-        if let Some(l) = max_log_lines_per_job {
-            opts.max_log_lines_per_job = l;
         }
         let ws = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -218,16 +225,12 @@ impl PyWorkspace {
     ) -> PyResult<Bound<'py, PyAny>> {
         let mut opts = WorkspaceBriefOpts {
             include_ci_triage,
+            max_log_bytes_per_job,
+            max_log_lines_per_job,
             ..Default::default()
         };
         if let Some(n) = max_failed_jobs {
             opts.max_failed_jobs = n;
-        }
-        if let Some(b) = max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b;
-        }
-        if let Some(l) = max_log_lines_per_job {
-            opts.max_log_lines_per_job = l;
         }
         let ws = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {

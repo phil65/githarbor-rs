@@ -8,7 +8,8 @@ use super::types::*;
 use crate::error::{Error, Result};
 use crate::http::encode_segment;
 use crate::model::{
-    DispatchWorkflow, ListWorkflowRunsOpts, Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun,
+    DispatchWorkflow, DispatchedRun, ListWorkflowRunsOpts, Workflow, WorkflowArtifact, WorkflowJob,
+    WorkflowRun,
 };
 
 /// Split a `{run}:{rest}` id as returned for jobs and artifacts.
@@ -269,7 +270,7 @@ impl AzureDevOpsRepository {
     }
 
     /// Run a pipeline on a branch or tag; the inputs are its YAML `parameters`.
-    pub(super) async fn run_pipeline(&self, req: &DispatchWorkflow) -> Result<()> {
+    pub(super) async fn run_pipeline(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         let id = self.pipeline_id(&req.workflow_id).await?;
         let revision = self.resolve(&req.git_ref).await?;
         let ref_name = match revision.kind {
@@ -287,9 +288,18 @@ impl AzureDevOpsRepository {
         if !req.inputs.is_empty() {
             body["templateParameters"] = json!(req.inputs);
         }
-        self.http
-            .post_empty(&self.api(&format!("pipelines/{id}/runs")), Some(&body))
-            .await
+        let path = self.api(&format!("pipelines/{id}/runs"));
+        let (_status, _headers, raw) = self.http.post_json_raw(&path, &body).await?;
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            let run_id = val.get("id").and_then(crate::providers::json_id_string);
+            let url = crate::providers::json_non_empty_str(val.pointer("/_links/web/href"))
+                .or_else(|| {
+                    run_id
+                        .as_deref()
+                        .map(|id| build_url(&self.project_url(), id))
+                });
+            DispatchedRun { run_id, url }
+        }))
     }
 
     pub(super) async fn retry_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

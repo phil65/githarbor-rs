@@ -23,14 +23,14 @@ use crate::model::{
     Asset, Branch, Capabilities, ClientOptions, CodeSearchResult, Comment, Commit, CommitFiles,
     CommitStatus, CommitStatusState, CompareResult, ContributorSort, CreateIssue, CreateLabel,
     CreateMilestone, CreatePullRequest, CreatePullRequestReviewComment, CreateRelease,
-    CreateRepoRequest, DiffFile, DispatchWorkflow, FileChange, FileContent, FileEntry, FileKind,
-    ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter, Label, LanguageStats,
-    LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts, ListOwnerReposOpts,
-    ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod, MergePullRequest,
-    Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release, RepoInfo,
-    ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts, StatusCheck,
-    SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User, Workflow,
-    WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
+    CreateRepoRequest, DiffFile, DispatchWorkflow, DispatchedRun, FileChange, FileContent,
+    FileEntry, FileKind, ForgeKind, GetLatestReleaseOpts, Issue, IssueState, IssueStateFilter,
+    Label, LanguageStats, LanguageUnit, ListCommitsOpts, ListContributorsOpts, ListIssuesOpts,
+    ListOwnerReposOpts, ListPullRequestsOpts, ListReleasesOpts, ListWorkflowRunsOpts, MergeMethod,
+    MergePullRequest, Milestone, PullRequest, PullRequestStateFilter, RateLimit, Reaction, Release,
+    RepoInfo, ReviewEvent, ReviewThread, SearchCodeOpts, SearchCommitsOpts, SearchIssuesOpts,
+    StatusCheck, SubmitReview, Tag, UpdateIssue, UpdatePullRequest, UploadReleaseAsset, User,
+    Workflow, WorkflowArtifact, WorkflowJob, WorkflowRun, normalize_reaction_content,
 };
 use crate::traits::{ForgeOwner, ForgeRepository};
 use crate::url::{OwnerRef, RepoRef};
@@ -1584,7 +1584,7 @@ impl ForgeRepository for GitLabRepository {
         self.http.get_text_with_accept(&path, None).await
     }
 
-    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<()> {
+    async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
         let variables: Vec<serde_json::Value> = req
             .inputs
             .iter()
@@ -1594,9 +1594,14 @@ impl ForgeRepository for GitLabRepository {
         if !variables.is_empty() {
             payload["variables"] = serde_json::Value::Array(variables);
         }
-        self.http
-            .post_empty(&self.project_path("/pipeline"), Some(&payload))
-            .await
+        let path = self.project_path("/pipeline");
+        let (_status, _headers, body) = self.http.post_json_raw(&path, &payload).await?;
+        Ok(crate::providers::parse_dispatched_run(&body, |val| {
+            DispatchedRun {
+                run_id: val.get("id").and_then(crate::providers::json_id_string),
+                url: crate::providers::json_non_empty_str(val.get("web_url")),
+            }
+        }))
     }
 
     /// GitLab only repeats failed and cancelled jobs, and says yes without any, too.

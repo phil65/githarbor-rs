@@ -8,12 +8,27 @@ mod tests;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use githarbor::{
-    ClientOptions, ForgeKind, IssueStateFilter, MergeMethod, PullRequestStateFilter, Repository,
-    ReviewEvent, open_auto,
+    CiLogMode, ClientOptions, ForgeKind, IssueStateFilter, MergeMethod, PullRequestStateFilter,
+    Repository, ReviewEvent, open_auto,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliLogMode {
+    Error,
+    Tail,
+}
+
+impl From<CliLogMode> for CiLogMode {
+    fn from(mode: CliLogMode) -> Self {
+        match mode {
+            CliLogMode::Error => CiLogMode::Error,
+            CliLogMode::Tail => CiLogMode::Tail,
+        }
+    }
+}
 
 pub use output::report;
 
@@ -545,6 +560,12 @@ pub enum WorkspaceCiCommand {
         #[arg(long, default_value = ".")]
         repo: String,
     },
+    /// List diagnostic annotations for a CI/CD job (GitHub).
+    JobAnnotations {
+        job_id: String,
+        #[arg(long, default_value = ".")]
+        repo: String,
+    },
     /// Trigger a manual CI/CD workflow dispatch / pipeline run.
     DispatchWorkflow {
         workflow_id: String,
@@ -603,20 +624,23 @@ pub enum CompositeCommand {
         #[arg(long, default_value = ".")]
         repo: String,
     },
-    /// Triage a workflow / pipeline run: find failing jobs, failed steps, and trimmed log tails.
+    /// Triage a workflow / pipeline run: failed jobs, annotations, failed tests, and error excerpts.
     CiTriage {
         /// Workflow / pipeline run ID (omit to inspect the latest run).
         run_id: Option<String>,
         /// Branch filter when `run_id` is omitted.
         #[arg(long)]
         branch: Option<String>,
+        /// Log slicing mode: `error` (default: 50 lines / 8 KiB around the failure) or `tail` (200 lines / 16 KiB).
+        #[arg(long, value_enum, default_value_t = CliLogMode::Error)]
+        log_mode: CliLogMode,
         /// Maximum failing jobs whose logs are fetched (default: 5).
         #[arg(long)]
         max_jobs: Option<usize>,
-        /// Maximum trailing bytes kept per failing job log (default: 16384).
+        /// Override byte limit per failing job log (default: 8192 in error mode, 16384 in tail mode).
         #[arg(long)]
         max_log_bytes: Option<usize>,
-        /// Maximum trailing lines kept per failing job log (default: 200).
+        /// Override line limit per failing job log (default: 50 in error mode, 200 in tail mode).
         #[arg(long)]
         max_log_lines: Option<usize>,
         /// Preserve raw ANSI escape sequences in job logs.

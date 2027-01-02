@@ -278,6 +278,23 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 crate::output::log(&logs);
             }
         }
+        WorkspaceCiCommand::JobAnnotations { job_id, repo } => {
+            let r = open_repo(repo, cli).await?;
+            let anns = r.list_job_annotations(job_id).await?;
+            if as_json {
+                print_json(&anns)?;
+            } else {
+                for a in anns {
+                    let lvl = a.level.as_deref().unwrap_or("info");
+                    let loc = match (a.path.as_deref(), a.start_line) {
+                        (Some(p), Some(l)) => format!("{p}:{l}"),
+                        (Some(p), None) => p.to_string(),
+                        _ => "-".to_string(),
+                    };
+                    println!("[{lvl}] {loc}  {}", a.message);
+                }
+            }
+        }
         WorkspaceCiCommand::DispatchWorkflow {
             workflow_id,
             git_ref,
@@ -292,18 +309,39 @@ pub(crate) async fn run_workspace_and_ci_commands(
                 };
                 map.insert(k.to_string(), v.to_string());
             }
-            r.dispatch_workflow(&DispatchWorkflow {
-                workflow_id: workflow_id.clone(),
-                git_ref: git_ref.clone(),
-                inputs: map,
-            })
-            .await?;
+            let dispatched = r
+                .dispatch_workflow(&DispatchWorkflow {
+                    workflow_id: workflow_id.clone(),
+                    git_ref: git_ref.clone(),
+                    inputs: map,
+                })
+                .await?;
             if as_json {
-                print_json(&serde_json::json!({
+                let mut payload = serde_json::json!({
                     "dispatched": true,
                     "workflow_id": workflow_id,
                     "ref": git_ref
-                }))?;
+                });
+                if let Some(ref run_id) = dispatched.run_id {
+                    payload["run_id"] = serde_json::json!(run_id);
+                }
+                if let Some(ref url) = dispatched.url {
+                    payload["url"] = serde_json::json!(url);
+                }
+                print_json(&payload)?;
+            } else if let Some(ref run_id) = dispatched.run_id {
+                match dispatched.url.as_deref() {
+                    Some(url) => {
+                        println!(
+                            "dispatched workflow '{workflow_id}' on '{git_ref}' (run {run_id}) {url}"
+                        );
+                    }
+                    None => {
+                        println!(
+                            "dispatched workflow '{workflow_id}' on '{git_ref}' (run {run_id})"
+                        );
+                    }
+                }
             } else {
                 println!("dispatched workflow '{workflow_id}' on '{git_ref}'");
             }
