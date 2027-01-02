@@ -1820,11 +1820,6 @@ impl ForgeRepository for BitbucketRepository {
     /// matches the ref, `custom:<name>` (or just the name) for a custom pipeline. Inputs become
     /// pipeline variables.
     async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
-        #[derive(serde::Deserialize)]
-        struct BbDispatchResp {
-            uuid: Option<String>,
-            build_number: Option<u64>,
-        }
         let mut target = self.pipeline_target(req.git_ref.trim()).await?;
         if let Some((kind, pattern)) = parse_selector(&req.workflow_id) {
             let mut selector = json!({ "type": kind });
@@ -1842,22 +1837,19 @@ impl ForgeRepository for BitbucketRepository {
         }
         let path = self.repo_path("/pipelines");
         let (_status, _headers, raw) = self.http.post_json_raw(&path, &body).await?;
-        if raw.trim().is_empty() {
-            return Ok(DispatchedRun::default());
-        }
-        let resp: BbDispatchResp = serde_json::from_str(&raw).map_err(|e| Error::Decode {
-            context: path,
-            message: e.to_string(),
-        })?;
-        Ok(DispatchedRun {
-            run_id: resp
-                .uuid
-                .map(|u| strip_braces(&u))
-                .filter(|s| !s.is_empty()),
-            url: resp
-                .build_number
-                .map(|n| format!("{}/pipelines/results/{n}", self.repo_url())),
-        })
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            DispatchedRun {
+                run_id: val
+                    .get("uuid")
+                    .and_then(crate::providers::json_id_string)
+                    .map(|u| strip_braces(&u))
+                    .filter(|s| !s.is_empty()),
+                url: val
+                    .get("build_number")
+                    .and_then(crate::providers::json_id_string)
+                    .map(|n| format!("{}/pipelines/results/{n}", self.repo_url())),
+            }
+        }))
     }
 
     async fn rerun_workflow_run(&self, _run_id: &str, _failed_only: bool) -> Result<()> {

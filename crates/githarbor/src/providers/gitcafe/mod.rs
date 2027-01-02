@@ -2261,20 +2261,20 @@ impl ForgeRepository for GitCafeRepository {
             "ref": req.git_ref,
             "requestKey": request_key(),
         });
-        let resp: Value = self
+        let (_status, _headers, raw) = self
             .http
-            .post_json(&self.repo_path("/actions/dispatch"), &body)
+            .post_json_raw(&self.repo_path("/actions/dispatch"), &body)
             .await?;
-        let run_id = resp
-            .get("runId")
-            .or_else(|| resp.get("run").and_then(|r| r.get("id")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let url = run_id
-            .as_deref()
-            .map(|id| format!("{}/actions/runs/{id}", self.repo_url()));
-        Ok(DispatchedRun { run_id, url })
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            let run_id = val
+                .get("runId")
+                .or_else(|| val.pointer("/run/id"))
+                .and_then(crate::providers::json_id_string);
+            let url = run_id
+                .as_deref()
+                .map(|id| format!("{}/actions/runs/{id}", self.repo_url()));
+            DispatchedRun { run_id, url }
+        }))
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

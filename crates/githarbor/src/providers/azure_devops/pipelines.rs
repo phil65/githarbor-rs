@@ -271,12 +271,6 @@ impl AzureDevOpsRepository {
 
     /// Run a pipeline on a branch or tag; the inputs are its YAML `parameters`.
     pub(super) async fn run_pipeline(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
-        #[derive(serde::Deserialize)]
-        struct AzRunResp {
-            id: Option<u64>,
-            #[serde(rename = "_links")]
-            links: Option<AzLinks>,
-        }
         let id = self.pipeline_id(&req.workflow_id).await?;
         let revision = self.resolve(&req.git_ref).await?;
         let ref_name = match revision.kind {
@@ -296,20 +290,16 @@ impl AzureDevOpsRepository {
         }
         let path = self.api(&format!("pipelines/{id}/runs"));
         let (_status, _headers, raw) = self.http.post_json_raw(&path, &body).await?;
-        if raw.trim().is_empty() {
-            return Ok(DispatchedRun::default());
-        }
-        let resp: AzRunResp = serde_json::from_str(&raw).map_err(|e| Error::Decode {
-            context: path,
-            message: e.to_string(),
-        })?;
-        let run_id = resp.id.map(|run_id| run_id.to_string());
-        let url = href(resp.links.and_then(|l| l.web)).or_else(|| {
-            run_id
-                .as_deref()
-                .map(|id| build_url(&self.project_url(), id))
-        });
-        Ok(DispatchedRun { run_id, url })
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            let run_id = val.get("id").and_then(crate::providers::json_id_string);
+            let url = crate::providers::json_non_empty_str(val.pointer("/_links/web/href"))
+                .or_else(|| {
+                    run_id
+                        .as_deref()
+                        .map(|id| build_url(&self.project_url(), id))
+                });
+            DispatchedRun { run_id, url }
+        }))
     }
 
     pub(super) async fn retry_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

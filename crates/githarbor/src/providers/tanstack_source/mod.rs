@@ -2092,31 +2092,21 @@ impl ForgeRepository for TanStackSourceRepository {
     }
 
     async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
-        #[derive(serde::Deserialize)]
-        struct SrcDispatchResp {
-            id: Option<String>,
-            html_url: Option<String>,
-        }
         let name = self.workflow_name(&req.workflow_id).await?;
         let path = self.repo_path(&format!("/ci/workflows/{}/runs", encode_segment(&name)));
         let (_status, _headers, raw) = self
             .http
             .post_json_raw(&path, &json!({ "ref": req.git_ref, "inputs": req.inputs }))
             .await?;
-        if raw.trim().is_empty() {
-            return Ok(DispatchedRun::default());
-        }
-        let resp: SrcDispatchResp = serde_json::from_str(&raw).map_err(|e| Error::Decode {
-            context: path,
-            message: e.to_string(),
-        })?;
-        let run_id = resp.id.filter(|s| !s.is_empty());
-        let url = resp.html_url.filter(|s| !s.is_empty()).or_else(|| {
-            run_id
-                .as_deref()
-                .map(|id| format!("{}/ci/{id}", self.site().repo_url()))
-        });
-        Ok(DispatchedRun { run_id, url })
+        Ok(crate::providers::parse_dispatched_run(&raw, |val| {
+            let run_id = val.get("id").and_then(crate::providers::json_id_string);
+            let url = crate::providers::json_non_empty_str(val.get("html_url")).or_else(|| {
+                run_id
+                    .as_deref()
+                    .map(|id| format!("{}/ci/{id}", self.site().repo_url()))
+            });
+            DispatchedRun { run_id, url }
+        }))
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

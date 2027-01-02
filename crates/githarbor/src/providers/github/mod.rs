@@ -168,6 +168,14 @@ impl GitHubRepository {
         Ok(Self { http, repo_ref })
     }
 
+    fn supports_return_run_details(&self) -> bool {
+        let host = self.repo_ref.host.to_ascii_lowercase();
+        host == "github.com"
+            || host
+                .strip_suffix(".ghe.com")
+                .is_some_and(|prefix| !prefix.is_empty())
+    }
+
     pub(crate) fn from_http(http: HttpClient, repo_ref: RepoRef) -> Self {
         Self { http, repo_ref }
     }
@@ -2176,7 +2184,7 @@ impl ForgeRepository for GitHubRepository {
         ));
         let raw: Vec<GhAnnotation> = self
             .http
-            .paginate_link(&path, &[("per_page", "50".to_string())], None)
+            .paginate_link_max_pages(&path, &[("per_page", "50".to_string())], 2)
             .await?;
         Ok(raw
             .into_iter()
@@ -2192,35 +2200,28 @@ impl ForgeRepository for GitHubRepository {
     }
 
     async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
-        #[derive(Deserialize)]
-        struct GhDispatchResp {
-            workflow_run_id: Option<u64>,
-            html_url: Option<String>,
-            run_url: Option<String>,
-        }
         let path = self.repo_path(&format!(
             "/actions/workflows/{}/dispatches",
             encode_segment(&req.workflow_id)
         ));
-        let mut payload = serde_json::json!({
-            "ref": req.git_ref,
-            "return_run_details": true,
-        });
+        let mut payload = serde_json::json!({ "ref": req.git_ref });
+        // Older GitHub Enterprise Server (<= 3.20) rejects `return_run_details` with HTTP 400.
+        if self.supports_return_run_details() {
+            payload["return_run_details"] = serde_json::json!(true);
+        }
         if !req.inputs.is_empty() {
             payload["inputs"] = serde_json::json!(req.inputs);
         }
         let (_status, _headers, body) = self.http.post_json_raw(&path, &payload).await?;
-        if body.trim().is_empty() {
-            return Ok(DispatchedRun::default());
-        }
-        let resp: GhDispatchResp = serde_json::from_str(&body).map_err(|e| Error::Decode {
-            context: path,
-            message: e.to_string(),
-        })?;
-        Ok(DispatchedRun {
-            run_id: resp.workflow_run_id.map(|id| id.to_string()),
-            url: resp.html_url.or(resp.run_url),
-        })
+        Ok(crate::providers::parse_dispatched_run(&body, |val| {
+            DispatchedRun {
+                run_id: val
+                    .get("workflow_run_id")
+                    .and_then(crate::providers::json_id_string),
+                url: crate::providers::json_non_empty_str(val.get("html_url"))
+                    .or_else(|| crate::providers::json_non_empty_str(val.get("run_url"))),
+            }
+        }))
     }
 
     async fn rerun_workflow_run(&self, run_id: &str, failed_only: bool) -> Result<()> {

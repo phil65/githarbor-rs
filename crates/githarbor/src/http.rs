@@ -1454,6 +1454,46 @@ impl HttpClient {
             .await
     }
 
+    /// Paginate a `Link: rel="next"` endpoint for at most `max_pages` HTTP requests.
+    ///
+    /// Refuses cross-origin `next` URLs to prevent credential leakage.
+    #[cfg_attr(not(feature = "github"), allow(dead_code))]
+    pub(crate) async fn paginate_link_max_pages<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        max_pages: usize,
+    ) -> Result<Vec<T>> {
+        if max_pages == 0 {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::new();
+        let mut seen_urls = HashSet::new();
+        let mut next_target = Some((path.to_string(), query.to_vec()));
+        let mut pages = 0usize;
+
+        while let Some((target, q)) = next_target.take() {
+            let (page, headers): (Vec<T>, HeaderMap) =
+                self.get_json_vec_with_headers(&target, &q).await?;
+            pages += 1;
+            let page_empty = page.is_empty();
+            results.extend(page);
+            if page_empty || pages >= max_pages {
+                break;
+            }
+            if let Some(next_url) = parse_next_link(&headers) {
+                let resolved = self.resolve_next_link(&next_url)?;
+                if !seen_urls.insert(resolved.clone()) {
+                    return Err(Error::Validation(format!(
+                        "server returned a repeated pagination link: '{resolved}'"
+                    )));
+                }
+                next_target = Some((resolved, Vec::new()));
+            }
+        }
+        Ok(results)
+    }
+
     /// Paginate a `Link: rel="next"` endpoint while filtering each page in flight, stopping as
     /// soon as `limit` matching items have been collected.
     ///

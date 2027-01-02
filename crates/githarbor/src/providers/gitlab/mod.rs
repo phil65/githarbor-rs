@@ -1585,11 +1585,6 @@ impl ForgeRepository for GitLabRepository {
     }
 
     async fn dispatch_workflow(&self, req: &DispatchWorkflow) -> Result<DispatchedRun> {
-        #[derive(Deserialize)]
-        struct GlDispatchResp {
-            id: Option<u64>,
-            web_url: Option<String>,
-        }
         let variables: Vec<serde_json::Value> = req
             .inputs
             .iter()
@@ -1601,17 +1596,12 @@ impl ForgeRepository for GitLabRepository {
         }
         let path = self.project_path("/pipeline");
         let (_status, _headers, body) = self.http.post_json_raw(&path, &payload).await?;
-        if body.trim().is_empty() {
-            return Ok(DispatchedRun::default());
-        }
-        let resp: GlDispatchResp = serde_json::from_str(&body).map_err(|e| Error::Decode {
-            context: path,
-            message: e.to_string(),
-        })?;
-        Ok(DispatchedRun {
-            run_id: resp.id.map(|id| id.to_string()),
-            url: resp.web_url.filter(|s| !s.is_empty()),
-        })
+        Ok(crate::providers::parse_dispatched_run(&body, |val| {
+            DispatchedRun {
+                run_id: val.get("id").and_then(crate::providers::json_id_string),
+                url: crate::providers::json_non_empty_str(val.get("web_url")),
+            }
+        }))
     }
 
     /// GitLab only repeats failed and cancelled jobs, and says yes without any, too.
