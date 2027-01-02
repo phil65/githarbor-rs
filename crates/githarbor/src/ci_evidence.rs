@@ -1063,12 +1063,12 @@ mod tests {
     }
 
     /// Evaluate excerpt extraction, annotation filtering, and test-name parsing against the
-    /// external saved public CI logs corpus (`GITHARBOR_CI_LOGS_DIR`, defaulting to
-    /// `/home/phil65/dev/.oss-worktrees/ghr-ci-logs/public`). Run with:
-    /// `mbx test -p githarbor --all-features -- --ignored --nocapture eval_saved_public_logs`
+    /// folder of saved CI logs in `GITHARBOR_CI_LOGS_DIR`: for each job `<name>.log`,
+    /// `<name>.job.json` and `<name>.annotations.json`. Run with:
+    /// `GITHARBOR_CI_LOGS_DIR=... mbx test -p githarbor --all-features -- --ignored --nocapture eval_saved_logs`
     #[test]
     #[ignore = "reads external saved CI logs directory"]
-    fn eval_saved_public_logs() {
+    fn eval_saved_logs() {
         #[derive(Deserialize)]
         struct RawStep {
             name: String,
@@ -1103,8 +1103,7 @@ mod tests {
             message: String,
         }
 
-        let dir = std::env::var("GITHARBOR_CI_LOGS_DIR")
-            .unwrap_or_else(|_| "/home/phil65/dev/.oss-worktrees/ghr-ci-logs/public".into());
+        let dir = std::env::var("GITHARBOR_CI_LOGS_DIR").expect("GITHARBOR_CI_LOGS_DIR is set");
         let mut logs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
             .expect("read saved CI logs directory")
             .filter_map(|e| e.ok().map(|e| e.path()))
