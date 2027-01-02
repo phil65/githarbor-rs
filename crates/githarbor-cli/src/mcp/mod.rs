@@ -352,23 +352,32 @@ impl GitHarborMcp {
         };
 
         let failed = is_failed_run(&final_run.status, final_run.conclusion.as_deref());
+        let mut warnings = Vec::new();
         let triage = if failed && include_triage {
-            repo.ci_triage(&CiTriageOpts {
-                run_id: Some(final_run.id.clone()),
-                ..Default::default()
-            })
-            .await
-            .ok()
+            match repo
+                .triage_run(final_run.clone(), &CiTriageOpts::default())
+                .await
+            {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    warnings.push(format!("CI triage unavailable: {e}"));
+                    None
+                }
+            }
         } else {
             None
         };
 
-        to_tool_json(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "run": final_run,
             "failed": failed,
             "polls": poll_count,
             "triage": triage,
-        }))
+        });
+        if !warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(warnings);
+        }
+        to_tool_json(&payload)
     }
 }
 

@@ -483,7 +483,8 @@ impl Repository {
         self.triage_run(run, opts).await
     }
 
-    async fn triage_run(&self, run: WorkflowRun, opts: &CiTriageOpts) -> Result<CiTriage> {
+    /// Triage an already-fetched [`WorkflowRun`] without requesting the run record again.
+    pub async fn triage_run(&self, run: WorkflowRun, opts: &CiTriageOpts) -> Result<CiTriage> {
         let jobs = match self.list_workflow_jobs(&run.id).await {
             Ok(jobs) => jobs,
             Err(e) => {
@@ -556,7 +557,7 @@ impl Repository {
                     }
                 };
 
-                let runner_failed = is_runner_failed(&job, &raw_annotations);
+                let runner_failed = is_runner_failed(&job, &raw_annotations, raw_log.as_deref());
                 let (failed_tests, skipped_failed_tests) =
                     extract_failed_tests(&raw_annotations, raw_log.as_deref());
                 let annotations = filter_annotations(raw_annotations);
@@ -680,11 +681,16 @@ async fn triage_commit(
         .filter_map(|run| Some((rank(run)?, run)))
         .collect();
     suspects.sort_by_key(|(rank, _)| *rank);
-    let mut without_failure = None;
+    let mut without_failure: Option<CiTriage> = None;
+    let mut skipped_warnings: Vec<String> = Vec::new();
     for &(_, run) in suspects.iter().take(TRIAGED_RUNS) {
         let triage = remote.triage_run(run.clone(), opts).await?;
         if triage.failed_job_count == 0 {
-            without_failure.get_or_insert(triage);
+            if without_failure.is_none() {
+                without_failure = Some(triage);
+            } else {
+                skipped_warnings.extend(triage.warnings);
+            }
             continue;
         }
         let others: Vec<String> = suspects
@@ -693,6 +699,10 @@ async fn triage_commit(
             .map(|(_, other)| format!("{} ({})", other.name, other.id))
             .collect();
         let mut warnings = Vec::new();
+        if let Some(prev) = without_failure {
+            warnings.extend(prev.warnings);
+        }
+        warnings.extend(skipped_warnings);
         if !others.is_empty() {
             let others = others.join(", ");
             warnings.push(format!(
@@ -716,7 +726,8 @@ async fn triage_commit(
     if !failing.is_empty() {
         warning.push_str(&format!("; the failing checks are: {}", failing.join(", ")));
     }
-    Ok((without_failure, vec![warning]))
+    skipped_warnings.push(warning);
+    Ok((without_failure, skipped_warnings))
 }
 
 #[cfg(feature = "local")]
@@ -1715,6 +1726,89 @@ mod tests {
         assert_eq!(
             fj.log_excerpt.as_deref(),
             Some("test unit::bad ... FAILED\nERROR: Job failed: exit code 1")
+        );
+    }
+
+    #[cfg(all(feature = "github", feature = "local"))]
+    #[tokio::test]
+    async fn triage_commit_keeps_warnings_from_earlier_candidate_when_later_run_has_failed_jobs() {
+        use crate::{ClientOptions, StatusCheck};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "workflow_runs": [
+                    { "id": 10, "workflow_id": 1, "name": "wf10", "head_sha": "c1", "status": "completed", "conclusion": "failure", "head_branch": "dev" },
+                    { "id": 11, "workflow_id": 2, "name": "wf11", "head_sha": "c1", "status": "completed", "conclusion": "failure", "head_branch": "dev" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        // First candidate fails to list jobs -> returns 0 failed jobs + warning.
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/10/jobs"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        // Second candidate succeeds with a failed job.
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/runs/11/jobs"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jobs": [{ "id": 110, "run_id": 11, "name": "test", "status": "completed", "conclusion": "failure" }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/actions/jobs/110/logs"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("boom\n"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/check-runs/110/annotations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let repo = crate::open_url(
+            "https://github.com/o/r",
+            ClientOptions::default()
+                .with_base_url(server.uri())
+                .with_token("t")
+                .with_max_retries(0),
+        )
+        .unwrap();
+        let red = CommitStatus {
+            sha: "c1".into(),
+            state: CommitStatusState::Failure,
+            checks: vec![StatusCheck {
+                context: "ci".into(),
+                state: CommitStatusState::Failure,
+                description: None,
+                target_url: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        };
+        let (triage, warnings) = triage_commit(
+            &repo,
+            &red,
+            "c1",
+            &CiTriageOpts {
+                branch: Some("dev".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(triage.unwrap().run.unwrap().id, "11");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("workflow jobs unavailable for run '10'")),
+            "{warnings:?}"
         );
     }
 }

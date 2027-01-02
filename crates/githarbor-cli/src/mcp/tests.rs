@@ -646,6 +646,58 @@ async fn mcp_resources_prompts_watch_and_new_tools_work() {
         "test failed!"
     );
 
+    // watch_workflow_run does not re-fetch the run record for triage and surfaces job errors in warnings.
+    let single_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/actions/runs/91"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 91,
+            "workflow_id": 1,
+            "name": "CI",
+            "status": "completed",
+            "conclusion": "failure"
+        })))
+        .expect(1)
+        .mount(&single_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/o/r/actions/runs/91/jobs"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("server error"))
+        .expect(1)
+        .mount(&single_server)
+        .await;
+    let single_mcp = GitHarborMcp::new(
+        Some("https://github.com/o/r".into()),
+        ClientOptions::default()
+            .with_base_url(single_server.uri())
+            .with_token("t")
+            .with_max_retries(0)
+            .with_cli_credentials(false),
+    );
+    let watched_err_json = single_mcp
+        .watch_workflow_run_inner(
+            WatchWorkflowRunParam {
+                repo: None,
+                run_id: Some("91".into()),
+                branch: None,
+                interval_secs: Some(1),
+                timeout_secs: Some(10),
+                include_triage: Some(true),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let watched_err: serde_json::Value = serde_json::from_str(&watched_err_json).unwrap();
+    assert_eq!(watched_err["failed"], true);
+    assert!(
+        watched_err["triage"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("workflow jobs unavailable for run '91'"),
+        "{watched_err}"
+    );
+
     // Prompts
     assert_eq!(prompts::list_all_prompts().prompts.len(), 4);
     let mut args = serde_json::Map::new();
