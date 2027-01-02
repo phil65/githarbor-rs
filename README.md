@@ -31,12 +31,13 @@ Documentation: <https://phil65.github.io/githarbor-rs/> · Rust API: <https://do
   `create_pr_from_current_branch`, `create_pr_from_local_diff`).
 - **Agent-native composite views**: single-call, concurrently fanned-out, token-budgeted snapshots
   (`pr_context`, `ci_triage`, `workspace.brief`) that join PR metadata, Check Runs, unresolved
-  review threads, trimmed diffs, and ANSI-stripped failing CI log tails in one round-trip with
-  graceful per-forge degradation.
+  review threads, trimmed diffs, and error-centered CI failure excerpts with annotations and failed
+  test names in one round-trip with graceful per-forge degradation.
 - **Full repository, CI & release workflow**: issues, PR reviews/diffs/merges, review threads,
   comment lifecycle & emoji reactions, labels & milestones CRUD, CI/workflow debugging loop
-  (`list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `watch-run`, workflow artifacts,
-  `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit statuses,
+  (`list_workflow_runs`, `list_workflow_jobs`, `get_job_logs`, `list_job_annotations`, `watch-run`,
+  workflow artifacts, `dispatch_workflow`, `rerun_workflow_run`, `cancel_workflow_run`), commit
+  statuses,
   repository-scoped `search_issues` / `search_code`, `create_release`, `upload_release_asset`,
   cross-forge `create_pull_request_from_diff`, multi-file `commit_files`, and a raw `request_json` escape hatch.
 
@@ -180,10 +181,11 @@ githarbor search-code "resolve_token" --ext rs --repo .
 githarbor upload-asset v0.2.0 dist/app.tar.gz --repo .
 githarbor brief                                  # single-call workspace orientation + failing CI triage
 githarbor pr-context 42                          # PR metadata + CI + unresolved threads + trimmed diff
-githarbor ci-triage                              # failing jobs + failed steps + ANSI-stripped log tails
+githarbor ci-triage                              # failing jobs + annotations + failed tests + error excerpts
 githarbor workflow-runs --status completed --limit 5
 githarbor watch-run                              # poll latest workflow run until completion
 githarbor workflow-jobs <run-id> && githarbor job-logs <job-id>
+githarbor job-annotations <job-id>               # check-run annotations for a job (GitHub)
 githarbor pr-threads 42 --unresolved-only        # inspect & resolve PR review threads
 githarbor labels && githarbor milestones
 githarbor completions zsh > _githarbor           # bash | zsh | fish | elvish | powershell

@@ -42,7 +42,7 @@ print(ctx.pr.title, len(ctx.files), len(ctx.review_threads), ctx.diff_head_sha)
 
 triage = await repo.ci_triage()  # the latest run, or run_id=...
 for failed in triage.failed_jobs:
-    print(failed.job.name, failed.failed_steps, failed.log_tail)
+    print(failed.job.name, failed.failed_steps, failed.failed_tests, failed.log_excerpt)
 ```
 
 | Result | Fields |
@@ -51,6 +51,7 @@ for failed in triage.failed_jobs:
 | `CiTriage` | `run`, `total_jobs`, `failed_job_count`, `failed_jobs`, `skipped_failed_jobs`, `warnings` |
 | `WorkspaceBrief` | `status`, `pr`, `commit_status`, `unresolved_review_threads`, `ci_triage`, `warnings` |
 
-By default the diff is cut at 64 KiB, and a triage has the logs of at most 5 failed jobs, each with its
-last 200 lines or 16 KiB (a brief: 3 jobs, 120 lines, 8 KiB). A part that could not be read is missing and
-named in `warnings`.
+By default the diff is cut at 64 KiB, and a triage inspects at most 5 failed jobs (a brief: 3 jobs)
+in `error` mode — keeping up to 50 lines or 8 KiB ending at the first failed step's error marker,
+plus filtered annotations, failed test names, and runner failure detection (`log_mode="tail"` keeps
+the last 200 lines or 16 KiB). A part that could not be read is missing and named in `warnings`.

@@ -31,7 +31,7 @@ is no repository then, the token is not used.
 |---|---|
 | `full` | every tool (default) |
 | `core` | repository, files, search, issues, pull requests, raw API calls |
-| `ci` | workflow runs, jobs, logs, artifacts, commit status |
+| `ci` | workflow runs, jobs, logs, annotations, artifacts, commit status |
 | `review` | pull requests: diff, files, comments, review threads, reviews, merge, reactions |
 | `workspace` | the local checkout, and pull requests from it |
 
@@ -51,7 +51,7 @@ They are about the repository of `--repo`.
 | `githarbor://repo/info` | metadata of the repository |
 | `githarbor://pr/{number}` | a pull request with CI status, files, unresolved threads and diff |
 | `githarbor://issue/{number}` | an issue with its comments |
-| `githarbor://ci/latest`, `githarbor://ci/{run_id}` | failed jobs and steps of a run, with the end of their logs |
+| `githarbor://ci/latest`, `githarbor://ci/{run_id}` | failed jobs, steps, annotations, failed tests, and error-centered log excerpts |
 | `githarbor://file/{git_ref}/{path}` | a file at a branch, tag or commit |
 
 ## Prompts
