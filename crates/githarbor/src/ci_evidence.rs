@@ -3,10 +3,12 @@
 //! Error-centered excerpting, runner-image/no-runner detection, and the Vitest/Jest/pytest/
 //! go-test/cargo-test/RSpec test-name patterns are adapted from RelayRunner
 //! (`apps/api/src/reports/job-failures.ts` and `apps/api/src/checks/failing-tests.ts`,
-//! Apache-2.0), extended here with first-failed-step scoping, GitLab markers, and patterns for
-//! `bun test`, `cargo nextest`, Playwright, and pytest fatal aborts.
+//! Apache-2.0), extended here with streaming single-pass scanning, first-failed-step scoping,
+//! GitLab markers, and patterns for `bun test`, `cargo nextest`, Playwright, and pytest fatal
+//! aborts.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,8 @@ pub const MAX_FAILED_TESTS_PER_JOB: usize = 20;
 
 const MAX_ANNOTATION_CHARS: usize = 500;
 const MAX_TEST_NAME_CHARS: usize = 200;
+const RUNNER_LOG_TAIL_LINES: usize = 20;
+const GO_LOOKBACK_LINES: usize = 50;
 
 /// How [`crate::Repository::ci_triage`] slices each failing job's log.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +44,7 @@ pub enum CiLogMode {
 }
 
 /// Strip a leading GitHub-Actions-style ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?Z ?`),
-/// returning the whole-second timestamp and the remaining slice.
+/// preserving fractional seconds up to nanosecond precision.
 pub(crate) fn strip_leading_timestamp(line: &str) -> (Option<DateTime<Utc>>, &str) {
     let bytes = line.as_bytes();
     if bytes.len() < 20 {
@@ -71,10 +75,16 @@ pub(crate) fn strip_leading_timestamp(line: &str) -> (Option<DateTime<Utc>>, &st
         return (None, line);
     };
     let mut i = 19;
+    let mut nanos: u32 = 0;
     if i < bytes.len() && bytes[i] == b'.' {
         i += 1;
         let frac_start = i;
+        let mut scale: u32 = 100_000_000;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
+            if scale > 0 {
+                nanos += (bytes[i] - b'0') as u32 * scale;
+                scale /= 10;
+            }
             i += 1;
         }
         if i == frac_start {
@@ -89,7 +99,7 @@ pub(crate) fn strip_leading_timestamp(line: &str) -> (Option<DateTime<Utc>>, &st
         i += 1;
     }
     let ts = NaiveDate::from_ymd_opt(year, month, day)
-        .and_then(|d| d.and_hms_opt(hour, min, sec))
+        .and_then(|d| d.and_hms_nano_opt(hour, min, sec, nanos))
         .map(|dt| DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
     match ts {
         Some(dt) => (Some(dt), &line[i..]),
@@ -97,15 +107,80 @@ pub(crate) fn strip_leading_timestamp(line: &str) -> (Option<DateTime<Utc>>, &st
     }
 }
 
-/// Extract an error-centered log excerpt from the **whole** log, without timestamps or ANSI codes.
+/// Iterate lines of `raw` as borrowed slices with their `(start, end)` byte offsets (excluding `\n`
+/// and any trailing `\r`), without allocating.
+fn iter_lines(raw: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos >= bytes.len() {
+            return None;
+        }
+        let start = pos;
+        let rel_end = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(bytes.len() - start);
+        let end = start + rel_end;
+        pos = end + 1;
+        let line = raw[start..end]
+            .strip_suffix('\r')
+            .unwrap_or(&raw[start..end]);
+        Some((start, end, line))
+    })
+}
+
+fn clean_ansi(s: &str, strip_ansi: bool) -> Cow<'_, str> {
+    if !strip_ansi || !s.as_bytes().contains(&0x1b) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(strip_ansi_codes(s))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StepWindow {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    next_start: Option<DateTime<Utc>>,
+}
+
+/// Classify whether a log line timestamp falls in `[start, end]` of the first failed step.
 ///
-/// Searches the full log before cutting:
-/// 1. Prefers the last `##[error]` line before `Post job cleanup.` (when an error occurred before
-///    post-job cleanup). If `steps` identifies a first failed step with timestamps, scopes the
-///    search to that step's `[started_at, completed_at]` window so a later failed step does not
-///    hide the first failure.
-/// 2. Without any `##[error]` line, falls back to forge-specific failure markers (GitLab's
-///    `ERROR: Job failed`), and otherwise the end of the log.
+/// Returns `Some(true)` for a clear match, `Some(false)` when the step has whole-second precision
+/// only and the line's second also fits `next_start`, or `None` when outside the step window.
+fn classify_step_ts(ts: DateTime<Utc>, win: StepWindow) -> Option<bool> {
+    if ts < win.start {
+        return None;
+    }
+    if win.end.timestamp_subsec_nanos() != 0 {
+        return (ts <= win.end).then_some(true);
+    }
+    // Whole-second step end: the entire last second belongs to the step.
+    if ts.timestamp() > win.end.timestamp() {
+        return None;
+    }
+    let ambiguous = win.next_start.is_some_and(|ns| {
+        if ns.timestamp_subsec_nanos() != 0 {
+            ts >= ns
+        } else {
+            ts.timestamp() >= ns.timestamp()
+        }
+    });
+    Some(!ambiguous)
+}
+
+/// Extract an error-centered log excerpt from the **whole** log in a single borrowed pass,
+/// stripping timestamps and ANSI codes only from lines that can match or are kept.
+///
+/// Order of trust for the excerpt's end:
+/// 1. When `steps` gives timestamps for the first failed step: the last marked line (`##[error]`,
+///    or `ERROR: Job failed`) within that step's time window (even if after `Post job cleanup.`),
+///    preferring lines that do not overlap the next step's start second. If that step has no
+///    marked line, ends at the last line within its time window rather than another step's error.
+/// 2. Without step timestamps (or if no log lines carry timestamps inside the step): the last
+///    `##[error]` before `Post job cleanup.` (if any precedes cleanup), else the last `##[error]`,
+///    else GitLab's `ERROR: Job failed`, else the tail.
 pub fn excerpt_log(
     raw: &str,
     steps: &[WorkflowStep],
@@ -118,46 +193,143 @@ pub fn excerpt_log(
         return (String::new(), !raw.is_empty(), total_bytes);
     }
 
-    let mut lines: Vec<(Option<DateTime<Utc>>, String)> = raw
-        .split('\n')
-        .map(|raw_line| {
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let (ts, rest) = strip_leading_timestamp(line);
-            let text = if strip_ansi {
-                strip_ansi_codes(rest)
+    let step_window = first_failed_step_window(steps);
+
+    let mut last_non_blank_end: Option<usize> = None;
+    let mut post_cleanup_seen = false;
+    let mut err_before_cleanup: Option<usize> = None;
+    let mut err_any: Option<usize> = None;
+    let mut gitlab_any: Option<usize> = None;
+
+    let mut step_clear_err: Option<usize> = None;
+    let mut step_ambig_err: Option<usize> = None;
+    let mut step_clear_gitlab: Option<usize> = None;
+    let mut step_ambig_gitlab: Option<usize> = None;
+    let mut step_clear_last: Option<usize> = None;
+    let mut step_ambig_last: Option<usize> = None;
+
+    for (_start, end, raw_line) in iter_lines(raw) {
+        let (ts, rest) = strip_leading_timestamp(raw_line);
+        let has_esc = strip_ansi && rest.as_bytes().contains(&0x1b);
+
+        let is_blank = if !has_esc {
+            rest.trim().is_empty()
+        } else {
+            clean_ansi(rest, true).trim().is_empty()
+        };
+        if is_blank {
+            continue;
+        }
+        last_non_blank_end = Some(end);
+
+        // Only strip ANSI when a marker substring could possibly be present.
+        let maybe_error = rest.contains("##[error]") || (has_esc && rest.contains("error]"));
+        let maybe_gitlab =
+            rest.contains("ERROR: Job failed") || (has_esc && rest.contains("Job failed"));
+        let maybe_cleanup = !post_cleanup_seen && rest.contains("Post job cleanup.");
+
+        let (is_error, is_gitlab, is_cleanup) = if maybe_error || maybe_gitlab || maybe_cleanup {
+            let text = clean_ansi(rest, strip_ansi);
+            (
+                text.contains("##[error]"),
+                text.contains("ERROR: Job failed"),
+                !post_cleanup_seen && text.trim() == "Post job cleanup.",
+            )
+        } else {
+            (false, false, false)
+        };
+
+        if is_cleanup {
+            post_cleanup_seen = true;
+        }
+        if is_error {
+            err_any = Some(end);
+            if !post_cleanup_seen {
+                err_before_cleanup = Some(end);
+            }
+        } else if is_gitlab {
+            gitlab_any = Some(end);
+        }
+
+        if let (Some(win), Some(line_ts)) = (step_window, ts)
+            && let Some(is_clear) = classify_step_ts(line_ts, win)
+        {
+            if is_clear {
+                step_clear_last = Some(end);
+                if is_error {
+                    step_clear_err = Some(end);
+                } else if is_gitlab {
+                    step_clear_gitlab = Some(end);
+                }
             } else {
-                rest.to_string()
-            };
-            (ts, text)
-        })
-        .collect();
-
-    while lines.last().is_some_and(|(_, l)| l.trim().is_empty()) {
-        lines.pop();
+                step_ambig_last = Some(end);
+                if is_error {
+                    step_ambig_err = Some(end);
+                } else if is_gitlab {
+                    step_ambig_gitlab = Some(end);
+                }
+            }
+        }
     }
-    if lines.is_empty() {
+
+    let Some(last_nb) = last_non_blank_end else {
         return (String::new(), false, total_bytes);
+    };
+
+    let anchor_end = if step_window.is_some() {
+        step_clear_err
+            .or(step_ambig_err)
+            .or(step_clear_gitlab)
+            .or(step_ambig_gitlab)
+            .or(step_clear_last)
+            .or(step_ambig_last)
+            .or(err_before_cleanup)
+            .or(err_any)
+            .or(gitlab_any)
+            .unwrap_or(last_nb)
+    } else {
+        err_before_cleanup
+            .or(err_any)
+            .or(gitlab_any)
+            .unwrap_or(last_nb)
+    };
+
+    // Walk backwards from `anchor_end`, keeping at most `max_lines` and `max_bytes`.
+    let mut kept: Vec<String> = Vec::with_capacity(max_lines.min(64));
+    let mut kept_bytes = 0usize;
+    let mut cursor = anchor_end;
+    let mut truncated = anchor_end < last_nb;
+
+    while kept.len() < max_lines {
+        let line_start = raw[..cursor].rfind('\n').map_or(0, |nl| nl + 1);
+        let raw_line = raw[line_start..cursor]
+            .strip_suffix('\r')
+            .unwrap_or(&raw[line_start..cursor]);
+        let (_, rest) = strip_leading_timestamp(raw_line);
+        let cleaned = clean_ansi(rest, strip_ansi);
+
+        let added = cleaned.len() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && kept_bytes + added > max_bytes {
+            truncated = true;
+            break;
+        }
+        kept_bytes += added;
+        kept.push(cleaned.into_owned());
+
+        if line_start == 0 {
+            break;
+        }
+        cursor = line_start - 1;
+        if kept.len() == max_lines {
+            // There is at least one line before `line_start`.
+            truncated = true;
+        }
     }
 
-    let end_idx = find_error_anchor(&lines, steps);
-    let mut start_idx = (end_idx + 1).saturating_sub(max_lines);
-    let mut truncated = start_idx > 0 || end_idx + 1 < lines.len();
-
-    let mut bytes: usize = lines[start_idx..=end_idx]
-        .iter()
-        .map(|(_, l)| l.len())
-        .sum::<usize>()
-        + (end_idx - start_idx);
-
-    while bytes > max_bytes && start_idx < end_idx {
-        bytes -= lines[start_idx].1.len() + 1;
-        start_idx += 1;
-        truncated = true;
-    }
-
-    let mut out = String::with_capacity(bytes.min(max_bytes));
-    for (offset, (_, line)) in lines[start_idx..=end_idx].iter().enumerate() {
-        if offset > 0 {
+    kept.reverse();
+    let mut out = String::with_capacity(kept_bytes.min(max_bytes));
+    for (idx, line) in kept.iter().enumerate() {
+        if idx > 0 {
             out.push('\n');
         }
         out.push_str(line);
@@ -175,46 +347,21 @@ pub fn excerpt_log(
     (out, truncated, total_bytes)
 }
 
-fn find_error_anchor(lines: &[(Option<DateTime<Utc>>, String)], steps: &[WorkflowStep]) -> usize {
-    let post_cleanup_idx = lines
+fn first_failed_step_window(steps: &[WorkflowStep]) -> Option<StepWindow> {
+    let fi = steps
         .iter()
-        .position(|(_, l)| l.trim() == "Post job cleanup.");
-
-    let search_end = match post_cleanup_idx {
-        Some(pc) if lines[..pc].iter().any(|(_, l)| l.contains("##[error]")) => pc,
-        _ => lines.len(),
-    };
-
-    let first_failed_step = steps
+        .position(|s| is_failed_outcome(&s.status, s.conclusion.as_deref()))?;
+    let step = &steps[fi];
+    let (start, end) = (step.started_at?, step.completed_at?);
+    let next_start = steps[fi + 1..]
         .iter()
-        .find(|s| is_failed_outcome(&s.status, s.conclusion.as_deref()));
-
-    if let Some(step) = first_failed_step
-        && let (Some(start), Some(end)) = (step.started_at, step.completed_at)
-        && let Some(idx) = (0..search_end).rev().find(|&i| {
-            lines[i].1.contains("##[error]")
-                && lines[i].0.is_some_and(|ts| ts >= start && ts <= end)
-        })
-    {
-        return idx;
-    }
-
-    if let Some(idx) = (0..search_end)
-        .rev()
-        .find(|&i| lines[i].1.contains("##[error]"))
-    {
-        return idx;
-    }
-
-    // Forge-specific failure markers when no `##[error]` exists (e.g. GitLab Runner).
-    if let Some(idx) = (0..lines.len())
-        .rev()
-        .find(|&i| lines[i].1.contains("ERROR: Job failed"))
-    {
-        return idx;
-    }
-
-    lines.len() - 1
+        .filter_map(|s| s.started_at)
+        .find(|&ns| ns >= start);
+    Some(StepWindow {
+        start,
+        end,
+        next_start,
+    })
 }
 
 /// Filter noisy annotations for CI triage and cap to [`MAX_ANNOTATIONS_PER_JOB`].
@@ -235,20 +382,76 @@ pub fn filter_annotations(annotations: Vec<JobAnnotation>) -> Vec<JobAnnotation>
 
 /// Detect whether the job failed due to runner infrastructure rather than user code.
 ///
-/// True when no user step ever ran, or when GitHub annotations report that the job was not
-/// acquired by a runner or lost communication with its runner (no-runner pattern from RelayRunner,
-/// Apache-2.0).
-pub fn is_runner_failed(job: &WorkflowJob, raw_annotations: &[JobAnnotation]) -> bool {
+/// True when:
+/// - GitHub annotations report no runner acquired or lost runner communication (adapted from
+///   RelayRunner, Apache-2.0),
+/// - The end of the log has a runner-emitted `##[error]` line reporting runner shutdown or lost
+///   communication (not plain stdout inside a test), or
+/// - The job is not cancelled, reports steps, and no user step ever ran.
+///
+/// Never true for a cancelled job without an explicit runner-failure sign, and never inferred from
+/// missing `runner_name` / `started_at` alone on forges that do not report steps.
+pub fn is_runner_failed(
+    job: &WorkflowJob,
+    raw_annotations: &[JobAnnotation],
+    raw_log: Option<&str>,
+) -> bool {
     if raw_annotations
         .iter()
         .any(|a| is_runner_failure_annotation(&a.message))
     {
         return true;
     }
+    if raw_log.is_some_and(log_tail_has_runner_failure) {
+        return true;
+    }
+    if is_cancelled_outcome(&job.status, job.conclusion.as_deref()) {
+        return false;
+    }
     if !job.steps.is_empty() {
         return !job.steps.iter().any(step_ran);
     }
-    job.runner_name.is_none() && job.started_at.is_none()
+    false
+}
+
+fn is_cancelled_outcome(status: &str, conclusion: Option<&str>) -> bool {
+    let is_cancel = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "cancelled" | "canceled"
+        )
+    };
+    is_cancel(status) || conclusion.is_some_and(is_cancel)
+}
+
+fn log_tail_has_runner_failure(raw_log: &str) -> bool {
+    let mut cursor = raw_log.len();
+    let mut seen_non_blank = 0usize;
+    while seen_non_blank < RUNNER_LOG_TAIL_LINES {
+        let line_start = raw_log[..cursor].rfind('\n').map_or(0, |nl| nl + 1);
+        let raw_line = raw_log[line_start..cursor]
+            .strip_suffix('\r')
+            .unwrap_or(&raw_log[line_start..cursor]);
+        let (_, rest) = strip_leading_timestamp(raw_line);
+        let cleaned = clean_ansi(rest, true);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            seen_non_blank += 1;
+            if let Some(msg) = trimmed.strip_prefix("##[error]") {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("the runner has received a shutdown signal")
+                    || lower.contains("lost communication with the server")
+                {
+                    return true;
+                }
+            }
+        }
+        if line_start == 0 {
+            break;
+        }
+        cursor = line_start - 1;
+    }
+    false
 }
 
 fn step_ran(step: &WorkflowStep) -> bool {
@@ -333,20 +536,19 @@ fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
     false
 }
 
-/// Extract unique failed test names for a job: from failure annotations if they name tests, else
-/// from the whole log. Caps at [`MAX_FAILED_TESTS_PER_JOB`] and returns `(names, omitted_count)`.
+/// Extract unique failed test names for a job: names found in the whole log go first, and
+/// failure annotations on test files fill in if the log yielded none. Caps at
+/// [`MAX_FAILED_TESTS_PER_JOB`] and returns `(names, omitted_count)`.
 pub fn extract_failed_tests(
     annotations: &[JobAnnotation],
     raw_log: Option<&str>,
 ) -> (Vec<String>, usize) {
-    let mut names: Vec<String> = annotations
-        .iter()
-        .filter_map(test_from_annotation)
-        .collect();
-    if names.is_empty()
-        && let Some(log) = raw_log
-    {
-        names = tests_from_log(log);
+    let mut names = raw_log.map(tests_from_log).unwrap_or_default();
+    if names.is_empty() {
+        names = annotations
+            .iter()
+            .filter_map(test_from_annotation)
+            .collect();
     }
 
     let mut seen = HashSet::new();
@@ -362,8 +564,8 @@ pub fn extract_failed_tests(
 }
 
 /// Extract a test name from a failure annotation on a test file (adapted from RelayRunner
-/// `failing-tests.ts`, Apache-2.0). Skips error-summary titles (e.g. Bun's
-/// `error: expect(received)...`) so log parsing can recover the real test names.
+/// `failing-tests.ts`, Apache-2.0). Requires a non-empty, non-error title so title-less or
+/// linter/Bun error annotations do not pose as test names.
 pub fn test_from_annotation(annotation: &JobAnnotation) -> Option<String> {
     if !annotation
         .level
@@ -377,26 +579,20 @@ pub fn test_from_annotation(annotation: &JobAnnotation) -> Option<String> {
     if !is_test_file(&path) {
         return None;
     }
-    if let Some(title) = annotation
+    let title = annotation
         .title
         .as_deref()
         .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        if looks_like_error_title(title) {
-            return None;
-        }
-        let combined = if title.contains(&path) {
-            title.to_string()
-        } else {
-            format!("{path} > {title}")
-        };
-        return Some(clean_test_name(&combined));
+        .filter(|t| !t.is_empty())?;
+    if looks_like_error_title(title) {
+        return None;
     }
-    Some(clean_test_name(&match annotation.start_line {
-        Some(line) => format!("{path}:{line}"),
-        None => path,
-    }))
+    let combined = if title.contains(&path) {
+        title.to_string()
+    } else {
+        format!("{path} > {title}")
+    };
+    Some(clean_test_name(&combined))
 }
 
 fn looks_like_error_title(title: &str) -> bool {
@@ -437,8 +633,19 @@ fn is_test_file(path: &str) -> bool {
     {
         return true;
     }
+    has_js_test_suffix(file)
+}
+
+fn has_js_ext(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs", ".cts", ".mts"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn has_js_test_suffix(file_lower: &str) -> bool {
     for ext in [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs", ".cts", ".mts"] {
-        if let Some(stem) = file.strip_suffix(ext)
+        if let Some(stem) = file_lower.strip_suffix(ext)
             && (stem.ends_with(".test")
                 || stem.ends_with("_test")
                 || stem.ends_with("-test")
@@ -452,84 +659,160 @@ fn is_test_file(path: &str) -> bool {
     false
 }
 
-/// Extract failed test names from a whole CI log across Vitest, Jest, pytest, go test, cargo test,
-/// RSpec, `bun test`, `cargo nextest`, and Playwright.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PwSection {
+    None,
+    Failed,
+    Flaky,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextestOutcome {
+    Failed,
+    Passed,
+}
+
+/// Fast ASCII/UTF-8 hint check so 100 MB logs with colour codes skip `strip_ansi_codes` on
+/// ordinary lines that cannot match any runner pattern or summary header.
+fn line_could_match_test(rest: &str) -> bool {
+    rest.contains("FAIL")
+        || rest.contains("●")
+        || rest.contains("Fatal Python error:")
+        || rest.contains("rspec ")
+        || rest.contains("(fail)")
+        || rest.contains("TIMEOUT")
+        || rest.contains("ABORT")
+        || rest.contains("PASS")
+        || rest.contains("FLAKY")
+        || rest.contains("›")
+        || rest.contains(" > ")
+        || rest.contains("failed")
+        || rest.contains("flaky")
+        || rest.contains("passed")
+        || rest.contains("skipped")
+        || rest.contains("did not run")
+        || rest.contains("timed out")
+}
+
+/// Extract failed test names from a whole CI log in a single borrowed streaming pass across
+/// Vitest, Jest, pytest, `go test`, `cargo test`, RSpec, `bun test`, `cargo nextest`, and
+/// Playwright.
 ///
-/// Patterns for Vitest, Jest, pytest, go test, cargo test, and RSpec are adapted from RelayRunner
-/// (`apps/api/src/checks/failing-tests.ts`, Apache-2.0).
+/// Patterns for Vitest, Jest, pytest, `go test`, `cargo test`, and RSpec are adapted from
+/// RelayRunner (`apps/api/src/checks/failing-tests.ts`, Apache-2.0).
 pub fn tests_from_log(raw: &str) -> Vec<String> {
-    let lines: Vec<String> = raw
-        .split('\n')
-        .map(|l| {
-            let line = l.strip_suffix('\r').unwrap_or(l);
-            let (_, rest) = strip_leading_timestamp(line);
-            let clean = strip_ansi_codes(rest);
-            clean
-                .strip_prefix("##[error]")
-                .unwrap_or(&clean)
-                .to_string()
-        })
-        .collect();
-
-    let mut names = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     let mut jest_file = String::new();
+    let mut prev_raw_lines: VecDeque<&str> = VecDeque::with_capacity(GO_LOOKBACK_LINES + 1);
 
-    for (index, line) in lines.iter().enumerate() {
-        if let Some(file) = parse_jest_file_line(line) {
-            jest_file = file.to_string();
-            continue;
+    // Track nextest outcomes so tests that fail on try 1 and pass on retry are excluded.
+    let mut nextest_order: Vec<String> = Vec::new();
+    let mut nextest_failed: HashMap<String, bool> = HashMap::new();
+
+    // Track Playwright end summary (`N failed` / `N flaky`) vs inline failures.
+    let mut pw_section = PwSection::None;
+    let mut pw_summary_failed: Vec<String> = Vec::new();
+    let mut pw_summary_flaky: HashSet<String> = HashSet::new();
+    let mut pw_inline: Vec<String> = Vec::new();
+
+    let mut lines = iter_lines(raw).peekable();
+    while let Some((_start, _end, raw_line)) = lines.next() {
+        let (_, rest) = strip_leading_timestamp(raw_line);
+        if line_could_match_test(rest) {
+            let cleaned_cow = clean_ansi(rest, true);
+            let line = cleaned_cow
+                .strip_prefix("##[error]")
+                .unwrap_or(&cleaned_cow);
+
+            if let Some(new_section) = parse_playwright_section_header(line) {
+                pw_section = new_section;
+            } else if pw_section != PwSection::None {
+                if line.trim().is_empty() || line.starts_with("##[") {
+                    pw_section = PwSection::None;
+                } else if let Some(entry) = parse_playwright_entry(line.trim()) {
+                    let clean = clean_test_name(&entry);
+                    match pw_section {
+                        PwSection::Failed => pw_summary_failed.push(clean),
+                        PwSection::Flaky => {
+                            pw_summary_flaky.insert(clean);
+                        }
+                        PwSection::None => {}
+                    }
+                    push_prev_line(&mut prev_raw_lines, raw_line);
+                    continue;
+                } else {
+                    pw_section = PwSection::None;
+                }
+            }
+
+            if let Some(file) = parse_jest_file_line(line) {
+                jest_file.clear();
+                jest_file.push_str(file);
+            } else if let Some((outcome, name)) = parse_nextest_event(line) {
+                let clean = clean_test_name(&name);
+                match outcome {
+                    NextestOutcome::Failed => {
+                        if !nextest_failed.contains_key(&clean) {
+                            nextest_order.push(clean.clone());
+                        }
+                        nextest_failed.insert(clean, true);
+                    }
+                    NextestOutcome::Passed => {
+                        nextest_failed.insert(clean, false);
+                    }
+                }
+            } else if let Some(name) = parse_vitest_failure(line) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_jest_failure(line, &jest_file) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_pytest_failure(line) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) =
+                parse_go_test_failure(line, &prev_raw_lines, lines.peek().map(|&(_, _, l)| l))
+            {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_cargo_test_failure(line) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_rspec_failure(line) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_bun_test_failure(line) {
+                names.push(clean_test_name(&name));
+            } else if let Some(name) = parse_playwright_inline(line) {
+                pw_inline.push(clean_test_name(&name));
+            }
+        } else if pw_section != PwSection::None
+            && (rest.trim().is_empty() || rest.starts_with("##["))
+        {
+            pw_section = PwSection::None;
         }
-        if let Some(name) = match_test_failure(line, &jest_file, &lines, index) {
-            names.push(clean_test_name(&name));
+
+        push_prev_line(&mut prev_raw_lines, raw_line);
+    }
+
+    for name in nextest_order {
+        if nextest_failed.get(&name) == Some(&true) {
+            names.push(name);
         }
+    }
+
+    if !pw_summary_failed.is_empty() || !pw_summary_flaky.is_empty() {
+        names.extend(pw_summary_failed);
+    } else {
+        names.extend(
+            pw_inline
+                .into_iter()
+                .filter(|name| !pw_summary_flaky.contains(name)),
+        );
     }
 
     names
 }
 
-fn match_test_failure(
-    line: &str,
-    jest_file: &str,
-    lines: &[String],
-    index: usize,
-) -> Option<String> {
-    // 1. cargo nextest: "        FAIL [   0.042s] crate::bin module::test"
-    if let Some(name) = parse_nextest_failure(line) {
-        return Some(name);
+fn push_prev_line<'a>(buf: &mut VecDeque<&'a str>, line: &'a str) {
+    if buf.len() == GO_LOOKBACK_LINES {
+        buf.pop_front();
     }
-    // 2. Vitest: " FAIL  test/a.spec.ts > suite > case" (optional "|project| " prefix)
-    if let Some(name) = parse_vitest_failure(line) {
-        return Some(name);
-    }
-    // 3. Jest: "  ● suite › case"
-    if let Some(name) = parse_jest_failure(line, jest_file) {
-        return Some(name);
-    }
-    // 4. pytest: "FAILED tests/test_a.py::test_case - AssertionError" or fatal abort line
-    if let Some(name) = parse_pytest_failure(line) {
-        return Some(name);
-    }
-    // 5. go test: "--- FAIL: TestCase (0.01s)"
-    if let Some(name) = parse_go_test_failure(line, lines, index) {
-        return Some(name);
-    }
-    // 6. cargo test: "test module::case ... FAILED"
-    if let Some(name) = parse_cargo_test_failure(line) {
-        return Some(name);
-    }
-    // 7. RSpec: "rspec ./spec/a_spec.rb:12 # Thing does it"
-    if let Some(name) = parse_rspec_failure(line) {
-        return Some(name);
-    }
-    // 8. bun test: "(fail) suite > case [1.23ms]" or "✗ suite > case [1.23ms]"
-    if let Some(name) = parse_bun_test_failure(line) {
-        return Some(name);
-    }
-    // 9. Playwright: "  1) [chromium] › tests/a.spec.ts:12:5 › suite › case ───"
-    if let Some(name) = parse_playwright_failure(line) {
-        return Some(name);
-    }
-    None
+    buf.push_back(line);
 }
 
 fn parse_jest_file_line(line: &str) -> Option<&str> {
@@ -539,7 +822,6 @@ fn parse_jest_file_line(line: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.trim_start();
-    // Exclude Vitest ("file > suite") and nextest ("FAIL [ 0.01s]").
     if rest.starts_with('[') || rest.contains(" > ") {
         return None;
     }
@@ -548,11 +830,7 @@ fn parse_jest_file_line(line: &str) -> Option<&str> {
     if !after.is_empty() && !(after.starts_with('(') && after.ends_with(')')) {
         return None;
     }
-    let lower = file.to_ascii_lowercase();
-    let js_ext = [".js", ".jsx", ".ts", ".tsx", ".cjs", ".mjs", ".cts", ".mts"]
-        .iter()
-        .any(|ext| lower.ends_with(ext));
-    js_ext.then_some(file)
+    has_js_ext(file).then_some(file)
 }
 
 fn parse_vitest_failure(line: &str) -> Option<String> {
@@ -565,9 +843,8 @@ fn parse_vitest_failure(line: &str) -> Option<String> {
         let close = rest[1..].find('|')?;
         rest = rest[close + 2..].trim_start();
     }
-    // Vitest prints "<file> > <suite> > <case>".
     let (head, _) = rest.split_once(" > ")?;
-    if head.is_empty() || head.contains(char::is_whitespace) {
+    if head.is_empty() || head.contains(char::is_whitespace) || !has_js_ext(head) {
         return None;
     }
     Some(rest.trim_end().to_string())
@@ -585,29 +862,62 @@ fn parse_jest_failure(line: &str, jest_file: &str) -> Option<String> {
     }
 }
 
+/// Cut a pytest `FAILED <nodeid> - <reason>` line at `" - "` only when outside `[...]` brackets,
+/// so parametrized IDs containing spaces or `" - "` stay intact.
+fn split_pytest_node_id(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 && rest[i..].starts_with(" - ") => {
+                return rest[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    rest.trim()
+}
+
+fn is_pytest_node_id(node: &str) -> bool {
+    let Some((file, test)) = node.split_once("::") else {
+        return false;
+    };
+    !test.is_empty() && file.ends_with(".py") && !file.contains(char::is_whitespace)
+}
+
 fn parse_pytest_failure(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("FAILED ") {
-        let node = rest.split_once(" - ").map_or(rest, |(left, _)| left).trim();
-        if node.contains("::") {
+        let node = split_pytest_node_id(rest);
+        if is_pytest_node_id(node) {
             return Some(node.to_string());
         }
     }
     if let Some((before, _)) = line.split_once(" Fatal Python error:") {
         let node = before.trim();
-        if node.contains("::") && !node.contains(char::is_whitespace) {
+        if is_pytest_node_id(node) && !node.contains(char::is_whitespace) {
             return Some(node.to_string());
         }
     }
     None
 }
 
-fn parse_go_test_failure(line: &str, lines: &[String], index: usize) -> Option<String> {
+fn parse_go_test_failure(
+    line: &str,
+    prev_raw_lines: &VecDeque<&str>,
+    next_raw_line: Option<&str>,
+) -> Option<String> {
     let rest = line.trim_start().strip_prefix("--- FAIL: ")?;
-    let test = rest.split_whitespace().next()?;
-    if test.is_empty() {
+    let mut parts = rest.split_whitespace();
+    let test = parts.next()?;
+    let dur = parts.next()?;
+    if test.is_empty() || !(dur.starts_with('(') && dur.ends_with("s)")) {
         return None;
     }
-    let file = go_test_file(lines, index, test);
+    let file = go_test_file(prev_raw_lines, next_raw_line, test);
     Some(match file {
         Some(f) => format!("{f} > {test}"),
         None => test.to_string(),
@@ -626,21 +936,30 @@ fn go_location(line: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(file)
 }
 
-fn go_test_file<'a>(lines: &'a [String], index: usize, test: &str) -> Option<&'a str> {
-    if let Some(next) = lines.get(index + 1)
-        && let Some(file) = go_location(next)
-    {
-        return Some(file);
+fn go_test_file(
+    prev_raw_lines: &VecDeque<&str>,
+    next_raw_line: Option<&str>,
+    test: &str,
+) -> Option<String> {
+    if let Some(next_raw) = next_raw_line {
+        let (_, next_rest) = strip_leading_timestamp(next_raw);
+        let next_clean = clean_ansi(next_rest, true);
+        if let Some(file) = go_location(&next_clean) {
+            return Some(file.to_string());
+        }
     }
     let run_marker = format!("=== RUN   {test}");
-    let start = index.saturating_sub(50);
-    let mut found = None;
-    for i in (start..index).rev() {
-        if lines[i].trim_end() == run_marker {
+    let mut found: Option<String> = None;
+    for &raw in prev_raw_lines.iter().rev() {
+        let (_, rest) = strip_leading_timestamp(raw);
+        let clean = clean_ansi(rest, true);
+        if clean.trim_end() == run_marker {
             return found;
         }
-        if found.is_none() {
-            found = go_location(&lines[i]);
+        if found.is_none()
+            && let Some(file) = go_location(&clean)
+        {
+            found = Some(file.to_string());
         }
     }
     None
@@ -651,7 +970,12 @@ fn parse_cargo_test_failure(line: &str) -> Option<String> {
         .strip_prefix("test ")?
         .strip_suffix(" ... FAILED")?
         .trim();
-    (!mid.is_empty()).then(|| mid.to_string())
+    if mid.is_empty() {
+        return None;
+    }
+    let is_unit = !mid.contains(char::is_whitespace);
+    let is_doctest = mid.contains(" - ") && mid.contains("(line ");
+    (is_unit || is_doctest).then(|| mid.to_string())
 }
 
 fn parse_rspec_failure(line: &str) -> Option<String> {
@@ -660,14 +984,14 @@ fn parse_rspec_failure(line: &str) -> Option<String> {
     if loc.is_empty() || loc.contains(char::is_whitespace) || desc.trim().is_empty() {
         return None;
     }
+    if !(loc.contains("_spec.rb") || loc.contains(".rb:")) {
+        return None;
+    }
     Some(format!("{loc} # {}", desc.trim()))
 }
 
 fn parse_bun_test_failure(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = trimmed
-        .strip_prefix("(fail) ")
-        .or_else(|| trimmed.strip_prefix("✗ "))?;
+    let rest = line.trim_start().strip_prefix("(fail) ")?;
     let name = strip_trailing_duration_brackets(rest.trim_end());
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -689,37 +1013,97 @@ fn strip_trailing_duration_brackets(s: &str) -> &str {
     if is_dur { prefix.trim_end() } else { s }
 }
 
-fn parse_nextest_failure(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = ["FAIL", "TIMEOUT", "LEAK-FAIL", "ABORT"]
+fn parse_nextest_event(line: &str) -> Option<(NextestOutcome, String)> {
+    let mut trimmed = line.trim_start();
+    // Optional retry prefix: "TRY 2 FAIL [ 0.118s] ..." or "TRY 2 PASS [ 0.095s] ..."
+    let mut had_try_prefix = false;
+    if let Some(after_try) = trimmed.strip_prefix("TRY ") {
+        let digits = after_try.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after_try[digits..].starts_with(char::is_whitespace) {
+            had_try_prefix = true;
+            trimmed = after_try[digits..].trim_start();
+        }
+    }
+
+    let (outcome, rest) = if let Some(r) = ["FAIL", "TIMEOUT", "LEAK-FAIL", "ABORT"]
         .iter()
-        .find_map(|tag| trimmed.strip_prefix(tag))?;
+        .find_map(|tag| trimmed.strip_prefix(tag))
+    {
+        (NextestOutcome::Failed, r)
+    } else if let Some(r) = trimmed.strip_prefix("FLAKY") {
+        (NextestOutcome::Passed, r)
+    } else {
+        (NextestOutcome::Passed, trimmed.strip_prefix("PASS")?)
+    };
+
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    let rest = rest.trim_start();
+    let mut rest = rest.trim_start();
+
+    // FLAKY may carry "2/2 " before "[ 0.042s]".
+    if !rest.starts_with('[')
+        && let Some((ratio, after_ratio)) = rest.split_once(char::is_whitespace)
+        && ratio.contains('/')
+        && ratio.bytes().all(|b| b.is_ascii_digit() || b == b'/')
+    {
+        rest = after_ratio.trim_start();
+    }
+
     let after_open = rest.strip_prefix('[')?;
     let (dur, after_close) = after_open.split_once(']')?;
     let dur = dur.trim();
     if !dur.ends_with('s') || !dur.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
+
     let mut name = after_close.trim();
-    // Optional retry attempt badge such as "(1/2) " or "(2/3) ".
+    let mut had_retry_badge = false;
     if let Some(after_paren) = name.strip_prefix('(')
         && let Some((badge, tail)) = after_paren.split_once(')')
         && badge.contains('/')
         && badge.bytes().all(|b| b.is_ascii_digit() || b == b'/')
     {
+        had_retry_badge = true;
         name = tail.trim_start();
     }
-    (!name.is_empty() && name.contains(char::is_whitespace)).then(|| name.to_string())
+
+    // Ignore plain non-retry PASS lines to keep the map small on large passing suites.
+    if outcome == NextestOutcome::Passed
+        && !had_try_prefix
+        && !had_retry_badge
+        && !trimmed.starts_with("FLAKY")
+    {
+        return None;
+    }
+
+    (!name.is_empty() && name.contains(char::is_whitespace)).then(|| (outcome, name.to_string()))
 }
 
-fn parse_playwright_failure(line: &str) -> Option<String> {
+fn parse_playwright_section_header(line: &str) -> Option<PwSection> {
     let trimmed = line.trim();
-    // Summary form: "1) [chromium] › tests/a.spec.ts:12:5 › suite › case ─────"
-    // List form:    "✘  1 [chromium] › tests/a.spec.ts:12:5 › suite › case (1.2s)"
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = trimmed[digits..].strip_prefix(' ')?;
+    if rest == "failed" {
+        Some(PwSection::Failed)
+    } else if rest == "flaky" {
+        Some(PwSection::Flaky)
+    } else if rest.starts_with("passed")
+        || rest.starts_with("skipped")
+        || rest.starts_with("did not run")
+        || rest.starts_with("timed out")
+    {
+        Some(PwSection::None)
+    } else {
+        None
+    }
+}
+
+fn parse_playwright_inline(line: &str) -> Option<String> {
+    let trimmed = line.trim();
     let rest = if let Some(after_mark) = trimmed
         .strip_prefix('✘')
         .or_else(|| trimmed.strip_prefix('×'))
@@ -746,7 +1130,11 @@ fn parse_playwright_failure(line: &str) -> Option<String> {
         }
         after_paren.trim_start()
     };
+    parse_playwright_entry(rest)
+}
 
+fn parse_playwright_entry(rest: &str) -> Option<String> {
+    let rest = rest.strip_prefix("- ").unwrap_or(rest).trim();
     let sep = if rest.contains(" › ") {
         " › "
     } else if rest.contains(" > ") {
@@ -766,7 +1154,6 @@ fn parse_playwright_failure(line: &str) -> Option<String> {
         cleaned = prefix.trim_end();
     }
 
-    // Require at least one segment that looks like a test file (optionally with :line:col).
     let mut has_spec_segment = false;
     let parts: Vec<String> = cleaned
         .split(sep)
@@ -840,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn excerpt_error_mode_centers_on_error_and_ignores_post_cleanup() {
+    fn excerpt_error_mode_centers_on_error_and_ignores_post_cleanup_without_step_times() {
         let log = "\
 2027-01-01T10:00:01.000Z line before\n\
 2027-01-01T10:00:02.100Z \x1b[31massertion failed: 1 != 2\x1b[0m\n\
@@ -858,33 +1245,110 @@ mod tests {
     }
 
     #[test]
-    fn excerpt_error_mode_picks_first_failed_step_when_multiple_fail() {
-        let steps = vec![
+    fn excerpt_trusts_first_failed_step_even_after_cleanup_or_without_error_marker() {
+        // 1. Only Post step failed, even though an earlier continue-on-error step emitted ##[error].
+        let post_steps = vec![
             step(
                 "Run tests",
                 "completed",
-                Some("failure"),
+                Some("success"),
                 Some("2027-01-01T10:00:00Z"),
                 Some("2027-01-01T10:00:05Z"),
             ),
             step(
-                "Upload report",
+                "Post Cache",
                 "completed",
                 Some("failure"),
                 Some("2027-01-01T10:00:06Z"),
-                Some("2027-01-01T10:00:10Z"),
+                Some("2027-01-01T10:00:09Z"),
             ),
         ];
-        let log = "\
-2027-01-01T10:00:04.000Z test_alpha FAILED\n\
-2027-01-01T10:00:05.100Z ##[error]Process completed with exit code 1.\n\
-2027-01-01T10:00:08.000Z upload failed\n\
-2027-01-01T10:00:09.100Z ##[error]Process completed with exit code 2.\n";
+        let post_log = "\
+2027-01-01T10:00:03.000Z ##[error]ignored continue-on-error\n\
+2027-01-01T10:00:06.000Z Post job cleanup.\n\
+2027-01-01T10:00:08.000Z cache upload failed\n\
+2027-01-01T10:00:09.100Z ##[error]Post cache failed\n";
+        let (ex, _, _) = excerpt_log(post_log, &post_steps, 50, 8192, true);
+        assert!(ex.ends_with("##[error]Post cache failed"), "{ex}");
 
-        let (ex, truncated, _) = excerpt_log(log, &steps, 50, 8192, true);
-        assert!(truncated);
-        assert!(ex.contains("test_alpha FAILED"));
-        assert!(!ex.contains("upload failed"));
+        // 2. First failed step has NO ##[error] line -> end at its last line, not step 2's error.
+        let no_mark_steps = vec![
+            step(
+                "Build",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:00Z"),
+                Some("2027-01-01T10:00:04Z"),
+            ),
+            step(
+                "After",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:05Z"),
+                Some("2027-01-01T10:00:08Z"),
+            ),
+        ];
+        let no_mark_log = "\
+2027-01-01T10:00:02.000Z linker error in Build\n\
+2027-01-01T10:00:06.000Z After step failed\n\
+2027-01-01T10:00:07.000Z ##[error]After error\n";
+        let (ex2, trunc2, _) = excerpt_log(no_mark_log, &no_mark_steps, 50, 8192, true);
+        assert!(trunc2);
+        assert_eq!(ex2, "linker error in Build");
+    }
+
+    #[test]
+    fn excerpt_subsecond_and_boundary_second_tie_breaking() {
+        // Fractional step timestamps compare with fractional precision.
+        let frac_steps = vec![
+            step(
+                "Step A",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:01.000Z"),
+                Some("2027-01-01T10:00:01.500Z"),
+            ),
+            step(
+                "Step B",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:01.600Z"),
+                Some("2027-01-01T10:00:01.900Z"),
+            ),
+        ];
+        let frac_log = "\
+2027-01-01T10:00:01.400Z ##[error]error A\n\
+2027-01-01T10:00:01.700Z ##[error]error B\n";
+        let (ex, _, _) = excerpt_log(frac_log, &frac_steps, 50, 8192, true);
+        assert_eq!(ex, "##[error]error A");
+
+        // Whole-second step end overlapping next step's start: clear match beats boundary second.
+        let whole_steps = vec![
+            step(
+                "Step A",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:01Z"),
+                Some("2027-01-01T10:00:05Z"),
+            ),
+            step(
+                "Step B",
+                "completed",
+                Some("failure"),
+                Some("2027-01-01T10:00:05Z"),
+                Some("2027-01-01T10:00:08Z"),
+            ),
+        ];
+        let whole_log = "\
+2027-01-01T10:00:04.800Z ##[error]clear error A\n\
+2027-01-01T10:00:05.200Z ##[error]boundary error B\n";
+        let (ex2, _, _) = excerpt_log(whole_log, &whole_steps, 50, 8192, true);
+        assert_eq!(ex2, "##[error]clear error A");
+
+        // When no earlier clear match exists, the boundary second still belongs to Step A.
+        let only_boundary = "2027-01-01T10:00:05.100Z ##[error]only boundary error\n";
+        let (ex3, _, _) = excerpt_log(only_boundary, &whole_steps, 50, 8192, true);
+        assert_eq!(ex3, "##[error]only boundary error");
     }
 
     #[test]
@@ -937,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn runner_failed_detects_unstarted_and_lost_runner() {
+    fn runner_failed_rules_cover_steps_annotations_log_tail_and_cancellations() {
         let base_job = WorkflowJob {
             id: "1".into(),
             run_id: "10".into(),
@@ -953,7 +1417,14 @@ mod tests {
                 step("Run tests", "queued", Some("skipped"), None, None),
             ],
         };
-        assert!(is_runner_failed(&base_job, &[]));
+        assert!(is_runner_failed(&base_job, &[], None));
+
+        // Cancelled job without an explicit runner sign is NOT runner_failed.
+        let cancelled = WorkflowJob {
+            conclusion: Some("cancelled".into()),
+            ..base_job.clone()
+        };
+        assert!(!is_runner_failed(&cancelled, &[], None));
 
         let ran_job = WorkflowJob {
             steps: vec![
@@ -962,7 +1433,25 @@ mod tests {
             ],
             ..base_job.clone()
         };
-        assert!(!is_runner_failed(&ran_job, &[]));
+        assert!(!is_runner_failed(&ran_job, &[], None));
+
+        // Log tail runner ##[error] counts; plain stdout inside a test does not.
+        let runner_log =
+            "2027-01-01T10:00:09Z ##[error]The runner has received a shutdown signal.\n";
+        assert!(is_runner_failed(&ran_job, &[], Some(runner_log)));
+        assert!(is_runner_failed(&cancelled, &[], Some(runner_log)));
+
+        let test_stdout = "assert msg == 'The runner has received a shutdown signal.'\n##[error]Process completed with exit code 1.\n";
+        assert!(!is_runner_failed(&ran_job, &[], Some(test_stdout)));
+
+        // Forge without steps + missing runner_name/started_at alone is NOT runner_failed.
+        let no_steps = WorkflowJob {
+            runner_name: None,
+            started_at: None,
+            steps: vec![],
+            ..base_job
+        };
+        assert!(!is_runner_failed(&no_steps, &[], None));
 
         let lost_ann = vec![JobAnnotation {
             path: None,
@@ -973,31 +1462,21 @@ mod tests {
             message: "The hosted runner: GitHub Actions 1 lost communication with the server."
                 .into(),
         }];
-        assert!(is_runner_failed(&ran_job, &lost_ann));
-
-        // GitLab jobs have no steps, but runner_name/started_at show it ran.
-        let gitlab_ran = WorkflowJob {
-            steps: vec![],
-            ..base_job.clone()
-        };
-        assert!(!is_runner_failed(&gitlab_ran, &[]));
-
-        let never_picked_up = WorkflowJob {
-            runner_name: None,
-            started_at: None,
-            steps: vec![],
-            ..base_job
-        };
-        assert!(is_runner_failed(&never_picked_up, &[]));
+        assert!(is_runner_failed(&no_steps, &lost_ann, None));
     }
 
     #[test]
-    fn tests_from_log_parses_all_nine_runners_and_deduplicates() {
+    fn tests_from_log_parses_all_runners_filters_false_positives_and_handles_retries() {
         let log = concat!(
+            "✗ Build failed in 7ms\n",
+            "FAIL status > 0\n",
+            "test the server ... FAILED\n",
+            "FAILED foo::bar - not python\n",
             "2027-01-01T00:00:01Z  FAIL  |unit| test/a.spec.ts > suite > vitest case\n",
             " FAIL  src/b.test.ts (2 s)\n",
             "  ● suite › jest case\n",
-            "FAILED tests/test_c.py::test_py - AssertionError: boom\n",
+            "FAILED tests/test_c.py::test_py[a - b] - AssertionError: boom\n",
+            "FAILED tests/test_c.py::test_space[hello world] - ValueError\n",
             "tests/test_crash.py::test_abort Fatal Python error: Aborted\n",
             "=== RUN   TestMath\n",
             "    math_test.go:7: want 2\n",
@@ -1006,9 +1485,16 @@ mod tests {
             "rspec ./spec/d_spec.rb:12 # Thing does it\n",
             "(fail) bun suite > fails cleanly [12.34ms]\n",
             "(fail) bun suite > fails cleanly [12.34ms]\n",
-            "        FAIL [   0.042s] (1/2) my-crate::unit tests::nextest_case\n",
-            "  1) [chromium] › tests/e2e/login.spec.ts:12:5 › Login › rejects bad pw ─────\n",
-            "  ✘  1 [chromium] › tests/e2e/login.spec.ts:12:5 › Login › rejects bad pw (1.2s)\n",
+            "        FAIL [   0.042s] (1/2) my-crate::unit tests::flaky_nextest\n",
+            "  TRY 2 PASS [   0.041s] my-crate::unit tests::flaky_nextest\n",
+            "  TRY 2 FAIL [   0.118s] my-crate::unit tests::nextest_case\n",
+            "  1) [chromium] › tests/e2e/flaky.spec.ts:5:3 › Flaky › recovers ─────\n",
+            "  2) [chromium] › tests/e2e/login.spec.ts:12:5 › Login › rejects bad pw ─────\n",
+            "  1 flaky\n",
+            "    [chromium] › tests/e2e/flaky.spec.ts:5:3 › Flaky › recovers ─────\n",
+            "  1 failed\n",
+            "    [chromium] › tests/e2e/login.spec.ts:12:5 › Login › rejects bad pw ─────\n",
+            "  10 passed (5.0s)\n",
         );
 
         let (found, skipped) = extract_failed_tests(&[], Some(log));
@@ -1018,7 +1504,8 @@ mod tests {
             vec![
                 "test/a.spec.ts > suite > vitest case",
                 "src/b.test.ts › suite › jest case",
-                "tests/test_c.py::test_py",
+                "tests/test_c.py::test_py[a - b]",
+                "tests/test_c.py::test_space[hello world]",
                 "tests/test_crash.py::test_abort",
                 "math_test.go > TestMath",
                 "mod_a::case_one",
@@ -1031,24 +1518,40 @@ mod tests {
     }
 
     #[test]
-    fn extract_failed_tests_skips_bun_error_title_and_uses_log_and_caps_at_20() {
-        let bun_ann = vec![JobAnnotation {
-            path: Some("test/standard.test.ts".into()),
-            start_line: Some(42),
-            end_line: Some(42),
-            level: Some("failure".into()),
-            title: Some("error: expect(received).toEqual(expected)".into()),
-            message: "Expected: 1\nReceived: 2".into(),
-        }];
+    fn extract_failed_tests_prefers_log_over_lint_or_titleless_annotations_and_caps_at_20() {
+        let lint_ann = vec![
+            JobAnnotation {
+                path: Some("tests/test_a.py".into()),
+                start_line: Some(10),
+                end_line: Some(10),
+                level: Some("failure".into()),
+                title: Some("ruff F401".into()),
+                message: "unused import".into(),
+            },
+            JobAnnotation {
+                path: Some("tests/test_b.py".into()),
+                start_line: Some(5),
+                end_line: Some(5),
+                level: Some("failure".into()),
+                title: None,
+                message: "syntax error".into(),
+            },
+        ];
         let mut log = String::new();
         for i in 0..25 {
             log.push_str(&format!("(fail) suite > case {i} [1.0ms]\n"));
         }
-        let (found, skipped) = extract_failed_tests(&bun_ann, Some(&log));
+        // Log names win even when annotations exist on test files.
+        let (found, skipped) = extract_failed_tests(&lint_ann, Some(&log));
         assert_eq!(found.len(), 20);
         assert_eq!(skipped, 5);
         assert_eq!(found[0], "suite > case 0");
 
+        // Title-less annotations are ignored even when log has no test names.
+        let (no_title, _) = extract_failed_tests(&lint_ann[1..], Some("plain failure\n"));
+        assert!(no_title.is_empty());
+
+        // Named test annotation fills in when log yielded none.
         let vitest_ann = vec![JobAnnotation {
             path: Some("test/a.spec.ts".into()),
             start_line: Some(10),
@@ -1057,7 +1560,7 @@ mod tests {
             title: Some("test/a.spec.ts > math > adds".into()),
             message: "expected 3".into(),
         }];
-        let (from_ann, skipped_ann) = extract_failed_tests(&vitest_ann, Some(&log));
+        let (from_ann, skipped_ann) = extract_failed_tests(&vitest_ann, Some("plain failure\n"));
         assert_eq!(from_ann, vec!["test/a.spec.ts > math > adds"]);
         assert_eq!(skipped_ann, 0);
     }
@@ -1165,7 +1668,7 @@ mod tests {
                 })
                 .collect();
 
-            let runner_failed = is_runner_failed(&job, &anns);
+            let runner_failed = is_runner_failed(&job, &anns, Some(&raw_log));
             let (failed_tests, skipped_tests) = extract_failed_tests(&anns, Some(&raw_log));
             let filtered_anns = filter_annotations(anns);
             let (excerpt, _trunc, _total) = excerpt_log(
@@ -1208,5 +1711,71 @@ mod tests {
             max_excerpt_bytes,
             max_excerpt_name
         );
+    }
+
+    /// Benchmark `excerpt_log` + `tests_from_log` on a synthetic 100 MB log with short lines.
+    /// Run with:
+    /// `mbx test -p githarbor --all-features --release --lib -- --ignored --nocapture bench_100mb_log`
+    #[test]
+    #[ignore = "100 MB synthetic benchmark"]
+    fn bench_100mb_log() {
+        let line = "2027-01-01T10:00:01.123Z ok step line 1234567890\n";
+        let target = 100 * 1024 * 1024;
+        let mut raw = String::with_capacity(target + 256);
+        while raw.len() < target {
+            raw.push_str(line);
+        }
+        raw.push_str(
+            "2027-01-01T10:00:02.000Z FAILED tests/test_big.py::test_x - AssertionError\n",
+        );
+        raw.push_str("2027-01-01T10:00:02.100Z ##[error]Process completed with exit code 1.\n");
+
+        let rss_before = read_vm_rss_kib();
+        let start = std::time::Instant::now();
+        let (ex, trunc, total) = excerpt_log(&raw, &[], 50, 8192, true);
+        let t_excerpt = start.elapsed();
+        let t2 = std::time::Instant::now();
+        let (tests, _) = extract_failed_tests(&[], Some(&raw));
+        let t_tests = t2.elapsed();
+        let rss_after = read_vm_rss_kib();
+        let hwm = read_vm_hwm_kib();
+
+        assert!(trunc);
+        assert_eq!(total, raw.len());
+        assert!(ex.contains("test_big.py::test_x"));
+        assert_eq!(tests, vec!["tests/test_big.py::test_x"]);
+        println!(
+            "BENCH 100MB: bytes={} excerpt={:?} tests={:?} total={:?} rss_before={}KiB rss_after={}KiB hwm={}KiB",
+            raw.len(),
+            t_excerpt,
+            t_tests,
+            t_excerpt + t_tests,
+            rss_before,
+            rss_after,
+            hwm
+        );
+    }
+
+    fn read_vm_status_kib(prefix: &str) -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix(prefix)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    fn read_vm_rss_kib() -> u64 {
+        read_vm_status_kib("VmRSS:")
+    }
+
+    fn read_vm_hwm_kib() -> u64 {
+        read_vm_status_kib("VmHWM:")
     }
 }
