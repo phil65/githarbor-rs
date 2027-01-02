@@ -296,6 +296,32 @@ async fn mcp_composite_pr_context_and_triage_ci_work() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path("/repos/phil65/githarbor/check-runs/88/annotations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {
+                "path": "src/lib.rs",
+                "start_line": 12,
+                "end_line": 12,
+                "annotation_level": "failure",
+                "title": "clippy",
+                "message": "unused import"
+            }
+        ])))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/repos/phil65/githarbor/actions/workflows/ci.yml/dispatches",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "workflow_run_id": 77,
+            "html_url": "https://github.com/phil65/githarbor/actions/runs/77"
+        })))
+        .mount(&server)
+        .await;
+
     let mcp = GitHarborMcp::new(
         Some("https://github.com/phil65/githarbor".into()),
         ClientOptions::default()
@@ -324,6 +350,7 @@ async fn mcp_composite_pr_context_and_triage_ci_work() {
             repo: None,
             run_id: Some("77".into()),
             branch: None,
+            log_mode: None,
             max_failed_jobs: Some(3),
             max_log_bytes_per_job: Some(4096),
             max_log_lines_per_job: Some(50),
@@ -335,8 +362,38 @@ async fn mcp_composite_pr_context_and_triage_ci_work() {
     assert_eq!(triage["failed_job_count"], 1);
     assert_eq!(triage["failed_jobs"][0]["failed_steps"][0], "cargo clippy");
     assert_eq!(
-        triage["failed_jobs"][0]["log_tail"],
-        "error: unused import\n"
+        triage["failed_jobs"][0]["log_excerpt"],
+        "error: unused import"
+    );
+    assert_eq!(
+        triage["failed_jobs"][0]["annotations"][0]["message"],
+        "unused import"
+    );
+
+    let anns_json = mcp
+        .list_job_annotations(Parameters(JobAnnotationsParam {
+            repo: None,
+            job_id: "88".into(),
+        }))
+        .await
+        .unwrap();
+    let anns: serde_json::Value = serde_json::from_str(&anns_json).unwrap();
+    assert_eq!(anns[0]["path"], "src/lib.rs");
+
+    let dispatch_json = mcp
+        .dispatch_workflow(Parameters(DispatchWorkflowParam {
+            repo: None,
+            workflow_id: "ci.yml".into(),
+            git_ref: "main".into(),
+            inputs: None,
+        }))
+        .await
+        .unwrap();
+    let dispatched: serde_json::Value = serde_json::from_str(&dispatch_json).unwrap();
+    assert_eq!(dispatched["run_id"], "77");
+    assert_eq!(
+        dispatched["url"],
+        "https://github.com/phil65/githarbor/actions/runs/77"
     );
 }
 
@@ -585,8 +642,8 @@ async fn mcp_resources_prompts_watch_and_new_tools_work() {
     assert_eq!(watched["failed"], true);
     assert_eq!(watched["polls"], 2);
     assert_eq!(
-        watched["triage"]["failed_jobs"][0]["log_tail"],
-        "test failed!\n"
+        watched["triage"]["failed_jobs"][0]["log_excerpt"],
+        "test failed!"
     );
 
     // Prompts

@@ -106,6 +106,7 @@ impl McpToolset {
                     | "list_workflow_runs"
                     | "list_workflow_jobs"
                     | "get_job_logs"
+                    | "list_job_annotations"
                     | "dispatch_workflow"
                     | "rerun_workflow_run"
                     | "cancel_workflow_run"
@@ -1361,7 +1362,26 @@ impl GitHarborMcp {
         Ok(truncate_utf8_with_notice(logs, max_bytes))
     }
 
-    /// Trigger a manual CI/CD workflow dispatch / pipeline run on a branch or tag.
+    /// List diagnostic annotations for a CI/CD job (GitHub).
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = true
+    ))]
+    pub async fn list_job_annotations(
+        &self,
+        Parameters(p): Parameters<JobAnnotationsParam>,
+    ) -> Result<String, ToolError> {
+        let repo = self.resolve_repo(p.repo.as_deref()).await?;
+        let anns = repo
+            .list_job_annotations(&p.job_id)
+            .await
+            .map_err(map_err)?;
+        to_tool_json(&anns)
+    }
+
+    /// Trigger a manual CI/CD workflow or pipeline run; returns `run_id` and `url` when available.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,
@@ -1373,18 +1393,26 @@ impl GitHarborMcp {
         Parameters(p): Parameters<DispatchWorkflowParam>,
     ) -> Result<String, ToolError> {
         let repo = self.resolve_repo(p.repo.as_deref()).await?;
-        repo.dispatch_workflow(&DispatchWorkflow {
-            workflow_id: p.workflow_id.clone(),
-            git_ref: p.git_ref.clone(),
-            inputs: p.inputs.unwrap_or_default(),
-        })
-        .await
-        .map_err(map_err)?;
-        to_tool_json(&serde_json::json!({
+        let dispatched = repo
+            .dispatch_workflow(&DispatchWorkflow {
+                workflow_id: p.workflow_id.clone(),
+                git_ref: p.git_ref.clone(),
+                inputs: p.inputs.unwrap_or_default(),
+            })
+            .await
+            .map_err(map_err)?;
+        let mut payload = serde_json::json!({
             "dispatched": true,
             "workflow_id": p.workflow_id,
             "ref": p.git_ref
-        }))
+        });
+        if let Some(ref run_id) = dispatched.run_id {
+            payload["run_id"] = serde_json::json!(run_id);
+        }
+        if let Some(ref url) = dispatched.url {
+            payload["url"] = serde_json::json!(url);
+        }
+        to_tool_json(&payload)
     }
 
     /// Rerun a CI/CD workflow or pipeline run (optionally only failed jobs on GitHub).
@@ -1945,8 +1973,7 @@ impl GitHarborMcp {
         to_tool_json(&ctx)
     }
 
-    /// Triage a CI workflow / pipeline run in one call: finds failing jobs, extracts failed step
-    /// names, and fetches ANSI-stripped, tail-truncated failure logs concurrently.
+    /// Triage a CI run: failed jobs, steps, annotations, failed tests, runner failures, and error-centered log excerpts.
     #[tool(annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -1961,17 +1988,14 @@ impl GitHarborMcp {
         let mut opts = CiTriageOpts {
             run_id: p.run_id,
             branch: p.branch,
+            log_mode: p.log_mode.unwrap_or_default(),
+            max_log_bytes_per_job: p.max_log_bytes_per_job,
+            max_log_lines_per_job: p.max_log_lines_per_job,
             strip_ansi: p.strip_ansi.unwrap_or(true),
             ..Default::default()
         };
         if let Some(n) = p.max_failed_jobs {
             opts.max_failed_jobs = n;
-        }
-        if let Some(b) = p.max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b;
-        }
-        if let Some(l) = p.max_log_lines_per_job {
-            opts.max_log_lines_per_job = l;
         }
         let triage = repo.ci_triage(&opts).await.map_err(map_err)?;
         to_tool_json(&triage)
@@ -1994,13 +2018,11 @@ impl GitHarborMcp {
             .await?;
         let mut opts = WorkspaceBriefOpts {
             include_ci_triage: p.include_ci_triage.unwrap_or(true),
+            max_log_bytes_per_job: p.max_log_bytes_per_job,
             ..Default::default()
         };
         if let Some(n) = p.max_failed_jobs {
             opts.max_failed_jobs = n;
-        }
-        if let Some(b) = p.max_log_bytes_per_job {
-            opts.max_log_bytes_per_job = b;
         }
         let brief = ws.brief(&opts).await.map_err(map_err)?;
         if let Some(ref pr) = brief.pr {
